@@ -1,0 +1,907 @@
+use crate::span::Span;
+use serde::{Deserialize, Serialize};
+use std::fmt;
+
+/// Parsed root AST for a `.law` or literate `.law.md` compilation unit.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Program {
+    /// Original source filename.
+    pub source_name: String,
+    /// `true` if parsed from a literate Markdown `.law.md` file.
+    pub is_literate: bool,
+    /// Top-level legal declarations and verification/test blocks.
+    pub items: Vec<Item>,
+}
+
+/// Legal supremacy authority tier.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub enum AuthorityTier {
+    /// Private agreement (`rank = 0`).
+    Contract,
+    /// Municipal or county ordinance (`rank = 1`).
+    Local(Option<String>),
+    /// Administrative agency regulation (`rank = 2`).
+    Regulation(Option<String>),
+    /// State or provincial statute (`rank = 3`).
+    StatuteState(Option<String>),
+    /// Federal or national statute (`rank = 4`).
+    StatuteFederal,
+    /// Constitutional provision (`rank = 5`).
+    Constitution,
+}
+
+impl AuthorityTier {
+    /// Numeric supremacy rank: `Constitution` > `StatuteFederal` > `StatuteState` > `Regulation` > `Local` > `Contract`.
+    pub const fn rank(&self) -> u8 {
+        match self {
+            Self::Contract => 0,
+            Self::Local(_) => 1,
+            Self::Regulation(_) => 2,
+            Self::StatuteState(_) => 3,
+            Self::StatuteFederal => 4,
+            Self::Constitution => 5,
+        }
+    }
+}
+
+impl fmt::Display for AuthorityTier {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Constitution => write!(f, "Constitution"),
+            Self::StatuteFederal => write!(f, "Statute(Federal)"),
+            Self::StatuteState(Some(s)) => write!(f, "Statute(State:{s})"),
+            Self::StatuteState(None) => write!(f, "Statute(State)"),
+            Self::Regulation(Some(a)) => write!(f, "Regulation({a})"),
+            Self::Regulation(None) => write!(f, "Regulation"),
+            Self::Local(Some(l)) => write!(f, "Local({l})"),
+            Self::Local(None) => write!(f, "Local"),
+            Self::Contract => write!(f, "Contract"),
+        }
+    }
+}
+
+/// Ordered evidentiary standard lattice used for burden-of-proof subtyping.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub enum EvidenceStandard {
+    /// No evidentiary support (`0`).
+    Unproven = 0,
+    /// Pleading allegation (`1`).
+    Alleged = 1,
+    /// Terry-stop investigative threshold (`2`).
+    ReasonableSuspicion = 2,
+    /// Warrant / arrest threshold (`3`).
+    ProbableCause = 3,
+    /// Civil >50% standard (`4`).
+    Preponderance = 4,
+    /// Heightened civil fraud/equity standard (`5`).
+    ClearAndConvincing = 5,
+    /// Criminal conviction threshold (`6`).
+    BeyondReasonableDoubt = 6,
+    /// Undisputed or stipulated fact (`7`).
+    Stipulated = 7,
+}
+
+impl EvidenceStandard {
+    /// Parse an evidentiary standard identifier into its enum variant.
+    pub fn from_name(name: &str) -> Option<Self> {
+        Some(match name {
+            "Unproven" => Self::Unproven,
+            "Alleged" => Self::Alleged,
+            "ReasonableSuspicion" => Self::ReasonableSuspicion,
+            "ProbableCause" => Self::ProbableCause,
+            "Preponderance" => Self::Preponderance,
+            "ClearAndConvincing" => Self::ClearAndConvincing,
+            "BeyondReasonableDoubt" => Self::BeyondReasonableDoubt,
+            "Stipulated" => Self::Stipulated,
+            _ => return None,
+        })
+    }
+}
+
+impl fmt::Display for EvidenceStandard {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{self:?}")
+    }
+}
+
+/// Exact Gregorian calendar date (`YYYY-MM-DD`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct DateValue {
+    /// Calendar year.
+    pub year: i32,
+    /// Calendar month (`1..=12`).
+    pub month: u8,
+    /// Calendar day (`1..=31`).
+    pub day: u8,
+}
+
+impl fmt::Display for DateValue {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{:04}-{:02}-{:02}", self.year, self.month, self.day)
+    }
+}
+
+/// Calendar duration unit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum DurationUnit {
+    /// Calendar days.
+    Days,
+    /// Calendar months.
+    Months,
+    /// Calendar years.
+    Years,
+}
+
+/// Dimensional physical measurement unit (used in zoning, traffic, and land-use statutes).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum PhysicalUnit {
+    /// Linear feet (`.ft`).
+    Feet,
+    /// Square feet (`.sqft`).
+    SqFt,
+    /// Miles per hour (`.mph`).
+    Mph,
+    /// Acres (`.acres`).
+    Acres,
+}
+
+impl fmt::Display for PhysicalUnit {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Feet => write!(f, "ft"),
+            Self::SqFt => write!(f, "sqft"),
+            Self::Mph => write!(f, "mph"),
+            Self::Acres => write!(f, "acres"),
+        }
+    }
+}
+
+/// Bitemporal validity metadata attached to a rule, repeal, or deontic declaration.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct TemporalSpec {
+    /// Start of valid/event-time applicability.
+    pub effective_start: Option<DateValue>,
+    /// Inclusive end of valid/event-time applicability.
+    pub effective_end: Option<DateValue>,
+    /// Date on which the provision was enacted (knowledge/law time).
+    pub enacted: Option<DateValue>,
+    /// Explicit statutory sunset expiration date.
+    pub sunset: Option<DateValue>,
+}
+
+/// Metadata attribute such as `#[cite("26 U.S.C. § 121(a)")]`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Attribute {
+    /// Attribute identifier.
+    pub name: String,
+    /// Positional string or identifier arguments.
+    pub args: Vec<String>,
+    /// Source span of the attribute.
+    pub span: Span,
+}
+
+/// Top-level AST item.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Item {
+    /// Active authority-tier directive.
+    Authority(AuthorityDecl),
+    /// Active legal domain directive.
+    Domain(DomainDecl),
+    /// Named judicial or agency adjudicator declaration.
+    Adjudicator(AdjudicatorDecl),
+    /// Named legal party constants.
+    Party(PartyDecl),
+    /// Record type declaration.
+    Struct(StructDecl),
+    /// Tagged union enum declaration.
+    Enum(EnumDecl),
+    /// Statutory or fixpoint rule declaration.
+    Rule(Box<RuleDecl>),
+    /// Explicit statutory repeal directive.
+    Repeal(RepealDecl),
+    /// Event-driven deontic contract or normative floor.
+    Deontic(DeonticDecl),
+    /// Formal verification property block.
+    Verify(VerifyDecl),
+    /// Executable in-file legal regression test block.
+    Test(TestDecl),
+}
+
+/// Module-level authority directive (`authority Statute(Federal) non_derogable;`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AuthorityDecl {
+    /// Declared supremacy tier.
+    pub tier: AuthorityTier,
+    /// Whether lower tiers are forbidden from overriding or derogating from these provisions.
+    pub non_derogable: bool,
+    /// Source span.
+    pub span: Span,
+}
+
+/// Module-level legal domain tag (`domain Tax;`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DomainDecl {
+    /// Domain name (e.g., `"Tax"`, `"Criminal"`, `"Zoning"`).
+    pub domain: String,
+    /// Source span.
+    pub span: Span,
+}
+
+/// Named adjudicator declaration (`adjudicator TaxCourt;`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AdjudicatorDecl {
+    /// Adjudicator identifier.
+    pub name: String,
+    /// Source span.
+    pub span: Span,
+}
+
+/// Named party constants (`party Landlord, Tenant;`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PartyDecl {
+    /// Declared party identifiers.
+    pub names: Vec<String>,
+    /// Source span.
+    pub span: Span,
+}
+
+/// Struct record declaration.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StructDecl {
+    /// Struct name.
+    pub name: String,
+    /// Ordered struct fields.
+    pub fields: Vec<FieldDef>,
+    /// Statutory citation (from attribute or enclosing Markdown heading).
+    pub cite: Option<String>,
+    /// Verbatim statutory prose (when parsed from `.law.md`).
+    pub prose: Option<String>,
+    /// Source span.
+    pub span: Span,
+}
+
+/// Struct field definition.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FieldDef {
+    /// Field name.
+    pub name: String,
+    /// Declared field type.
+    pub ty: TypeExpr,
+    /// Source span.
+    pub span: Span,
+}
+
+/// Enum type declaration.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EnumDecl {
+    /// Enum name.
+    pub name: String,
+    /// Declared enum variants.
+    pub variants: Vec<EnumVariant>,
+    /// Statutory citation.
+    pub cite: Option<String>,
+    /// Verbatim statutory prose.
+    pub prose: Option<String>,
+    /// Source span.
+    pub span: Span,
+}
+
+/// Single enum variant definition.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EnumVariant {
+    /// Variant name.
+    pub name: String,
+    /// Optional variant payload type.
+    pub payload: Option<TypeExpr>,
+    /// Source span.
+    pub span: Span,
+}
+
+/// Formal parameter on a rule or deontic declaration.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Param {
+    /// Parameter name.
+    pub name: String,
+    /// Parameter type expression.
+    pub ty: TypeExpr,
+    /// Optional burden-of-proof ownership annotation.
+    pub burden: Option<BurdenSpec>,
+    /// Source span.
+    pub span: Span,
+}
+
+/// Burden-of-proof ownership annotation (`burden(Plaintiff at Preponderance)`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BurdenSpec {
+    /// Party bearing the burden of proof.
+    pub party: String,
+    /// Required evidentiary standard.
+    pub standard: EvidenceStandard,
+}
+
+/// Convergence parameters for bounded monotonic `fixpoint` rules.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FixpointSpec {
+    /// Maximum Jacobi iterations permitted.
+    pub max_iters: usize,
+    /// Optional numeric convergence tolerance string.
+    pub tolerance: Option<String>,
+}
+
+/// Statutory rule or bounded fixpoint declaration.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RuleDecl {
+    /// Rule identifier.
+    pub name: String,
+    /// Whether declared via `fixpoint`.
+    pub is_fixpoint: bool,
+    /// Convergence specification for `fixpoint` rules.
+    pub fixpoint: Option<FixpointSpec>,
+    /// Formal parameters.
+    pub params: Vec<Param>,
+    /// Declared return type.
+    pub return_type: TypeExpr,
+    /// Declared effect row (`! Discretionary<...>` / `! Deontic`).
+    pub declared_effects: Vec<EffectSpec>,
+    /// Whether explicitly marked `pure`.
+    pub explicitly_pure: bool,
+    /// Optional per-rule authority tier and `non_derogable` flag.
+    pub authority: Option<(AuthorityTier, bool)>,
+    /// Optional per-rule legal domain override.
+    pub domain: Option<String>,
+    /// Bitemporal effective/enacted/sunset dates.
+    pub temporal: TemporalSpec,
+    /// Optional rule overridden by this exception.
+    pub overrides: Option<String>,
+    /// Optional rule amended by this revision.
+    pub amends: Option<String>,
+    /// Optional runtime predicate preserving the pre-amendment rule.
+    pub grandfather_if: Option<Expr>,
+    /// Optional explicit integer tie-breaking priority.
+    pub priority: Option<i64>,
+    /// Rule implementation body.
+    pub body: Block,
+    /// Statutory citation.
+    pub cite: Option<String>,
+    /// Verbatim statutory prose.
+    pub prose: Option<String>,
+    /// Source span.
+    pub span: Span,
+}
+
+/// Declared effect item in a rule's effect row.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum EffectSpec {
+    /// Discretionary human adjudication by one or more named adjudicators.
+    Discretionary(Vec<String>),
+    /// Deontic normative emission effect.
+    Deontic,
+}
+
+/// Explicit repeal declaration (`repeals <target> ...;`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RepealDecl {
+    /// Name of the repealed rule.
+    pub target: String,
+    /// Bitemporal dates for the repeal.
+    pub temporal: TemporalSpec,
+    /// Optional grandfather predicate keeping the repealed rule alive for qualifying cases.
+    pub grandfather_if: Option<Expr>,
+    /// Optional authority override for the repeal.
+    pub authority: Option<(AuthorityTier, bool)>,
+    /// Statutory citation.
+    pub cite: Option<String>,
+    /// Source span.
+    pub span: Span,
+}
+
+/// Event-driven deontic contract or normative statutory floor declaration.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeonticDecl {
+    /// Contract or normative floor identifier.
+    pub name: String,
+    /// Contract parameters (parties, rent, principal, etc.).
+    pub params: Vec<Param>,
+    /// Optional authority override.
+    pub authority: Option<(AuthorityTier, bool)>,
+    /// Optional domain override.
+    pub domain: Option<String>,
+    /// Bitemporal effective/enacted dates.
+    pub temporal: TemporalSpec,
+    /// Top-level normative clauses.
+    pub clauses: Vec<DeonticClause>,
+    /// Statutory citation.
+    pub cite: Option<String>,
+    /// Verbatim prose.
+    pub prose: Option<String>,
+    /// Source span.
+    pub span: Span,
+}
+
+/// Single obligation, prohibition, or permission clause inside a `deontic` block.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeonticClause {
+    /// Clause identifier.
+    pub id: String,
+    /// Normative modality (`Obligation`, `Prohibition`, or `Permission`).
+    pub kind: NormKind,
+    /// Party bound by or holding the norm.
+    pub bearer: Expr,
+    /// Optional counterparty benefiting from the norm.
+    pub beneficiary: Option<Expr>,
+    /// Action pattern governed by the norm.
+    pub action: ActionPattern,
+    /// Optional activation guard expression.
+    pub condition: Option<Expr>,
+    /// Optional deadline triggered by a timeline event.
+    pub deadline: Option<DeadlineSpec>,
+    /// Optional contrary-to-duty handler triggered upon breach.
+    pub on_breach: Option<Box<BreachHandler>>,
+    /// Source span.
+    pub span: Span,
+}
+
+/// Deontic normative modality.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum NormKind {
+    /// Mandatory duty (`must`).
+    Obligation,
+    /// Forbidden action (`must_not`).
+    Prohibition,
+    /// Permitted right/privilege (`may`).
+    Permission,
+}
+
+/// Action name and arguments (e.g., `Pay(rent)` or `WaiveHabitability`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ActionPattern {
+    /// Action identifier.
+    pub name: String,
+    /// Action argument expressions.
+    pub args: Vec<Expr>,
+    /// Source span.
+    pub span: Span,
+}
+
+/// Deadline specification (`within 5.days of MonthStart`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeadlineSpec {
+    /// Duration allowed after the triggering event.
+    pub duration: Expr,
+    /// Name of the timeline event that starts the deadline clock.
+    pub trigger_event: String,
+    /// Source span.
+    pub span: Span,
+}
+
+/// Contrary-to-duty handler executed when an obligation or prohibition is breached.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum BreachHandler {
+    /// Named statutory/contractual remedies (`remedy VoidClause + StatutoryDamages($1000)`).
+    Remedy(Vec<ActionPattern>),
+    /// Single nested contrary-to-duty norm clause.
+    Clause(Box<DeonticClause>),
+    /// Block of nested contrary-to-duty norm clauses.
+    Block(Vec<DeonticClause>),
+}
+
+/// Formal verification property block (`verify "..." { ... }`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VerifyDecl {
+    /// Human-readable property description.
+    pub name: String,
+    /// Verification check specification.
+    pub kind: VerifyKind,
+    /// Statutory citation.
+    pub cite: Option<String>,
+    /// Source span.
+    pub span: Span,
+}
+
+/// Supported formal verification checks.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum VerifyKind {
+    /// Universal quantification checked via SMT-LIB2 (`forall x: T where guard { body }`).
+    Forall {
+        /// Quantified variables and their (optionally bounded) types.
+        vars: Vec<QuantVar>,
+        /// Optional precondition predicate.
+        guard: Option<Box<Expr>>,
+        /// Invariant body that must hold universally.
+        body: Box<Expr>,
+    },
+    /// Bitemporal *ex post facto* check forbidding retroactive provisions (`effective_start < enacted`).
+    ForbidRetroactive {
+        /// Optional domain filter (e.g., `Some("Criminal")`).
+        domain: Option<String>,
+    },
+    /// Static authority/override conflict-freedom check.
+    NoConflicts,
+    /// Deontic consistency check for a named contract.
+    DeonticConsistent {
+        /// Name of the deontic contract to verify.
+        target: String,
+    },
+}
+
+/// Quantified variable in a `verify { forall ... }` property.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QuantVar {
+    /// Variable identifier.
+    pub name: String,
+    /// Declared type (optionally bounded via `in lo..=hi`).
+    pub ty: TypeExpr,
+    /// Source span.
+    pub span: Span,
+}
+
+/// In-file executable legal test block (`test "..." { ... }`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TestDecl {
+    /// Test case description.
+    pub name: String,
+    /// Test statements and assertions.
+    pub body: Block,
+    /// Statutory citation.
+    pub cite: Option<String>,
+    /// Source span.
+    pub span: Span,
+}
+
+/// Syntactic type expression.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum TypeExpr {
+    /// Named primitive, unit, struct, or enum type.
+    Named(String, Span),
+    /// Currency-parameterized exact money type (`Money<USD>`).
+    Money {
+        /// Currency code.
+        currency: String,
+        /// Source span.
+        span: Span,
+    },
+    /// Lattice-indexed evidentiary type (`Proven<T, Standard>`).
+    Proven {
+        /// Underlying value type.
+        inner: Box<Self>,
+        /// Evidentiary standard.
+        standard: EvidenceStandard,
+        /// Source span.
+        span: Span,
+    },
+    /// Rebuttable presumption type (`Presumed<T, default = ..., rebuttable_by = ... at Standard>`).
+    Presumed {
+        /// Underlying value type.
+        inner: Box<Self>,
+        /// Optional default expression.
+        default_expr: Option<Box<Expr>>,
+        /// Optional party authorized to rebut the presumption.
+        rebuttable_by: Option<String>,
+        /// Evidentiary standard required to rebut.
+        standard: EvidenceStandard,
+        /// Source span.
+        span: Span,
+    },
+    /// Homogeneous list type (`List<T>`).
+    List(Box<Self>, Span),
+    /// Key-value map type (`Map<K, V>`).
+    Map(Box<Self>, Box<Self>, Span),
+    /// Range-bounded refinement type (`Money<USD> in $0.00..=$10_000.00`).
+    Bounded {
+        /// Base numeric/unit type.
+        inner: Box<Self>,
+        /// Lower bound expression.
+        min: Box<Expr>,
+        /// Upper bound expression.
+        max: Box<Expr>,
+        /// `true` for `..=`, `false` for `..`.
+        inclusive: bool,
+        /// Source span.
+        span: Span,
+    },
+}
+
+impl TypeExpr {
+    /// Return the source span of this type expression.
+    pub const fn span(&self) -> &Span {
+        match self {
+            Self::Named(_, s)
+            | Self::Money { span: s, .. }
+            | Self::Proven { span: s, .. }
+            | Self::Presumed { span: s, .. }
+            | Self::List(_, s)
+            | Self::Map(_, _, s)
+            | Self::Bounded { span: s, .. } => s,
+        }
+    }
+}
+
+/// Lexical statement block `{ stmt*; tail? }`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Block {
+    /// Sequential statements.
+    pub stmts: Vec<Stmt>,
+    /// Optional trailing result expression.
+    pub tail: Option<Box<Expr>>,
+    /// Source span.
+    pub span: Span,
+}
+
+/// Statement inside a [`Block`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Stmt {
+    /// Immutable local binding (`let x [: T] = expr;`).
+    Let {
+        /// Variable name.
+        name: String,
+        /// Optional type annotation.
+        ty: Option<TypeExpr>,
+        /// Initializer expression.
+        value: Expr,
+        /// Source span.
+        span: Span,
+    },
+    /// Early-exit guard (`require cond else return expr;`).
+    Require {
+        /// Guard condition.
+        cond: Expr,
+        /// Value returned when `cond` is false.
+        else_expr: Expr,
+        /// Source span.
+        span: Span,
+    },
+    /// Explicit early return (`return expr;`).
+    Return {
+        /// Returned value expression.
+        value: Expr,
+        /// Source span.
+        span: Span,
+    },
+    /// Expression statement.
+    Expr {
+        /// Evaluated expression.
+        expr: Expr,
+        /// Source span.
+        span: Span,
+    },
+}
+
+/// AST expression node paired with its source [`Span`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Expr {
+    /// Expression variant.
+    pub kind: ExprKind,
+    /// Source span.
+    pub span: Span,
+}
+
+/// Expression variants in `juris`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ExprKind {
+    /// Integer literal.
+    IntLit(i128),
+    /// Exact decimal literal.
+    DecimalLit(String),
+    /// Exact currency literal.
+    MoneyLit {
+        /// Currency code.
+        currency: String,
+        /// Exact decimal string.
+        amount: String,
+    },
+    /// Exact percentage literal.
+    PercentLit(String),
+    /// ISO calendar date literal.
+    DateLit(DateValue),
+    /// Calendar duration literal (`5.days`, `2.years`).
+    DurationLit {
+        /// Whole unit count.
+        amount: i128,
+        /// Calendar duration unit.
+        unit: DurationUnit,
+    },
+    /// Dimensional physical literal (`16.ft`, `800.sqft`).
+    PhysicalLit {
+        /// Exact decimal magnitude string.
+        amount: String,
+        /// Physical unit.
+        unit: PhysicalUnit,
+    },
+    /// Boolean literal.
+    BoolLit(bool),
+    /// Kleene 3-valued `unknown` literal.
+    UnknownLit,
+    /// String literal.
+    StringLit(String),
+    /// Local variable or rule reference.
+    Ident(String),
+    /// Qualified path (e.g., `FilingStatus::MarriedFilingJointly`).
+    Path(Vec<String>),
+    /// List literal `[e1, e2, ...]`.
+    ListLit(Vec<Expr>),
+    /// Struct construction literal `Name { field: expr, ... }`.
+    StructLit {
+        /// Struct type name.
+        name: String,
+        /// Field initializers.
+        fields: Vec<(String, Expr)>,
+    },
+    /// Prefix unary operation.
+    Unary {
+        /// Unary operator.
+        op: UnaryOp,
+        /// Operand expression.
+        expr: Box<Expr>,
+    },
+    /// Infix binary operation.
+    Binary {
+        /// Binary operator.
+        op: BinaryOp,
+        /// Left operand.
+        left: Box<Expr>,
+        /// Right operand.
+        right: Box<Expr>,
+    },
+    /// List membership test (`item in list`).
+    InList {
+        /// Element expression.
+        item: Box<Expr>,
+        /// Collection expression.
+        list: Box<Expr>,
+    },
+    /// Function or rule invocation.
+    Call {
+        /// Callee expression.
+        callee: Box<Expr>,
+        /// Positional arguments.
+        args: Vec<Expr>,
+    },
+    /// Struct or date field projection (`target.field`).
+    FieldAccess {
+        /// Receiver expression.
+        target: Box<Expr>,
+        /// Field name.
+        field: String,
+    },
+    /// Collection indexing (`target[index]`).
+    Index {
+        /// Target list expression.
+        target: Box<Expr>,
+        /// Zero-based index expression.
+        index: Box<Expr>,
+    },
+    /// Conditional expression (`if cond { ... } else { ... }`).
+    If {
+        /// Boolean condition.
+        cond: Box<Expr>,
+        /// Consequent block.
+        then_branch: Block,
+        /// Optional alternative expression.
+        else_branch: Option<Box<Expr>>,
+    },
+    /// Pattern matching expression.
+    Match {
+        /// Scrutinee expression.
+        scrutinee: Box<Expr>,
+        /// Ordered match arms.
+        arms: Vec<MatchArm>,
+    },
+    /// Nested block expression.
+    Block(Block),
+    /// Inline closure expression (`|x| body` or `|| body`).
+    Lambda {
+        /// Parameter names.
+        params: Vec<String>,
+        /// Closure body.
+        body: Box<Expr>,
+    },
+    /// Rust-`unsafe`-inspired discretionary legal judgment boundary.
+    Discretionary(DiscretionaryExpr),
+    /// Runtime rebuttable presumption evaluation (`presumed(default, rebuttable_by P at S, ev)`).
+    Presumed {
+        /// Default value when unrebutted.
+        default_expr: Box<Expr>,
+        /// Party who may rebut the presumption.
+        rebuttable_by: String,
+        /// Evidentiary standard required for rebuttal.
+        standard: EvidenceStandard,
+        /// Rebuttal evidence expression.
+        rebuttal: Box<Expr>,
+    },
+}
+
+/// First-class `discretionary` human-adjudication boundary expression.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DiscretionaryExpr {
+    /// Statutory or contractual citation identifying this boundary.
+    pub citation: String,
+    /// Adjudicator owning this judgment (e.g., `TaxCourt`, `ZoningBoard`, `Jury`).
+    pub adjudicator: String,
+    /// Bounded return type contract.
+    pub return_type: TypeExpr,
+    /// Structured guiding factors for human adjudicators.
+    pub factors: Vec<String>,
+    /// Deterministic fast-path safe harbors that bypass adjudication when matched.
+    pub safe_harbors: Vec<SafeHarbor>,
+    /// Plain-language question posed to the adjudicator when no safe harbor matches.
+    pub prompt: String,
+}
+
+/// Deterministic safe-harbor branch inside a [`DiscretionaryExpr`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SafeHarbor {
+    /// Human-readable safe-harbor title.
+    pub name: String,
+    /// Deterministic condition guarding this fast path.
+    pub condition: Expr,
+    /// Result returned purely when `condition` holds.
+    pub result: Expr,
+    /// Source span.
+    pub span: Span,
+}
+
+/// Single arm in a `match` expression.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MatchArm {
+    /// Pattern matched against scrutinee.
+    pub pattern: Pattern,
+    /// Arm body expression.
+    pub body: Expr,
+    /// Source span.
+    pub span: Span,
+}
+
+/// Supported `match` patterns.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Pattern {
+    /// Catch-all wildcard `_`.
+    Wildcard,
+    /// Variable binding pattern.
+    Ident(String),
+    /// Qualified enum variant path (e.g., `Status::Married`).
+    Variant(Vec<String>),
+    /// Boolean literal pattern.
+    BoolLit(bool),
+    /// Integer literal pattern.
+    IntLit(i128),
+    /// String literal pattern.
+    StringLit(String),
+}
+
+/// Prefix unary operators.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum UnaryOp {
+    /// Arithmetic negation `-`.
+    Neg,
+    /// Logical negation `!`.
+    Not,
+}
+
+/// Infix binary operators.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum BinaryOp {
+    /// Addition `+`.
+    Add,
+    /// Subtraction `-`.
+    Sub,
+    /// Multiplication `*`.
+    Mul,
+    /// Division `/`.
+    Div,
+    /// Equality `==`.
+    Eq,
+    /// Inequality `!=`.
+    Ne,
+    /// Less-than `<`.
+    Lt,
+    /// Less-than-or-equal `<=`.
+    Le,
+    /// Greater-than `>`.
+    Gt,
+    /// Greater-than-or-equal `>=`.
+    Ge,
+    /// Strong Kleene conjunction `&&`.
+    And,
+    /// Strong Kleene disjunction `||`.
+    Or,
+}

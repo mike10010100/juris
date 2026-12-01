@@ -1,0 +1,536 @@
+#![forbid(unsafe_code)]
+#![deny(
+    clippy::all,
+    clippy::pedantic,
+    clippy::nursery,
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::todo,
+    clippy::unimplemented,
+    missing_docs,
+    rust_2018_idioms
+)]
+#![allow(
+    clippy::missing_errors_doc,
+    clippy::too_many_lines,
+    clippy::must_use_candidate
+)]
+
+//! # `juris-mcp`: AI-Native MCP Server for Verified Law
+//!
+//! Exposes deterministic `juris` statutory parsing, auditing, evaluation, Z3 formal verification,
+//! abductive solving, deontic contract simulation, and Lean 4 export over stdio JSON-RPC 2.0.
+//!
+//! ## Example
+//!
+//! ```rust
+//! use juris_mcp::handle_request;
+//! use serde_json::json;
+//!
+//! let resp = handle_request(&json!({"jsonrpc": "2.0", "id": 1, "method": "initialize"}))
+//!     .expect("initialize responds");
+//! assert_eq!(resp["result"]["serverInfo"]["name"], "juris-mcp");
+//! ```
+
+use juris_core::date::parse_iso_date;
+use juris_core::decimal::ExactDecimal;
+use juris_core::{CheckedProgram, audit_program, check_program};
+use juris_eval::{
+    EvalOptions, EvalVal, OracleMap, TimelineEvent, Value, eval_rule_from_json, simulate_deontic,
+};
+use juris_lean::export_lean4;
+use juris_smt::{abduce_rule, verify_program};
+use juris_syntax::parse_source;
+use serde_json::{Value as JsonValue, json};
+use std::collections::BTreeMap;
+use std::io::{BufRead, Write};
+
+/// Run the `juris` AI-native MCP server over stdio (JSON-RPC 2.0).
+pub fn run_stdio_server() -> std::io::Result<()> {
+    let stdin = std::io::stdin();
+    let stdout = std::io::stdout();
+    let mut out = stdout.lock();
+
+    for line_res in stdin.lock().lines() {
+        let line = line_res?;
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let req: JsonValue = match serde_json::from_str(trimmed) {
+            Ok(v) => v,
+            Err(e) => {
+                let err_resp = json!({
+                    "jsonrpc": "2.0",
+                    "id": null,
+                    "error": { "code": -32700, "message": format!("Parse error: {e}") }
+                });
+                writeln!(out, "{err_resp}")?;
+                out.flush()?;
+                continue;
+            }
+        };
+
+        if let Some(resp) = handle_request(&req) {
+            writeln!(out, "{resp}")?;
+            out.flush()?;
+        }
+    }
+    Ok(())
+}
+
+/// Handle a single MCP JSON-RPC 2.0 request (public for direct unit & integration testing).
+pub fn handle_request(req: &JsonValue) -> Option<JsonValue> {
+    let id = req.get("id").cloned();
+    let method = req.get("method").and_then(|m| m.as_str()).unwrap_or("");
+    let params = req.get("params").cloned().unwrap_or_else(|| json!({}));
+
+    // Notifications without `id` expect no response
+    if id.is_none() && method.starts_with("notifications/") {
+        return None;
+    }
+
+    let result = match method {
+        "initialize" => Ok(json!({
+            "protocolVersion": "2024-11-05",
+            "capabilities": { "tools": {} },
+            "serverInfo": {
+                "name": "juris-mcp",
+                "version": env!("CARGO_PKG_VERSION")
+            }
+        })),
+        "ping" => Ok(json!({})),
+        "tools/list" => Ok(json!({ "tools": tool_schemas() })),
+        "tools/call" => handle_tool_call(&params),
+        other => Err((-32601, format!("Method not found: {other}"))),
+    };
+
+    Some(match result {
+        Ok(res) => json!({
+            "jsonrpc": "2.0",
+            "id": id.unwrap_or(JsonValue::Null),
+            "result": res
+        }),
+        Err((code, message)) => json!({
+            "jsonrpc": "2.0",
+            "id": id.unwrap_or(JsonValue::Null),
+            "error": { "code": code, "message": message }
+        }),
+    })
+}
+
+fn tool_schemas() -> JsonValue {
+    json!([
+        {
+            "name": "juris_check",
+            "description": "Parse and statically check a .law or .law.md legal file (types, evidentiary lattice, discretionary effect boundaries, non-derogable authority supremacy).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string", "description": "Path to .law or .law.md file" },
+                    "source": { "type": "string", "description": "Inline source code (alternative to path)" },
+                    "filename": { "type": "string", "description": "Filename hint when passing inline source (e.g. statute.law.md)" }
+                }
+            }
+        },
+        {
+            "name": "juris_audit",
+            "description": "Run a cargo-geiger-style legal transparency audit: reports % pure rules, every discretionary block and adjudicator, safe harbors, retroactive rules, temporal gaps, and static conflicts.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string" },
+                    "source": { "type": "string" },
+                    "filename": { "type": "string" }
+                }
+            }
+        },
+        {
+            "name": "juris_eval",
+            "description": "Deterministically evaluate a legal rule under Kleene 3-valued logic (accepts 'unknown' facts), bitemporal dates (event_date, as_of), and optional judicial oracles. Returns exact value, NeedsAdjudication escalation, or minimal missing facts, plus a complete citation proof trace.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["rule"],
+                "properties": {
+                    "path": { "type": "string" },
+                    "source": { "type": "string" },
+                    "filename": { "type": "string" },
+                    "rule": { "type": "string", "description": "Rule name to evaluate" },
+                    "inputs": { "type": "object", "description": "Parameter name -> JSON value (use null or \"unknown\" for unknown facts)" },
+                    "event_date": { "type": "string", "description": "ISO date YYYY-MM-DD of real-world event" },
+                    "as_of": { "type": "string", "description": "ISO date YYYY-MM-DD of governing law snapshot" },
+                    "oracles": { "type": "object", "description": "Optional map of discretionary citation -> ruling value" }
+                }
+            }
+        },
+        {
+            "name": "juris_verify",
+            "description": "Formally verify all verify blocks in a legal file via SMT-LIB2 (Z3/CVC5), bitemporal ex post facto checks, authority conflict checks, and deontic consistency checks.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string" },
+                    "source": { "type": "string" },
+                    "filename": { "type": "string" }
+                }
+            }
+        },
+        {
+            "name": "juris_abduce",
+            "description": "What-if / abductive SMT solver: given partial known facts and a desired legal outcome, solves for concrete assignments to the unknown facts that satisfy the law.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["rule", "target"],
+                "properties": {
+                    "path": { "type": "string" },
+                    "source": { "type": "string" },
+                    "filename": { "type": "string" },
+                    "rule": { "type": "string" },
+                    "inputs": { "type": "object" },
+                    "target": { "type": "string", "description": "Desired outcome, e.g. 'true' or '$1000.00'" }
+                }
+            }
+        },
+        {
+            "name": "juris_simulate_deontic",
+            "description": "Simulate an event-driven deontic contract over a dated event timeline, tracking obligations, deadlines, breaches, contrary-to-duty cascades, and non-derogable statutory prohibitions.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["contract", "events", "horizon"],
+                "properties": {
+                    "path": { "type": "string" },
+                    "source": { "type": "string" },
+                    "filename": { "type": "string" },
+                    "contract": { "type": "string" },
+                    "params": { "type": "object" },
+                    "events": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "required": ["date", "action"],
+                            "properties": {
+                                "date": { "type": "string" },
+                                "actor": { "type": "string" },
+                                "action": { "type": "string" },
+                                "amount": { "type": "string" }
+                            }
+                        }
+                    },
+                    "horizon": { "type": "string", "description": "ISO date YYYY-MM-DD through which to check deadlines" }
+                }
+            }
+        },
+        {
+            "name": "juris_export_lean",
+            "description": "Export a checked .law or .law.md file to Lean 4 code with explicit discretionary axioms and theorem obligations.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string" },
+                    "source": { "type": "string" },
+                    "filename": { "type": "string" }
+                }
+            }
+        }
+    ])
+}
+
+fn load_checked(args: &JsonValue) -> Result<CheckedProgram, String> {
+    let (src, filename) = if let Some(path) = args.get("path").and_then(|v| v.as_str()) {
+        let content =
+            std::fs::read_to_string(path).map_err(|e| format!("failed to read `{path}`: {e}"))?;
+        (content, path.to_string())
+    } else if let Some(source) = args.get("source").and_then(|v| v.as_str()) {
+        let fname = args
+            .get("filename")
+            .and_then(|v| v.as_str())
+            .unwrap_or("inline.law")
+            .to_string();
+        (source.to_string(), fname)
+    } else {
+        return Err("either `path` or `source` must be provided".to_string());
+    };
+
+    let parsed = parse_source(&src, &filename).map_err(|e| e.render(&src))?;
+    check_program(&parsed).map_err(|errs| {
+        errs.iter()
+            .map(|e| e.render(&src))
+            .collect::<Vec<_>>()
+            .join("\n")
+    })
+}
+
+fn handle_tool_call(params: &JsonValue) -> Result<JsonValue, (i32, String)> {
+    let name = params
+        .get("name")
+        .and_then(JsonValue::as_str)
+        .ok_or_else(|| (-32602, "missing tool `name`".to_string()))?;
+    let args = params
+        .get("arguments")
+        .cloned()
+        .unwrap_or_else(|| json!({}));
+
+    let outcome: Result<JsonValue, String> = match name {
+        "juris_check" => load_checked(&args).map(|checked| {
+            json!({
+                "ok": true,
+                "source_name": checked.source_name,
+                "rules": checked.rules.len(),
+                "deontics": checked.deontics.len(),
+                "verifies": checked.verifies.len(),
+                "tests": checked.tests.len()
+            })
+        }),
+        "juris_audit" => load_checked(&args).and_then(|checked| {
+            let report = audit_program(&checked);
+            serde_json::to_value(report).map_err(|e| format!("serialization error: {e}"))
+        }),
+        "juris_eval" => (|| {
+            let checked = load_checked(&args)?;
+            let rule = args
+                .get("rule")
+                .and_then(|r| r.as_str())
+                .ok_or("missing `rule`")?;
+            let inputs = args
+                .get("inputs")
+                .and_then(|v| v.as_object())
+                .cloned()
+                .unwrap_or_default();
+            let mut opts = EvalOptions::default();
+            if let Some(ed) = args.get("event_date").and_then(|v| v.as_str()) {
+                opts.event_date = parse_iso_date(ed)?;
+            }
+            if let Some(ao) = args.get("as_of").and_then(|v| v.as_str()) {
+                opts.as_of = parse_iso_date(ao)?;
+            }
+            if let Some(oracles_obj) = args.get("oracles").and_then(|v| v.as_object()) {
+                let mut omap = OracleMap::new();
+                for (k, v) in oracles_obj {
+                    let parsed_v = json_to_oracle_value(v)?;
+                    omap.insert(k.clone(), parsed_v, Some("MCP oracle input".to_string()));
+                }
+                opts.oracles = omap;
+            }
+            let out =
+                eval_rule_from_json(&checked, rule, &inputs, opts).map_err(|e| e.to_string())?;
+            serde_json::to_value(out).map_err(|e| format!("serialization error: {e}"))
+        })(),
+        "juris_verify" => load_checked(&args).and_then(|checked| {
+            let report = verify_program(&checked);
+            serde_json::to_value(report).map_err(|e| format!("serialization error: {e}"))
+        }),
+        "juris_abduce" => (|| {
+            let checked = load_checked(&args)?;
+            let rule = args
+                .get("rule")
+                .and_then(|r| r.as_str())
+                .ok_or("missing `rule`")?;
+            let target = args
+                .get("target")
+                .and_then(|t| t.as_str())
+                .ok_or("missing `target`")?;
+            let inputs = args
+                .get("inputs")
+                .and_then(|v| v.as_object())
+                .cloned()
+                .unwrap_or_default();
+            let res = abduce_rule(&checked, rule, &inputs, target)?;
+            serde_json::to_value(res).map_err(|e| format!("serialization error: {e}"))
+        })(),
+        "juris_simulate_deontic" => (|| {
+            let checked = load_checked(&args)?;
+            let contract = args
+                .get("contract")
+                .and_then(|c| c.as_str())
+                .ok_or("missing `contract`")?;
+            let horizon_s = args
+                .get("horizon")
+                .and_then(|h| h.as_str())
+                .ok_or("missing `horizon`")?;
+            let horizon = parse_iso_date(horizon_s)?;
+
+            let mut param_map = BTreeMap::new();
+            if let Some(p_obj) = args.get("params").and_then(JsonValue::as_object)
+                && let Some(deontic) = checked.find_deontic(contract)
+            {
+                for (pname, pty) in &deontic.param_types {
+                    if let Some(jv) = p_obj.get(pname) {
+                        let val = Value::from_json_with_program(&checked, jv, pty, pname)?;
+                        param_map.insert(pname.clone(), val);
+                    }
+                }
+            }
+
+            let raw_events = args
+                .get("events")
+                .and_then(|v| v.as_array())
+                .ok_or("missing `events` array")?;
+            let mut events = Vec::new();
+            for ev in raw_events {
+                let d_s = ev
+                    .get("date")
+                    .and_then(|v| v.as_str())
+                    .ok_or("event missing `date`")?;
+                let action = ev
+                    .get("action")
+                    .and_then(|v| v.as_str())
+                    .ok_or("event missing `action`")?
+                    .to_string();
+                let actor = ev.get("actor").and_then(|v| v.as_str()).map(String::from);
+                let amount = if let Some(a) = ev.get("amount") {
+                    if let Some(s) = a.as_str() {
+                        Some(ExactDecimal::parse(
+                            s.trim().trim_start_matches('$').replace(',', "").as_str(),
+                        )?)
+                    } else if let Some(n) = a.as_f64() {
+                        Some(ExactDecimal::parse(&format!("{n:.6}"))?)
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                events.push(TimelineEvent {
+                    date: parse_iso_date(d_s)?,
+                    actor,
+                    action,
+                    amount,
+                });
+            }
+
+            let sim = simulate_deontic(
+                &checked,
+                contract,
+                param_map,
+                events,
+                horizon,
+                &EvalOptions::default(),
+            )
+            .map_err(|e| e.to_string())?;
+            serde_json::to_value(sim).map_err(|e| format!("serialization error: {e}"))
+        })(),
+        "juris_export_lean" => load_checked(&args).map(|checked| {
+            let lean_code = export_lean4(&checked);
+            json!({ "lean4": lean_code })
+        }),
+        other => return Err((-32602, format!("Unknown tool: {other}"))),
+    };
+
+    match outcome {
+        Ok(payload) => {
+            let text = serde_json::to_string_pretty(&payload)
+                .map_err(|e| (-32603, format!("JSON serialization error: {e}")))?;
+            Ok(json!({
+                "content": [{
+                    "type": "text",
+                    "text": text
+                }],
+                "isError": false
+            }))
+        }
+        Err(msg) => Ok(json!({
+            "content": [{
+                "type": "text",
+                "text": msg
+            }],
+            "isError": true
+        })),
+    }
+}
+
+fn json_to_oracle_value(v: &JsonValue) -> Result<Value, String> {
+    if let Some(b) = v.as_bool() {
+        Ok(Value::Bool(b))
+    } else if let Some(i) = v.as_i64() {
+        Ok(Value::Int(i128::from(i)))
+    } else if let Some(f) = v.as_f64() {
+        Ok(Value::Decimal(ExactDecimal::parse(&format!("{f:.6}"))?))
+    } else if let Some(s) = v.as_str() {
+        let t = s.trim();
+        if t.contains('$') {
+            Ok(Value::Money {
+                currency: "USD".to_string(),
+                amount: ExactDecimal::parse(&t.replace(['$', ','], ""))?,
+            })
+        } else if let Some(p) = t.strip_suffix('%') {
+            Ok(Value::Percent(ExactDecimal::parse_percent(p)?))
+        } else if t == "true" {
+            Ok(Value::Bool(true))
+        } else if t == "false" {
+            Ok(Value::Bool(false))
+        } else {
+            Ok(Value::String(t.to_string()))
+        }
+    } else {
+        Err(format!("unsupported oracle JSON value: {v}"))
+    }
+}
+
+/// Convenience helper checking whether an evaluation value suspended for human adjudication.
+pub const fn is_needs_adjudication(v: &EvalVal) -> bool {
+    v.is_needs_adjudication()
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, missing_docs)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mcp_initialize_list_and_eval_discretionary_boundary() {
+        let init = handle_request(&json!({"jsonrpc":"2.0","id":1,"method":"initialize"})).unwrap();
+        assert_eq!(init["result"]["serverInfo"]["name"], "juris-mcp");
+
+        let list = handle_request(&json!({"jsonrpc":"2.0","id":2,"method":"tools/list"})).unwrap();
+        assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 7);
+
+        let src = r#"
+rule check_expense(amount: Money<USD>) -> Money<USD> ! Discretionary<TaxCourt> {
+    let ok = discretionary("IRC §162(a)") adjudicator TaxCourt returns Bool {
+        safe_harbor "De Minimis" when amount <= $2_500.00 => true;
+        ask("Is this ordinary and necessary?")
+    };
+    if ok { amount } else { $0.00 }
+}
+"#;
+        // Under safe harbor -> pure!
+        let call_pure = handle_request(&json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": {
+                "name": "juris_eval",
+                "arguments": {
+                    "source": src,
+                    "rule": "check_expense",
+                    "inputs": { "amount": "$500.00" }
+                }
+            }
+        }))
+        .unwrap();
+        assert_eq!(call_pure["result"]["isError"], false);
+        let text = call_pure["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(text.contains("De Minimis"));
+        assert!(text.contains("\"used_discretion\": false"));
+
+        // Above safe harbor without oracle -> NeedsAdjudication!
+        let call_disc = handle_request(&json!({
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "tools/call",
+            "params": {
+                "name": "juris_eval",
+                "arguments": {
+                    "source": src,
+                    "rule": "check_expense",
+                    "inputs": { "amount": "$15000.00" }
+                }
+            }
+        }))
+        .unwrap();
+        let text2 = call_disc["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(text2.contains("NeedsAdjudication"));
+        assert!(text2.contains("TaxCourt"));
+    }
+}

@@ -1,0 +1,1395 @@
+use crate::bitemporal::is_retroactive;
+use crate::ir::{
+    CheckedDeontic, CheckedProgram, CheckedRepeal, CheckedRule, DiscretionarySite, EffectSummary,
+    EnumInfo, StructInfo,
+};
+use crate::types::Ty;
+use juris_syntax::ast::{
+    AuthorityTier, BinaryOp, Block, EffectSpec, EnumDecl, EvidenceStandard, Expr, ExprKind, Item,
+    NormKind, Pattern, PhysicalUnit, Program, Stmt, StructDecl, TemporalSpec, TestDecl, TypeExpr,
+    UnaryOp, VerifyDecl, VerifyKind,
+};
+use juris_syntax::span::Span;
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet};
+use thiserror::Error;
+
+/// Static diagnostic produced by [`check_program`].
+#[derive(Debug, Error, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[error("check error [{code}] at {span}: {message}")]
+pub struct CheckDiagnostic {
+    /// Stable diagnostic error code (e.g., `"E0202"` for undeclared discretionary effect).
+    pub code: String,
+    /// Human-readable error explanation.
+    pub message: String,
+    /// Exact source span in the `.law` or `.law.md` file.
+    pub span: Span,
+}
+
+impl CheckDiagnostic {
+    /// Construct a new [`CheckDiagnostic`].
+    pub fn new(code: impl Into<String>, message: impl Into<String>, span: Span) -> Self {
+        Self {
+            code: code.into(),
+            message: message.into(),
+            span,
+        }
+    }
+
+    /// Render this diagnostic with a source code snippet pointing at [`Self::span`].
+    pub fn render(&self, source: &str) -> String {
+        self.span
+            .render_snippet(source, &format!("[{}] {}", self.code, self.message))
+    }
+}
+
+/// Type-check, effect-check, evidence-check, and authority-check a parsed [`Program`].
+pub fn check_program(program: &Program) -> Result<CheckedProgram, Vec<CheckDiagnostic>> {
+    let mut checker = Checker::new(program);
+    checker.run()
+}
+
+struct Checker<'a> {
+    program: &'a Program,
+    diagnostics: Vec<CheckDiagnostic>,
+    structs: BTreeMap<String, StructInfo>,
+    enums: BTreeMap<String, EnumInfo>,
+    adjudicators: BTreeSet<String>,
+    parties: BTreeSet<String>,
+    rules: Vec<CheckedRule>,
+    repeals: Vec<CheckedRepeal>,
+    deontics: Vec<CheckedDeontic>,
+    verifies: Vec<VerifyDecl>,
+    tests: Vec<TestDecl>,
+}
+
+impl<'a> Checker<'a> {
+    const fn new(program: &'a Program) -> Self {
+        Self {
+            program,
+            diagnostics: Vec::new(),
+            structs: BTreeMap::new(),
+            enums: BTreeMap::new(),
+            adjudicators: BTreeSet::new(),
+            parties: BTreeSet::new(),
+            rules: Vec::new(),
+            repeals: Vec::new(),
+            deontics: Vec::new(),
+            verifies: Vec::new(),
+            tests: Vec::new(),
+        }
+    }
+
+    fn err(&mut self, code: &str, msg: impl Into<String>, span: Span) {
+        self.diagnostics.push(CheckDiagnostic::new(code, msg, span));
+    }
+
+    fn run(&mut self) -> Result<CheckedProgram, Vec<CheckDiagnostic>> {
+        // Pass 1: Collect nominal types, adjudicators, parties, and contextual authority/domain
+        let mut active_authority = (AuthorityTier::StatuteFederal, false);
+        let mut active_domain = "General".to_string();
+
+        for item in &self.program.items {
+            match item {
+                Item::Struct(s) => {
+                    self.structs.insert(
+                        s.name.clone(),
+                        StructInfo {
+                            name: s.name.clone(),
+                            fields: Vec::new(),
+                            decl: s.clone(),
+                        },
+                    );
+                }
+                Item::Enum(e) => {
+                    self.enums.insert(
+                        e.name.clone(),
+                        EnumInfo {
+                            name: e.name.clone(),
+                            variants: Vec::new(),
+                            decl: e.clone(),
+                        },
+                    );
+                }
+                Item::Adjudicator(a) => {
+                    self.adjudicators.insert(a.name.clone());
+                }
+                Item::Party(p) => {
+                    for name in &p.names {
+                        self.parties.insert(name.clone());
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        // Resolve struct field types and enum variant payload types
+        let struct_decls: Vec<StructDecl> = self.structs.values().map(|s| s.decl.clone()).collect();
+        for sd in struct_decls {
+            let mut resolved_fields = Vec::new();
+            for f in &sd.fields {
+                let ty = self.resolve_type(&f.ty);
+                resolved_fields.push((f.name.clone(), ty));
+            }
+            if let Some(info) = self.structs.get_mut(&sd.name) {
+                info.fields = resolved_fields;
+            }
+        }
+
+        let enum_decls: Vec<EnumDecl> = self.enums.values().map(|e| e.decl.clone()).collect();
+        for ed in enum_decls {
+            let mut resolved_variants = Vec::new();
+            for v in &ed.variants {
+                let payload = v.payload.as_ref().map(|t| self.resolve_type(t));
+                resolved_variants.push((v.name.clone(), payload));
+            }
+            if let Some(info) = self.enums.get_mut(&ed.name) {
+                info.variants = resolved_variants;
+            }
+        }
+
+        // Pass 2: Collect rule signatures, repeals, deontics, verifies, tests with active authority/domain
+        for item in &self.program.items {
+            match item {
+                Item::Authority(a) => {
+                    active_authority = (a.tier.clone(), a.non_derogable);
+                }
+                Item::Domain(d) => {
+                    active_domain.clone_from(&d.domain);
+                }
+                Item::Rule(r) => {
+                    let r = r.as_ref();
+                    let (authority, non_derogable) = r
+                        .authority
+                        .clone()
+                        .unwrap_or_else(|| active_authority.clone());
+                    let domain = r.domain.clone().unwrap_or_else(|| active_domain.clone());
+                    let param_types: Vec<(String, Ty)> = r
+                        .params
+                        .iter()
+                        .map(|p| (p.name.clone(), self.resolve_type(&p.ty)))
+                        .collect();
+                    let return_type = self.resolve_type(&r.return_type);
+                    self.validate_temporal(&r.temporal, &r.name, &r.span);
+
+                    let mut effects = EffectSummary {
+                        is_fixpoint: r.is_fixpoint,
+                        ..Default::default()
+                    };
+                    for eff in &r.declared_effects {
+                        match eff {
+                            EffectSpec::Discretionary(adjs) => {
+                                for a in adjs {
+                                    effects.discretionary_adjudicators.insert(a.clone());
+                                    self.adjudicators.insert(a.clone());
+                                }
+                            }
+                            EffectSpec::Deontic => effects.has_deontic = true,
+                        }
+                    }
+
+                    self.rules.push(CheckedRule {
+                        name: r.name.clone(),
+                        param_types,
+                        return_type,
+                        authority,
+                        non_derogable,
+                        domain,
+                        temporal: r.temporal.clone(),
+                        is_retroactive: is_retroactive(&r.temporal),
+                        inferred_effects: effects,
+                        discretionary_sites: Vec::new(),
+                        decl: r.clone(),
+                    });
+                }
+                Item::Repeal(rep) => {
+                    let (authority, non_derogable) = rep
+                        .authority
+                        .clone()
+                        .unwrap_or_else(|| active_authority.clone());
+                    self.validate_temporal(&rep.temporal, &rep.target, &rep.span);
+                    self.repeals.push(CheckedRepeal {
+                        target: rep.target.clone(),
+                        authority,
+                        non_derogable,
+                        temporal: rep.temporal.clone(),
+                        is_retroactive: is_retroactive(&rep.temporal),
+                        decl: rep.clone(),
+                    });
+                }
+                Item::Deontic(d) => {
+                    let (authority, non_derogable) = d
+                        .authority
+                        .clone()
+                        .unwrap_or_else(|| active_authority.clone());
+                    let domain = d.domain.clone().unwrap_or_else(|| active_domain.clone());
+                    let param_types: Vec<(String, Ty)> = d
+                        .params
+                        .iter()
+                        .map(|p| (p.name.clone(), self.resolve_type(&p.ty)))
+                        .collect();
+                    self.validate_temporal(&d.temporal, &d.name, &d.span);
+                    self.deontics.push(CheckedDeontic {
+                        name: d.name.clone(),
+                        param_types,
+                        authority,
+                        non_derogable,
+                        domain,
+                        temporal: d.temporal.clone(),
+                        is_retroactive: is_retroactive(&d.temporal),
+                        decl: d.clone(),
+                    });
+                }
+                Item::Verify(v) => self.verifies.push(v.clone()),
+                Item::Test(t) => self.tests.push(t.clone()),
+                _ => {}
+            }
+        }
+
+        // Pass 3: Check authority supremacy & non_derogable overrides/amends/repeals
+        self.check_authority_and_targets();
+
+        // Pass 4: Type-check, evidence-check, and effect-check rule bodies
+        for idx in 0..self.rules.len() {
+            self.check_rule_body(idx);
+        }
+
+        // Pass 5: Check deontic bodies & statutory non-derogable floor violations
+        self.check_deontics();
+
+        // Pass 6: Type-check verify and test blocks
+        self.check_verifies_and_tests();
+
+        if self.diagnostics.is_empty() {
+            Ok(CheckedProgram {
+                source_name: self.program.source_name.clone(),
+                is_literate: self.program.is_literate,
+                structs: self.structs.clone(),
+                enums: self.enums.clone(),
+                adjudicators: self.adjudicators.clone(),
+                parties: self.parties.clone(),
+                rules: self.rules.clone(),
+                repeals: self.repeals.clone(),
+                deontics: self.deontics.clone(),
+                verifies: self.verifies.clone(),
+                tests: self.tests.clone(),
+            })
+        } else {
+            Err(self.diagnostics.clone())
+        }
+    }
+
+    fn validate_temporal(&mut self, t: &TemporalSpec, name: &str, span: &Span) {
+        if let (Some(start), Some(end)) = (t.effective_start, t.effective_end)
+            && end < start
+        {
+            self.err(
+                "E0401",
+                format!(
+                    "invalid effective window on '{name}': end date {end} precedes start date {start}"
+                ),
+                span.clone(),
+            );
+        }
+    }
+
+    fn resolve_type(&mut self, te: &TypeExpr) -> Ty {
+        match te {
+            TypeExpr::Named(name, span) => match name.as_str() {
+                "Bool" => Ty::Bool,
+                "Int" => Ty::Int,
+                "Decimal" => Ty::Decimal,
+                "Percent" => Ty::Percent,
+                "Date" => Ty::Date,
+                "Duration" => Ty::Duration,
+                "String" => Ty::String,
+                "Party" => Ty::Party,
+                "Norm" => Ty::Norm,
+                "Unit" => Ty::Unit,
+                "Feet" => Ty::Physical(PhysicalUnit::Feet),
+                "SqFt" => Ty::Physical(PhysicalUnit::SqFt),
+                "Mph" => Ty::Physical(PhysicalUnit::Mph),
+                "Acres" => Ty::Physical(PhysicalUnit::Acres),
+                other => {
+                    if self.structs.contains_key(other) {
+                        Ty::Struct(other.to_string())
+                    } else if self.enums.contains_key(other) {
+                        Ty::Enum(other.to_string())
+                    } else {
+                        self.err("E0101", format!("unknown type `{other}`"), span.clone());
+                        Ty::Any
+                    }
+                }
+            },
+            TypeExpr::Money { currency, .. } => Ty::Money(currency.clone()),
+            TypeExpr::Proven {
+                inner, standard, ..
+            } => {
+                let inner_ty = self.resolve_type(inner);
+                Ty::Proven(Box::new(inner_ty), *standard)
+            }
+            TypeExpr::Presumed {
+                inner,
+                rebuttable_by,
+                standard,
+                ..
+            } => {
+                let inner_ty = self.resolve_type(inner);
+                Ty::Presumed {
+                    inner: Box::new(inner_ty),
+                    rebuttable_by: rebuttable_by.clone(),
+                    standard: *standard,
+                }
+            }
+            TypeExpr::List(inner, _) => Ty::List(Box::new(self.resolve_type(inner))),
+            TypeExpr::Map(k, v, _) => Ty::Map(
+                Box::new(self.resolve_type(k)),
+                Box::new(self.resolve_type(v)),
+            ),
+            TypeExpr::Bounded {
+                inner,
+                min,
+                max,
+                inclusive,
+                ..
+            } => {
+                let inner_ty = self.resolve_type(inner);
+                Ty::Bounded {
+                    inner: Box::new(inner_ty),
+                    min: format_bound_expr(min),
+                    max: format_bound_expr(max),
+                    inclusive: *inclusive,
+                }
+            }
+        }
+    }
+
+    fn check_authority_and_targets(&mut self) {
+        struct RuleTargetSnap {
+            name: String,
+            auth: AuthorityTier,
+            non_derogable: bool,
+            overrides: Option<String>,
+            amends: Option<String>,
+            span: Span,
+        }
+
+        let rule_snapshot: Vec<RuleTargetSnap> = self
+            .rules
+            .iter()
+            .map(|r| RuleTargetSnap {
+                name: r.name.clone(),
+                auth: r.authority.clone(),
+                non_derogable: r.non_derogable,
+                overrides: r.decl.overrides.clone(),
+                amends: r.decl.amends.clone(),
+                span: r.decl.span.clone(),
+            })
+            .collect();
+
+        for snap in &rule_snapshot {
+            for (kind, target_opt) in [("overrides", &snap.overrides), ("amends", &snap.amends)] {
+                if let Some(target_name) = target_opt {
+                    let targets: Vec<&RuleTargetSnap> = rule_snapshot
+                        .iter()
+                        .filter(|t| &t.name == target_name)
+                        .collect();
+                    if targets.is_empty() {
+                        self.err(
+                            "E0301",
+                            format!("rule `{}` {kind} unknown rule `{target_name}`", snap.name),
+                            snap.span.clone(),
+                        );
+                    } else {
+                        for t in targets {
+                            if t.non_derogable && snap.auth.rank() < t.auth.rank() {
+                                self.err(
+                                    "E0302",
+                                    format!(
+                                        "non-derogable authority violation: `{}` ({}) cannot {kind} non-derogable rule `{target_name}` ({})",
+                                        snap.name, snap.auth, t.auth
+                                    ),
+                                    snap.span.clone(),
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        let repeal_snapshot: Vec<(String, AuthorityTier, Span)> = self
+            .repeals
+            .iter()
+            .map(|r| (r.target.clone(), r.authority.clone(), r.decl.span.clone()))
+            .collect();
+
+        for (target_name, auth, span) in repeal_snapshot {
+            let targets: Vec<&RuleTargetSnap> = rule_snapshot
+                .iter()
+                .filter(|t| t.name == target_name)
+                .collect();
+            if targets.is_empty() {
+                self.err(
+                    "E0301",
+                    format!("repeals targets unknown rule `{target_name}`"),
+                    span,
+                );
+            } else {
+                for t in targets {
+                    if t.non_derogable && auth.rank() < t.auth.rank() {
+                        self.err(
+                            "E0302",
+                            format!(
+                                "non-derogable authority violation: {auth} cannot repeal non-derogable rule `{target_name}` ({})",
+                                t.auth
+                            ),
+                            span.clone(),
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    fn check_rule_body(&mut self, rule_idx: usize) {
+        let rule = self.rules[rule_idx].clone();
+        let mut env: BTreeMap<String, Ty> = BTreeMap::new();
+        for (pname, pty) in &rule.param_types {
+            env.insert(pname.clone(), pty.clone());
+        }
+        for party in &self.parties {
+            env.insert(party.clone(), Ty::Party);
+        }
+
+        let mut inferred_adjs: BTreeSet<String> = BTreeSet::new();
+        let mut sites: Vec<DiscretionarySite> = Vec::new();
+
+        let body_ty = self.check_block(
+            &rule.decl.body,
+            &env,
+            &rule.return_type,
+            &rule.name,
+            &mut inferred_adjs,
+            &mut sites,
+        );
+
+        if let Err(msg) = body_ty.is_assignable_to(&rule.return_type) {
+            self.err(
+                "E0102",
+                format!("rule `{}` return type error: {msg}", rule.name),
+                rule.decl.body.span.clone(),
+            );
+        }
+
+        // Enforce Rust-style `discretionary` effect discipline!
+        let mut declared_adjs: BTreeSet<String> = BTreeSet::new();
+        for eff in &rule.decl.declared_effects {
+            if let EffectSpec::Discretionary(adjs) = eff {
+                for a in adjs {
+                    declared_adjs.insert(a.clone());
+                }
+            }
+        }
+
+        if rule.decl.explicitly_pure && !inferred_adjs.is_empty() {
+            self.err(
+                "E0201",
+                format!(
+                    "pure rule `{}` cannot invoke discretionary adjudication ({:?})",
+                    rule.name, inferred_adjs
+                ),
+                rule.decl.span.clone(),
+            );
+        } else {
+            for adj in &inferred_adjs {
+                if !declared_adjs.contains(adj) {
+                    self.err(
+                        "E0202",
+                        format!(
+                            "undeclared discretionary effect in rule `{}`: invokes adjudicator `{adj}` without declaring `! Discretionary<{adj}>` in signature",
+                            rule.name
+                        ),
+                        rule.decl.span.clone(),
+                    );
+                }
+            }
+        }
+
+        // Check grandfather_if expression if present
+        if let Some(gf) = &rule.decl.grandfather_if {
+            let mut gf_adjs = BTreeSet::new();
+            let mut gf_sites = Vec::new();
+            let gf_ty = self.check_expr(gf, &mut env, &rule.name, &mut gf_adjs, &mut gf_sites);
+            if let Err(msg) = gf_ty.is_assignable_to(&Ty::Bool) {
+                self.err(
+                    "E0103",
+                    format!("grandfather_if predicate must be Bool: {msg}"),
+                    gf.span.clone(),
+                );
+            }
+        }
+
+        let r = &mut self.rules[rule_idx];
+        r.inferred_effects.discretionary_adjudicators = inferred_adjs;
+        r.discretionary_sites = sites;
+    }
+
+    fn check_block(
+        &mut self,
+        block: &Block,
+        env: &BTreeMap<String, Ty>,
+        expected_return: &Ty,
+        rule_name: &str,
+        adjs: &mut BTreeSet<String>,
+        sites: &mut Vec<DiscretionarySite>,
+    ) -> Ty {
+        let mut local_env = env.clone();
+        let mut last_ty = Ty::Unit;
+        for stmt in &block.stmts {
+            match stmt {
+                Stmt::Let {
+                    name,
+                    ty,
+                    value,
+                    span,
+                } => {
+                    let val_ty = self.check_expr(value, &mut local_env, rule_name, adjs, sites);
+                    let bound_ty = if let Some(annot) = ty {
+                        let resolved = self.resolve_type(annot);
+                        if let Err(msg) = val_ty.is_assignable_to(&resolved) {
+                            self.err(
+                                "E0104",
+                                format!("let binding `{name}` type error: {msg}"),
+                                span.clone(),
+                            );
+                        }
+                        resolved
+                    } else {
+                        val_ty
+                    };
+                    local_env.insert(name.clone(), bound_ty);
+                }
+                Stmt::Require {
+                    cond,
+                    else_expr,
+                    span,
+                } => {
+                    let cty = self.check_expr(cond, &mut local_env, rule_name, adjs, sites);
+                    if *cty.base_type() != Ty::Bool && !matches!(cty, Ty::Any) {
+                        self.err(
+                            "E0105",
+                            format!("`require` condition must be Bool, found `{cty}`"),
+                            cond.span.clone(),
+                        );
+                    }
+                    let ety = self.check_expr(else_expr, &mut local_env, rule_name, adjs, sites);
+                    if let Err(msg) = ety.is_assignable_to(expected_return) {
+                        self.err(
+                            "E0106",
+                            format!("`require ... else` return type error: {msg}"),
+                            span.clone(),
+                        );
+                    }
+                }
+                Stmt::Return { value, span } => {
+                    let vty = self.check_expr(value, &mut local_env, rule_name, adjs, sites);
+                    if let Err(msg) = vty.is_assignable_to(expected_return) {
+                        self.err(
+                            "E0102",
+                            format!("`return` type mismatch: {msg}"),
+                            span.clone(),
+                        );
+                    }
+                    last_ty = vty;
+                }
+                Stmt::Expr { expr, .. } => {
+                    last_ty = self.check_expr(expr, &mut local_env, rule_name, adjs, sites);
+                }
+            }
+        }
+        block.tail.as_ref().map_or(last_ty, |tail| {
+            self.check_expr(tail, &mut local_env, rule_name, adjs, sites)
+        })
+    }
+
+    fn check_expr(
+        &mut self,
+        expr: &Expr,
+        env: &mut BTreeMap<String, Ty>,
+        rule_name: &str,
+        adjs: &mut BTreeSet<String>,
+        sites: &mut Vec<DiscretionarySite>,
+    ) -> Ty {
+        match &expr.kind {
+            ExprKind::IntLit(_) => Ty::Int,
+            ExprKind::DecimalLit(_) => Ty::Decimal,
+            ExprKind::MoneyLit { currency, .. } => Ty::Money(currency.clone()),
+            ExprKind::PercentLit(_) => Ty::Percent,
+            ExprKind::DateLit(_) => Ty::Date,
+            ExprKind::DurationLit { .. } => Ty::Duration,
+            ExprKind::PhysicalLit { unit, .. } => Ty::Physical(*unit),
+            ExprKind::BoolLit(_) => Ty::Bool,
+            ExprKind::UnknownLit | ExprKind::Lambda { .. } => Ty::Any,
+            ExprKind::StringLit(_) => Ty::String,
+            ExprKind::Ident(name) => {
+                if let Some(ty) = env.get(name) {
+                    ty.clone()
+                } else if self.parties.contains(name) {
+                    Ty::Party
+                } else if let Some(r) = self.rules.iter().find(|r| &r.name == name) {
+                    r.return_type.clone()
+                } else {
+                    self.err(
+                        "E0110",
+                        format!("undefined identifier `{name}`"),
+                        expr.span.clone(),
+                    );
+                    Ty::Any
+                }
+            }
+            ExprKind::Path(segs) => {
+                if segs.len() == 2
+                    && let Some(enum_info) = self.enums.get(&segs[0])
+                {
+                    if enum_info.variants.iter().any(|(v, _)| v == &segs[1]) {
+                        return Ty::Enum(segs[0].clone());
+                    }
+                    self.err(
+                        "E0111",
+                        format!("enum `{}` has no variant `{}`", segs[0], segs[1]),
+                        expr.span.clone(),
+                    );
+                    return Ty::Any;
+                }
+                self.err(
+                    "E0111",
+                    format!("unresolved path `{}`", segs.join("::")),
+                    expr.span.clone(),
+                );
+                Ty::Any
+            }
+            ExprKind::ListLit(elems) => {
+                if elems.is_empty() {
+                    Ty::List(Box::new(Ty::Any))
+                } else {
+                    let first = self.check_expr(&elems[0], env, rule_name, adjs, sites);
+                    for el in &elems[1..] {
+                        let ety = self.check_expr(el, env, rule_name, adjs, sites);
+                        if let Err(msg) = ety.is_assignable_to(&first) {
+                            self.err(
+                                "E0112",
+                                format!("inconsistent list element type: {msg}"),
+                                el.span.clone(),
+                            );
+                        }
+                    }
+                    Ty::List(Box::new(first))
+                }
+            }
+            ExprKind::StructLit { name, fields } => {
+                let Some(sinfo) = self.structs.get(name).cloned() else {
+                    self.err(
+                        "E0113",
+                        format!("unknown struct `{name}`"),
+                        expr.span.clone(),
+                    );
+                    return Ty::Any;
+                };
+                let mut seen = BTreeSet::new();
+                for (fname, fexpr) in fields {
+                    seen.insert(fname.clone());
+                    let actual = self.check_expr(fexpr, env, rule_name, adjs, sites);
+                    if let Some((_, expected)) = sinfo.fields.iter().find(|(f, _)| f == fname) {
+                        if let Err(msg) = actual.is_assignable_to(expected) {
+                            self.err(
+                                "E0114",
+                                format!("struct `{name}` field `{fname}` type error: {msg}"),
+                                fexpr.span.clone(),
+                            );
+                        }
+                    } else {
+                        self.err(
+                            "E0115",
+                            format!("struct `{name}` has no field `{fname}`"),
+                            fexpr.span.clone(),
+                        );
+                    }
+                }
+                for (fname, _) in &sinfo.fields {
+                    if !seen.contains(fname) {
+                        self.err(
+                            "E0116",
+                            format!("missing required field `{fname}` in struct `{name}`"),
+                            expr.span.clone(),
+                        );
+                    }
+                }
+                Ty::Struct(name.clone())
+            }
+            ExprKind::Unary { op, expr: inner } => {
+                let ity = self.check_expr(inner, env, rule_name, adjs, sites);
+                let std = ity.evidence_standard();
+                match op {
+                    UnaryOp::Not => {
+                        if *ity.base_type() != Ty::Bool && !matches!(ity, Ty::Any) {
+                            self.err(
+                                "E0117",
+                                format!("logical `!` requires Bool, found `{ity}`"),
+                                expr.span.clone(),
+                            );
+                        }
+                        Ty::Bool.with_evidence(std)
+                    }
+                    UnaryOp::Neg => ity,
+                }
+            }
+            ExprKind::Binary { op, left, right } => {
+                let lty = self.check_expr(left, env, rule_name, adjs, sites);
+                let rty = self.check_expr(right, env, rule_name, adjs, sites);
+                self.check_binary(*op, &lty, &rty, &expr.span)
+            }
+            ExprKind::InList { item, list } => {
+                let ity = self.check_expr(item, env, rule_name, adjs, sites);
+                let lty = self.check_expr(list, env, rule_name, adjs, sites);
+                match lty.base_type() {
+                    Ty::List(elem_ty) => {
+                        if let Err(msg) = ity.is_assignable_to(elem_ty) {
+                            self.err(
+                                "E0118",
+                                format!("`in` element type mismatch: {msg}"),
+                                expr.span.clone(),
+                            );
+                        }
+                    }
+                    Ty::Any => {}
+                    other => {
+                        self.err(
+                            "E0118",
+                            format!("right-hand side of `in` must be a List, found `{other}`"),
+                            list.span.clone(),
+                        );
+                    }
+                }
+                Ty::Bool.with_evidence(ity.evidence_standard().min(lty.evidence_standard()))
+            }
+            ExprKind::FieldAccess { target, field } => {
+                let tty = self.check_expr(target, env, rule_name, adjs, sites);
+                match tty.base_type() {
+                    Ty::Struct(sname) => {
+                        if let Some(sinfo) = self.structs.get(sname)
+                            && let Some((_, fty)) = sinfo.fields.iter().find(|(f, _)| f == field)
+                        {
+                            return fty.clone();
+                        }
+                        self.err(
+                            "E0119",
+                            format!("struct `{sname}` has no field `{field}`"),
+                            expr.span.clone(),
+                        );
+                        Ty::Any
+                    }
+                    Ty::Date if matches!(field.as_str(), "year" | "month" | "day") => Ty::Int,
+                    Ty::Any => Ty::Any,
+                    other => {
+                        self.err(
+                            "E0119",
+                            format!("cannot access field `{field}` on type `{other}`"),
+                            expr.span.clone(),
+                        );
+                        Ty::Any
+                    }
+                }
+            }
+            ExprKind::Index { target, index } => {
+                let tty = self.check_expr(target, env, rule_name, adjs, sites);
+                let ity = self.check_expr(index, env, rule_name, adjs, sites);
+                if *ity.base_type() != Ty::Int && !matches!(ity, Ty::Any) {
+                    self.err(
+                        "E0120",
+                        format!("index must be Int, found `{ity}`"),
+                        index.span.clone(),
+                    );
+                }
+                match tty.base_type() {
+                    Ty::List(el) => (**el).clone(),
+                    Ty::Any => Ty::Any,
+                    other => {
+                        self.err(
+                            "E0120",
+                            format!("cannot index type `{other}`"),
+                            expr.span.clone(),
+                        );
+                        Ty::Any
+                    }
+                }
+            }
+            ExprKind::Call { callee, args } => {
+                self.check_call(callee, args, env, rule_name, adjs, sites, &expr.span)
+            }
+            ExprKind::If {
+                cond,
+                then_branch,
+                else_branch,
+            } => {
+                let cty = self.check_expr(cond, env, rule_name, adjs, sites);
+                if *cty.base_type() != Ty::Bool && !matches!(cty, Ty::Any) {
+                    self.err(
+                        "E0121",
+                        format!("`if` condition must be Bool, found `{cty}`"),
+                        cond.span.clone(),
+                    );
+                }
+                let then_ty = self.check_block(then_branch, env, &Ty::Any, rule_name, adjs, sites);
+                else_branch.as_ref().map_or(Ty::Unit, |eb| {
+                    let else_ty = self.check_expr(eb, env, rule_name, adjs, sites);
+                    let std = cty
+                        .evidence_standard()
+                        .min(then_ty.evidence_standard())
+                        .min(else_ty.evidence_standard());
+                    if then_ty.base_type() != else_ty.base_type()
+                        && !matches!(then_ty, Ty::Any)
+                        && !matches!(else_ty, Ty::Any)
+                    {
+                        self.err(
+                            "E0122",
+                            format!("`if`/`else` branch mismatch: `{then_ty}` vs `{else_ty}`"),
+                            expr.span.clone(),
+                        );
+                    }
+                    then_ty.with_evidence(std)
+                })
+            }
+            ExprKind::Match { scrutinee, arms } => {
+                let scrutinee_ty = self.check_expr(scrutinee, env, rule_name, adjs, sites);
+                let mut result_ty: Option<Ty> = None;
+                for arm in arms {
+                    let mut arm_env = env.clone();
+                    if let Pattern::Ident(var) = &arm.pattern {
+                        arm_env.insert(var.clone(), scrutinee_ty.clone());
+                    }
+                    let bty = self.check_expr(&arm.body, &mut arm_env, rule_name, adjs, sites);
+                    if let Some(prev) = &result_ty {
+                        if prev.base_type() != bty.base_type()
+                            && !matches!(prev, Ty::Any)
+                            && !matches!(bty, Ty::Any)
+                        {
+                            self.err(
+                                "E0123",
+                                format!("`match` arm type mismatch: `{prev}` vs `{bty}`"),
+                                arm.span.clone(),
+                            );
+                        }
+                    } else {
+                        result_ty = Some(bty);
+                    }
+                }
+                result_ty.unwrap_or(Ty::Unit)
+            }
+            ExprKind::Block(b) => self.check_block(b, env, &Ty::Any, rule_name, adjs, sites),
+            ExprKind::Discretionary(d) => {
+                let ret_ty = self.resolve_type(&d.return_type);
+                adjs.insert(d.adjudicator.clone());
+                self.adjudicators.insert(d.adjudicator.clone());
+
+                let mut sh_names = Vec::new();
+                for sh in &d.safe_harbors {
+                    sh_names.push(sh.name.clone());
+                    let cty = self.check_expr(&sh.condition, env, rule_name, adjs, sites);
+                    if *cty.base_type() != Ty::Bool && !matches!(cty, Ty::Any) {
+                        self.err(
+                            "E0203",
+                            format!(
+                                "safe_harbor `{}` condition must be Bool, found `{cty}`",
+                                sh.name
+                            ),
+                            sh.condition.span.clone(),
+                        );
+                    }
+                    let rty = self.check_expr(&sh.result, env, rule_name, adjs, sites);
+                    if let Err(msg) = rty.is_assignable_to(&ret_ty) {
+                        self.err(
+                            "E0204",
+                            format!("safe_harbor `{}` result mismatch: {msg}", sh.name),
+                            sh.result.span.clone(),
+                        );
+                    }
+                }
+
+                sites.push(DiscretionarySite {
+                    rule_name: rule_name.to_string(),
+                    citation: d.citation.clone(),
+                    adjudicator: d.adjudicator.clone(),
+                    return_type: ret_ty.to_string(),
+                    safe_harbor_count: d.safe_harbors.len(),
+                    safe_harbor_names: sh_names,
+                    factors: d.factors.clone(),
+                    prompt: d.prompt.clone(),
+                    span: expr.span.clone(),
+                });
+
+                ret_ty
+            }
+            ExprKind::Presumed {
+                default_expr,
+                rebuttable_by,
+                standard,
+                rebuttal,
+            } => {
+                let dty = self.check_expr(default_expr, env, rule_name, adjs, sites);
+                let _rty = self.check_expr(rebuttal, env, rule_name, adjs, sites);
+                Ty::Presumed {
+                    inner: Box::new(dty.base_type().clone()),
+                    rebuttable_by: Some(rebuttable_by.clone()),
+                    standard: *standard,
+                }
+            }
+        }
+    }
+
+    fn check_binary(&mut self, op: BinaryOp, lty: &Ty, rty: &Ty, span: &Span) -> Ty {
+        let std = lty.evidence_standard().min(rty.evidence_standard());
+        let l = lty.base_type();
+        let r = rty.base_type();
+
+        if matches!(l, Ty::Any) || matches!(r, Ty::Any) {
+            return match op {
+                BinaryOp::Eq
+                | BinaryOp::Ne
+                | BinaryOp::Lt
+                | BinaryOp::Le
+                | BinaryOp::Gt
+                | BinaryOp::Ge
+                | BinaryOp::And
+                | BinaryOp::Or => Ty::Bool.with_evidence(std),
+                _ => {
+                    if matches!(l, Ty::Any) {
+                        rty.clone()
+                    } else {
+                        lty.clone()
+                    }
+                }
+            };
+        }
+
+        match op {
+            BinaryOp::And | BinaryOp::Or => {
+                if *l != Ty::Bool || *r != Ty::Bool {
+                    self.err(
+                        "E0130",
+                        format!(
+                            "logical operator requires Bool operands, found `{lty}` and `{rty}`"
+                        ),
+                        span.clone(),
+                    );
+                }
+                Ty::Bool.with_evidence(std)
+            }
+            BinaryOp::Eq | BinaryOp::Ne => {
+                if l != r
+                    && !matches!(
+                        (l, r),
+                        (Ty::Int, Ty::Decimal)
+                            | (Ty::Decimal, Ty::Int)
+                            | (Ty::String, Ty::Party)
+                            | (Ty::Party, Ty::String)
+                    )
+                {
+                    self.err(
+                        "E0131",
+                        format!("cannot compare incompatible types `{lty}` and `{rty}`"),
+                        span.clone(),
+                    );
+                }
+                Ty::Bool.with_evidence(std)
+            }
+            BinaryOp::Lt | BinaryOp::Le | BinaryOp::Gt | BinaryOp::Ge => {
+                if l != r && !matches!((l, r), (Ty::Int, Ty::Decimal) | (Ty::Decimal, Ty::Int)) {
+                    self.err(
+                        "E0132",
+                        format!("cannot order incompatible types `{lty}` and `{rty}`"),
+                        span.clone(),
+                    );
+                }
+                Ty::Bool.with_evidence(std)
+            }
+            BinaryOp::Add | BinaryOp::Sub => match (l, r) {
+                (Ty::Int, Ty::Int) => Ty::Int.with_evidence(std),
+                (Ty::Decimal | Ty::Int, Ty::Decimal) | (Ty::Decimal, Ty::Int) => {
+                    Ty::Decimal.with_evidence(std)
+                }
+                (Ty::Percent, Ty::Percent) => Ty::Percent.with_evidence(std),
+                (Ty::Money(c1), Ty::Money(c2)) if c1 == c2 => {
+                    Ty::Money(c1.clone()).with_evidence(std)
+                }
+                (Ty::Physical(u1), Ty::Physical(u2)) if u1 == u2 => {
+                    Ty::Physical(*u1).with_evidence(std)
+                }
+                (Ty::Date, Ty::Duration) => Ty::Date.with_evidence(std),
+                (Ty::Date, Ty::Date) if op == BinaryOp::Sub => Ty::Duration.with_evidence(std),
+                (Ty::Duration, Ty::Duration) => Ty::Duration.with_evidence(std),
+                _ => {
+                    self.err(
+                        "E0133",
+                        format!("incompatible types for arithmetic `{op:?}`: `{lty}` and `{rty}`"),
+                        span.clone(),
+                    );
+                    Ty::Any
+                }
+            },
+            BinaryOp::Mul => match (l, r) {
+                (Ty::Int, Ty::Int) => Ty::Int.with_evidence(std),
+                (Ty::Decimal | Ty::Int, Ty::Decimal) | (Ty::Decimal, Ty::Int) => {
+                    Ty::Decimal.with_evidence(std)
+                }
+                (Ty::Money(c), Ty::Percent | Ty::Decimal | Ty::Int)
+                | (Ty::Percent | Ty::Decimal | Ty::Int, Ty::Money(c)) => {
+                    Ty::Money(c.clone()).with_evidence(std)
+                }
+                (Ty::Percent, Ty::Percent | Ty::Decimal) | (Ty::Decimal, Ty::Percent) => {
+                    Ty::Percent.with_evidence(std)
+                }
+                (Ty::Physical(PhysicalUnit::Feet), Ty::Physical(PhysicalUnit::Feet)) => {
+                    Ty::Physical(PhysicalUnit::SqFt).with_evidence(std)
+                }
+                (Ty::Physical(u), Ty::Int | Ty::Decimal | Ty::Percent)
+                | (Ty::Int | Ty::Decimal | Ty::Percent, Ty::Physical(u)) => {
+                    Ty::Physical(*u).with_evidence(std)
+                }
+                _ => {
+                    self.err(
+                        "E0134",
+                        format!("incompatible types for `*`: `{lty}` and `{rty}`"),
+                        span.clone(),
+                    );
+                    Ty::Any
+                }
+            },
+            BinaryOp::Div => match (l, r) {
+                (Ty::Int | Ty::Decimal, Ty::Int | Ty::Decimal) => Ty::Decimal.with_evidence(std),
+                (Ty::Money(c), Ty::Int | Ty::Decimal | Ty::Percent) => {
+                    Ty::Money(c.clone()).with_evidence(std)
+                }
+                (Ty::Money(c1), Ty::Money(c2)) if c1 == c2 => Ty::Decimal.with_evidence(std),
+                (Ty::Physical(u1), Ty::Physical(u2)) if u1 == u2 => Ty::Decimal.with_evidence(std),
+                (Ty::Physical(u), Ty::Int | Ty::Decimal) => Ty::Physical(*u).with_evidence(std),
+                _ => {
+                    self.err(
+                        "E0135",
+                        format!("incompatible types for `/`: `{lty}` and `{rty}`"),
+                        span.clone(),
+                    );
+                    Ty::Any
+                }
+            },
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn check_call(
+        &mut self,
+        callee: &Expr,
+        args: &[Expr],
+        env: &mut BTreeMap<String, Ty>,
+        rule_name: &str,
+        adjs: &mut BTreeSet<String>,
+        sites: &mut Vec<DiscretionarySite>,
+        span: &Span,
+    ) -> Ty {
+        let name = match &callee.kind {
+            ExprKind::Ident(n) => n.as_str(),
+            _ => return Ty::Any,
+        };
+
+        // Built-in functions
+        match name {
+            "min" | "max" => {
+                let mut ret = Ty::Any;
+                for a in args {
+                    ret = self.check_expr(a, env, rule_name, adjs, sites);
+                }
+                return ret;
+            }
+            "clamp" => {
+                if args.len() == 3 {
+                    let t = self.check_expr(&args[0], env, rule_name, adjs, sites);
+                    let _ = self.check_expr(&args[1], env, rule_name, adjs, sites);
+                    let _ = self.check_expr(&args[2], env, rule_name, adjs, sites);
+                    return t;
+                }
+                return Ty::Any;
+            }
+            "round_half_up" | "floor_dollars" | "ceil_dollars" | "abs" => {
+                if let Some(first) = args.first() {
+                    let t = self.check_expr(first, env, rule_name, adjs, sites);
+                    for rest in &args[1..] {
+                        let _ = self.check_expr(rest, env, rule_name, adjs, sites);
+                    }
+                    return t;
+                }
+                return Ty::Any;
+            }
+            "days_between" | "len" => {
+                for a in args {
+                    let _ = self.check_expr(a, env, rule_name, adjs, sites);
+                }
+                return Ty::Int;
+            }
+            "evidence" => {
+                // evidence(val, Preponderance)
+                if args.len() == 2 {
+                    let inner = self.check_expr(&args[0], env, rule_name, adjs, sites);
+                    if let ExprKind::Ident(std_name) = &args[1].kind
+                        && let Some(std) = EvidenceStandard::from_name(std_name)
+                    {
+                        return inner.with_evidence(std);
+                    }
+                    self.err(
+                        "E0140",
+                        "second argument to `evidence(val, Standard)` must be a valid evidentiary standard",
+                        args[1].span.clone(),
+                    );
+                }
+                return Ty::Any;
+            }
+            "meets_standard" => {
+                if args.len() == 2 {
+                    let _ = self.check_expr(&args[0], env, rule_name, adjs, sites);
+                }
+                return Ty::Bool;
+            }
+            "fold" | "sum" | "any" | "all" | "filter" => {
+                let list_ty = args.first().map_or(Ty::Any, |first| {
+                    self.check_expr(first, env, rule_name, adjs, sites)
+                });
+                let elem_ty = match list_ty.base_type() {
+                    Ty::List(el) => (**el).clone(),
+                    _ => Ty::Any,
+                };
+                match name {
+                    "fold" if args.len() == 3 => {
+                        let init_ty = self.check_expr(&args[1], env, rule_name, adjs, sites);
+                        if let ExprKind::Lambda { params, body } = &args[2].kind {
+                            let mut lenv = env.clone();
+                            if let Some(p0) = params.first() {
+                                lenv.insert(p0.clone(), init_ty);
+                            }
+                            if let Some(p1) = params.get(1) {
+                                lenv.insert(p1.clone(), elem_ty);
+                            }
+                            return self.check_expr(body, &mut lenv, rule_name, adjs, sites);
+                        }
+                        return init_ty;
+                    }
+                    "sum" if args.len() == 2 => {
+                        if let ExprKind::Lambda { params, body } = &args[1].kind {
+                            let mut lenv = env.clone();
+                            if let Some(p0) = params.first() {
+                                lenv.insert(p0.clone(), elem_ty);
+                            }
+                            return self.check_expr(body, &mut lenv, rule_name, adjs, sites);
+                        }
+                        return Ty::Decimal;
+                    }
+                    "any" | "all" => {
+                        if let Some(Expr {
+                            kind: ExprKind::Lambda { params, body },
+                            ..
+                        }) = args.get(1)
+                        {
+                            let mut lenv = env.clone();
+                            if let Some(p0) = params.first() {
+                                lenv.insert(p0.clone(), elem_ty);
+                            }
+                            let _ = self.check_expr(body, &mut lenv, rule_name, adjs, sites);
+                        }
+                        return Ty::Bool;
+                    }
+                    "filter" => {
+                        if let Some(Expr {
+                            kind: ExprKind::Lambda { params, body },
+                            ..
+                        }) = args.get(1)
+                        {
+                            let mut lenv = env.clone();
+                            if let Some(p0) = params.first() {
+                                lenv.insert(p0.clone(), elem_ty.clone());
+                            }
+                            let _ = self.check_expr(body, &mut lenv, rule_name, adjs, sites);
+                        }
+                        return Ty::List(Box::new(elem_ty));
+                    }
+                    _ => return Ty::Any,
+                }
+            }
+            "assert"
+            | "assert_eq"
+            | "assert_pure"
+            | "assert_needs_adjudication"
+            | "assert_unknown"
+            | "with_oracle"
+            | "as_of" => {
+                for a in args {
+                    let _ = self.check_expr(a, env, rule_name, adjs, sites);
+                }
+                return Ty::Unit;
+            }
+            _ => {}
+        }
+
+        // User-defined rule lookup
+        let matching_rules: Vec<CheckedRule> = self
+            .rules
+            .iter()
+            .filter(|r| r.name == name)
+            .cloned()
+            .collect();
+
+        if let Some(target_rule) = matching_rules.first() {
+            if args.len() == target_rule.param_types.len() {
+                for (arg, (pname, expected_ty)) in args.iter().zip(&target_rule.param_types) {
+                    let actual_ty = self.check_expr(arg, env, rule_name, adjs, sites);
+                    if let Err(msg) = actual_ty.is_assignable_to(expected_ty) {
+                        self.err(
+                            "E0142",
+                            format!("argument `{pname}` in call to `{name}`: {msg}"),
+                            arg.span.clone(),
+                        );
+                    }
+                }
+            } else {
+                self.err(
+                    "E0141",
+                    format!(
+                        "rule `{name}` expects {} argument(s), found {}",
+                        target_rule.param_types.len(),
+                        args.len()
+                    ),
+                    span.clone(),
+                );
+            }
+
+            // Propagate declared discretionary effects transitively across rule calls
+            for eff in &target_rule.decl.declared_effects {
+                if let EffectSpec::Discretionary(target_adjs) = eff {
+                    for a in target_adjs {
+                        adjs.insert(a.clone());
+                    }
+                }
+            }
+            return target_rule.return_type.clone();
+        }
+
+        self.err(
+            "E0143",
+            format!("call to undefined rule or function `{name}`"),
+            span.clone(),
+        );
+        Ty::Any
+    }
+
+    fn check_deontics(&mut self) {
+        // Collect all non-derogable prohibitions from higher-authority deontics
+        let mut banned_actions: Vec<(String, AuthorityTier, String, Span)> = Vec::new();
+        for d in &self.deontics {
+            if d.non_derogable {
+                for c in &d.decl.clauses {
+                    if c.kind == NormKind::Prohibition {
+                        banned_actions.push((
+                            c.action.name.clone(),
+                            d.authority.clone(),
+                            d.name.clone(),
+                            c.span.clone(),
+                        ));
+                    }
+                }
+            }
+        }
+
+        // Check every deontic block for lower-authority clauses violating a higher-authority non-derogable prohibition
+        let deontics_copy = self.deontics.clone();
+        for d in &deontics_copy {
+            for c in &d.decl.clauses {
+                if matches!(c.kind, NormKind::Permission | NormKind::Obligation) {
+                    for (banned, ban_auth, ban_src, _) in &banned_actions {
+                        if &c.action.name == banned && d.authority.rank() < ban_auth.rank() {
+                            self.err(
+                                "E0303",
+                                format!(
+                                    "non-derogable statutory floor violation: clause `{}` in `{}` ({}) attempts to permit/require `{banned}`, which is prohibited by non-derogable `{ban_src}` ({ban_auth})",
+                                    c.id, d.name, d.authority
+                                ),
+                                c.span.clone(),
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn check_verifies_and_tests(&mut self) {
+        let verifies = self.verifies.clone();
+        for v in &verifies {
+            if let VerifyKind::Forall { vars, guard, body } = &v.kind {
+                let mut env = BTreeMap::new();
+                for var in vars {
+                    let ty = self.resolve_type(&var.ty);
+                    env.insert(var.name.clone(), ty);
+                }
+                let mut adjs = BTreeSet::new();
+                let mut sites = Vec::new();
+                if let Some(g) = guard {
+                    let gty = self.check_expr(g, &mut env, &v.name, &mut adjs, &mut sites);
+                    if *gty.base_type() != Ty::Bool && !matches!(gty, Ty::Any) {
+                        self.err(
+                            "E0501",
+                            format!("verify `{}` guard must be Bool, found `{gty}`", v.name),
+                            g.span.clone(),
+                        );
+                    }
+                }
+                let bty = self.check_expr(body, &mut env, &v.name, &mut adjs, &mut sites);
+                if *bty.base_type() != Ty::Bool && !matches!(bty, Ty::Any) {
+                    self.err(
+                        "E0502",
+                        format!("verify `{}` body must be Bool, found `{bty}`", v.name),
+                        body.span.clone(),
+                    );
+                }
+            } else if let VerifyKind::DeonticConsistent { target } = &v.kind
+                && !self.deontics.iter().any(|d| &d.name == target)
+            {
+                self.err(
+                    "E0503",
+                    format!(
+                        "verify `{}` references unknown deontic contract `{target}`",
+                        v.name
+                    ),
+                    v.span.clone(),
+                );
+            }
+        }
+    }
+}
+
+fn format_bound_expr(e: &Expr) -> String {
+    match &e.kind {
+        ExprKind::IntLit(v) => v.to_string(),
+        ExprKind::DecimalLit(s) => s.clone(),
+        ExprKind::MoneyLit { currency, amount } => {
+            if currency == "USD" {
+                format!("${amount}")
+            } else {
+                format!("{currency} {amount}")
+            }
+        }
+        ExprKind::PercentLit(s) => format!("{s}%"),
+        ExprKind::PhysicalLit { amount, unit } => format!("{amount}.{unit}"),
+        ExprKind::Unary {
+            op: UnaryOp::Neg,
+            expr,
+        } => format!("-{}", format_bound_expr(expr)),
+        _ => "?".to_string(),
+    }
+}

@@ -1,0 +1,183 @@
+use crate::types::Ty;
+use juris_syntax::ast::{
+    AuthorityTier, DeonticDecl, EnumDecl, RepealDecl, RuleDecl, StructDecl, TemporalSpec, TestDecl,
+    VerifyDecl,
+};
+use juris_syntax::span::Span;
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet};
+
+/// Unified checked Core IR for a compiled `juris` program.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CheckedProgram {
+    /// Original source filename.
+    pub source_name: String,
+    /// `true` when compiled from a `.law.md` literate file.
+    pub is_literate: bool,
+    /// Resolved struct declarations keyed by name.
+    pub structs: BTreeMap<String, StructInfo>,
+    /// Resolved enum declarations keyed by name.
+    pub enums: BTreeMap<String, EnumInfo>,
+    /// Declared or referenced adjudicator names.
+    pub adjudicators: BTreeSet<String>,
+    /// Declared legal party constants.
+    pub parties: BTreeSet<String>,
+    /// Checked statutory and fixpoint rules.
+    pub rules: Vec<CheckedRule>,
+    /// Checked statutory repeal directives.
+    pub repeals: Vec<CheckedRepeal>,
+    /// Checked deontic contracts and statutory floors.
+    pub deontics: Vec<CheckedDeontic>,
+    /// Checked formal verification blocks.
+    pub verifies: Vec<VerifyDecl>,
+    /// Checked executable test blocks.
+    pub tests: Vec<TestDecl>,
+}
+
+/// Resolved struct type metadata.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StructInfo {
+    /// Struct name.
+    pub name: String,
+    /// Resolved `(field_name, field_type)` pairs.
+    pub fields: Vec<(String, Ty)>,
+    /// Original syntax declaration.
+    pub decl: StructDecl,
+}
+
+/// Resolved enum type metadata.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EnumInfo {
+    /// Enum name.
+    pub name: String,
+    /// Resolved `(variant_name, optional_payload_type)` pairs.
+    pub variants: Vec<(String, Option<Ty>)>,
+    /// Original syntax declaration.
+    pub decl: EnumDecl,
+}
+
+/// Inferred static effect summary for a checked rule.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EffectSummary {
+    /// Adjudicators directly or transitively reachable from this rule.
+    pub discretionary_adjudicators: BTreeSet<String>,
+    /// Whether this rule carries a deontic effect.
+    pub has_deontic: bool,
+    /// Whether this rule is a bounded monotonic `fixpoint`.
+    pub is_fixpoint: bool,
+}
+
+impl EffectSummary {
+    /// Return `true` if this rule invokes zero discretionary adjudicators or deontic effects.
+    pub fn is_pure(&self) -> bool {
+        self.discretionary_adjudicators.is_empty() && !self.has_deontic
+    }
+}
+
+/// Static inventory record for a single `discretionary` block (`unsafe` legal surface).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DiscretionarySite {
+    /// Enclosing rule name.
+    pub rule_name: String,
+    /// Statutory or contractual citation.
+    pub citation: String,
+    /// Owning adjudicator (`TaxCourt`, `ZoningBoard`, `Jury`, etc.).
+    pub adjudicator: String,
+    /// Formatted bounded return type contract.
+    pub return_type: String,
+    /// Count of deterministic `safe_harbor` fast paths shielding this site.
+    pub safe_harbor_count: usize,
+    /// Names of all `safe_harbor` branches.
+    pub safe_harbor_names: Vec<String>,
+    /// Structured guiding factors for human adjudication.
+    pub factors: Vec<String>,
+    /// Prompt question posed to the human adjudicator.
+    pub prompt: String,
+    /// Original source span.
+    pub span: Span,
+}
+
+/// Checked rule or fixpoint entry in [`CheckedProgram`].
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CheckedRule {
+    /// Rule name.
+    pub name: String,
+    /// Resolved `(param_name, param_type)` pairs.
+    pub param_types: Vec<(String, Ty)>,
+    /// Resolved return type.
+    pub return_type: Ty,
+    /// Governing authority supremacy tier.
+    pub authority: AuthorityTier,
+    /// Whether lower tiers are forbidden from overriding or amending this rule.
+    pub non_derogable: bool,
+    /// Governing legal domain (e.g., `"Tax"`, `"Criminal"`, `"Zoning"`).
+    pub domain: String,
+    /// Bitemporal effective/enacted/sunset dates.
+    pub temporal: TemporalSpec,
+    /// `true` when `effective_start < enacted`.
+    pub is_retroactive: bool,
+    /// Statically inferred effect summary.
+    pub inferred_effects: EffectSummary,
+    /// All `discretionary` sites directly inside this rule's body.
+    pub discretionary_sites: Vec<DiscretionarySite>,
+    /// Original syntax declaration.
+    pub decl: RuleDecl,
+}
+
+/// Checked statutory repeal entry in [`CheckedProgram`].
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CheckedRepeal {
+    /// Target rule name being repealed.
+    pub target: String,
+    /// Authority tier enacting the repeal.
+    pub authority: AuthorityTier,
+    /// Whether the repeal itself is marked `non_derogable`.
+    pub non_derogable: bool,
+    /// Bitemporal effective/enacted dates of the repeal.
+    pub temporal: TemporalSpec,
+    /// `true` when `effective_start < enacted`.
+    pub is_retroactive: bool,
+    /// Original syntax declaration.
+    pub decl: RepealDecl,
+}
+
+/// Checked deontic contract or statutory floor in [`CheckedProgram`].
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CheckedDeontic {
+    /// Contract or floor identifier.
+    pub name: String,
+    /// Resolved `(param_name, param_type)` pairs.
+    pub param_types: Vec<(String, Ty)>,
+    /// Governing authority tier.
+    pub authority: AuthorityTier,
+    /// Whether lower-authority contracts cannot derogate from these prohibitions.
+    pub non_derogable: bool,
+    /// Legal domain tag.
+    pub domain: String,
+    /// Bitemporal effective/enacted dates.
+    pub temporal: TemporalSpec,
+    /// `true` when `effective_start < enacted`.
+    pub is_retroactive: bool,
+    /// Original syntax declaration.
+    pub decl: DeonticDecl,
+}
+
+impl CheckedProgram {
+    /// Return all rules matching `name`.
+    pub fn find_rules_by_name(&self, name: &str) -> Vec<&CheckedRule> {
+        self.rules.iter().filter(|r| r.name == name).collect()
+    }
+
+    /// Look up a deontic contract or statutory floor by name.
+    pub fn find_deontic(&self, name: &str) -> Option<&CheckedDeontic> {
+        self.deontics.iter().find(|d| d.name == name)
+    }
+
+    /// Return a flat list of every `discretionary` site across all rules in the program.
+    pub fn all_discretionary_sites(&self) -> Vec<&DiscretionarySite> {
+        self.rules
+            .iter()
+            .flat_map(|r| r.discretionary_sites.iter())
+            .collect()
+    }
+}

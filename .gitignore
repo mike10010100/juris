@@ -1,0 +1,7 @@
+/target
+/mutants.out
+/mutants.out.old
+lcov.info
+**/*.rs.bk
+*.smt2
+.DS_Store

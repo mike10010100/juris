@@ -1,0 +1,65 @@
+// Residential Lease & State Non-Derogable Statutory Housing Floor
+// Demonstrates:
+// - Authority hierarchy: Statute(State) non_derogable > Contract
+// - Event-driven deontic state machine (must / may / must_not + deadlines + cascading on_breach)
+// - Automatic statutory prohibition enforcement during contract timeline simulation
+
+authority Statute(State) non_derogable;
+domain Housing;
+party Landlord, Tenant;
+
+#[cite("State Civil Code § 1941.1")]
+deontic state_housing_floor()
+  effective 2020-01-01..
+  enacted 2019-09-01
+{
+    prohibition ban_habitability_waiver:
+        bearer Landlord
+        must_not WaiveHabitability
+        on_breach => remedy VoidClause + StatutoryDamages($1_000.00)
+
+    prohibition ban_self_help_lockout:
+        bearer Landlord
+        must_not LockoutTenantWithoutCourtOrder
+        on_breach => remedy InjunctiveRelief + StatutoryDamages($2_500.00)
+}
+
+authority Contract;
+
+#[cite("Standard Residential Lease § 4–7")]
+deontic residential_lease(tenant: Party, landlord: Party, rent: Money<USD>)
+  effective 2026-01-01..
+  enacted 2025-12-15
+{
+    obligation pay_monthly_rent:
+        bearer tenant
+        beneficiary landlord
+        must Pay(rent) within 5.days of MonthStart
+        on_breach => {
+            obligation pay_late_fee:
+                bearer tenant
+                beneficiary landlord
+                must Pay(min(rent * 5%, $75.00)) within 10.days of Breach
+                on_breach => permission evict:
+                    bearer landlord
+                    may InitiateEvictionNotice
+        }
+
+    obligation repair_heating:
+        bearer landlord
+        beneficiary tenant
+        must CompleteRepair within 3.days of HeatingFailureReported
+        on_breach => remedy RentAbatement($500.00)
+}
+
+verify "Residential lease is deontically consistent" {
+    deontic_consistent residential_lease
+}
+
+verify "State housing floor is deontically consistent" {
+    deontic_consistent state_housing_floor
+}
+
+verify "Zero rule conflicts" {
+    no_conflicts
+}

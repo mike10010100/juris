@@ -1,0 +1,9 @@
+# mutants.toml
+# Configuration for cargo-mutants mutation testing.
+
+exclude_re = [
+    "tests/.*",
+    "crates/.*/src/lib\\.rs",
+]
+
+test_tool = "nextest"

@@ -1,0 +1,154 @@
+# Agent Coding & Engineering Handover Guide (`juris`)
+
+Welcome, Agent! This document defines the mandatory engineering, stability, safety, and formal-verification standards for AI coding assistants (Antigravity, Claude, Cursor, Copilot, etc.) working in **`juris`**.
+
+---
+
+## Repository Standards & Reference Blueprint
+
+This workspace strictly adheres to the **Production-Grade Rust Best Practices & Architecture Standards** defined in **`mike10010100/rust-best-practices`**:
+- **Reference Repository**: <https://github.com/mike10010100/rust-best-practices>
+- **Architecture Blueprint**: `BEST_PRACTICES.md`
+- **QA & Verification Tooling Blueprint**: `TOOLING.md`
+
+When working in this repository:
+- Treat every safety gate, lint rule, and verification invariant below as a **strict non-negotiable requirement**, never an incidental detail.
+- Never lower quality gates, weaken crate-root lint attributes, add `unsafe`, or bypass typed error handling for convenience.
+- Any new language feature, backend, crate, or refactor must uphold the exact same zero-panic resilience and formal-verification standard.
+
+---
+
+## Core Non-Negotiable Rust Invariants
+
+### 1. Zero Unsafe Code
+Every crate root (`crates/*/src/lib.rs` and `crates/juris-cli/src/main.rs`) enforces:
+```rust
+#![forbid(unsafe_code)]
+```
+Never introduce `unsafe` blocks, weaken this attribute, or add dependencies that circumvent Rust memory safety.
+
+### 2. Strict Crate-Root Safety Guard
+Every crate root must enforce:
+```rust
+#![forbid(unsafe_code)]
+#![deny(
+    clippy::all,
+    clippy::pedantic,
+    clippy::nursery,
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::todo,
+    clippy::unimplemented,
+    missing_docs,
+    rust_2018_idioms
+)]
+#![allow(clippy::missing_errors_doc)]
+```
+All workspace targets must compile with **zero warnings** under `cargo clippy --workspace --all-targets --all-features -- -D warnings`.
+
+### 3. Zero Production Panics & Typed Domain Errors
+- **Banned in production code**: `.unwrap()`, `.expect()`, `panic!`, `todo!`, `unimplemented!`, unchecked integer/index panics.
+- All fallible operations must return typed `Result<T, E>` errors (using `thiserror` error enums in domain crates) and propagate via `?`, `match`, or `if let`.
+- Validate inputs at boundaries (`parse_iso_date`, `ExactDecimal::parse`, `validate_ruling_bounds`).
+- Use saturating or checked arithmetic (`saturating_add`, `saturating_sub`, `checked_mul`, `try_from`) for financial, date, and index math so malformed inputs never panic.
+- Only test modules (`#[cfg(test)] mod tests` and `tests/*.rs`) may opt into `#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, missing_docs)]`.
+
+### 4. Defensive Concurrency, Locks & Time (for Async / Server Extensions)
+If adding async runtimes, network servers, or concurrent evaluators (e.g., LSP or HTTP/MCP workers):
+- **Clock-Warp Safety**: Compute elapsed monotonic time via `now.saturating_duration_since(earlier)` (never raw `.duration_since()`).
+- **Drift-Free Scheduling**: Anchor recurring schedules to the previous target timestamp or `tokio::time::interval`, never relative `Instant::now() + delay`.
+- **Never Hold Locks Across `.await` Points**: Always drop mutex/`RwLock` guards before `.await`, `sleep()`, or blocking I/O. Prefer `std::sync::Mutex` / atomics for fast synchronous critical sections; use `tokio::sync::Mutex` only when a lock must span an `.await`.
+- **Task Leak Prevention**: Track spawned background tasks in a `JoinSet` tied to a `CancellationToken`, and explicitly call `abort_handle.abort()` on `tokio::time::timeout`.
+- **Zero-Cost Future Desugaring**: Use return-position `impl Future<Output = ...> + Send` on async traits rather than heap-boxing `#[async_trait]`.
+- **Panic Boundaries**: Wrap foreign/user-supplied worker callbacks in `std::panic::AssertUnwindSafe(...).catch_unwind()`.
+
+### 5. 100% Public API Documentation & Runnable Doc-Tests
+- Every public module, struct, field, enum, variant, and function must carry descriptive rustdoc comments (`missing_docs` is denied).
+- Enclose bare URLs in angle brackets (`<https://...>`).
+- Every library crate must include runnable rustdoc examples verified by `cargo test --doc --all-features`.
+
+### 6. Legal & Formal Verification Discipline
+- **SMT & Abduction (`juris-smt`)**: Never silently pretend an `Inconclusive` or `PureRustFallback` result is `Proved`. Report solver status and concrete counterexamples transparently.
+- **Lean 4 Export (`juris-lean`)**: Any change to the AST, type system, or Lean emitter must continue to type-check cleanly under real `lean` (e.g., `lean` 4.36+ via `~/.elan/bin/lean`). Every `discretionary` site must lower to an explicit `axiom` (marking dependent rules `noncomputable def`) so Lean's `#print axioms` mirrors `juris audit`.
+- **Verus / Kani Discipline (when verifying Rust internals)**: Prefer **Verus** (`requires`/`ensures`/`decreases`) for deductive contracts directly on Rust functions. If writing **Kani** harnesses (`#[kani::proof]`), always include `kani::cover!()` anti-vacuity reachability checks and confirm sensitivity with `cargo mutants`.
+
+---
+
+## Workspace Architecture Quick Reference
+
+| Crate | Path | Responsibility |
+| :--- | :--- | :--- |
+| **`juris-syntax`** | `crates/juris-syntax` | Lexer, `.law.md` literate Markdown extractor (with span & heading-citation mapping), recursive-descent/Pratt parser, AST |
+| **`juris-core`** | `crates/juris-core` | Unified Core IR, exact 6-decimal `ExactDecimal`, Gregorian calendar math, evidentiary lattice & `discretionary` effect checker, `authority` / `non_derogable` supremacy, bitemporal resolution, `cargo-geiger`-style `audit` |
+| **`juris-eval`** | `crates/juris-eval` | Kleene 3-valued interpreter (`Unknown` + minimal missing facts), `safe_harbor` bypasses, bounded `OracleMap`, Jacobi bounded monotonic `fixpoint` engine, citation proof traces, event-driven `deontic` timeline simulator |
+| **`juris-smt`** | `crates/juris-smt` | SMT-LIB2 emitter (including bounded symbolic `discretionary` variables), `z3`/`cvc5`/`uv` solver bridge, universal `verify` runner, *ex post facto* / conflict / deontic checks, `abduce` what-if solver |
+| **`juris-lean`** | `crates/juris-lean` | Lean 4 exporter emitting inductive evidentiary types, explicit `discretionary` axioms, `noncomputable def`s, and theorem obligations |
+| **`juris-mcp`** | `crates/juris-mcp` | Stdio JSON-RPC 2.0 MCP server exposing 7 deterministic legal tools to AI agents |
+| **`juris-cli`** | `crates/juris-cli` | `juris` binary (`check`, `audit`, `eval`, `verify`, `abduce`, `simulate`, `test`, `export`, `mcp`) |
+
+### Real-World Validation Showcases (`examples/`)
+1. `examples/01_us_tax_code/irc_tax_showcase.law.md` — Literate IRC § 121, § 162(a) safe harbors, § 6662 bounded penalty, smooth credit phaseout, bitemporal retroactive amendment + grandfathering, cyclic § 318 ownership `fixpoint`.
+2. `examples/02_municipal_zoning/adu_permitting.law.md` — Typed physical units (`Feet`, `SqFt`), by-right safe harbor, `ZoningBoard` variance, Z3 abduction.
+3. `examples/03_lease_contract/residential_lease.law` — `Statute(State) non_derogable` housing floor + cascading `on_breach` residential lease state machine.
+4. `examples/04_evidentiary_law/civil_vs_criminal.law` — Evidentiary lattice (`Preponderance` vs `ClearAndConvincing` vs `BeyondReasonableDoubt`), rebuttable presumptions, criminal *ex post facto* check.
+
+---
+
+## Testing & Verification Standard for Agents
+
+Whenever introducing a new feature or modifying existing logic:
+1. **Unit & Edge-Case Tests**: Cover both happy paths and rejection/failure paths (out-of-bounds oracle rulings, insufficient evidentiary standards, `non_derogable` violations, unit mismatches, cyclic graphs).
+2. **Property-Based Tests (`proptest`)**: Maintain algebraic, calendar, Kleene 3-valued, and statutory monotonicity properties in `crates/juris-core/tests/property_tests.rs` and `crates/juris-eval/tests/property_tests.rs`.
+3. **Doc-Tests**: Keep every library crate's doc-tests green under `cargo test --doc --all-features`.
+4. **Mutation Testing**: Keep core logic assertions tight enough to kill mutations under `cargo mutants` (`mutants.toml`).
+5. **Real End-to-End Verification**: Exercise the compiled `juris` CLI, live `juris mcp` stdio JSON-RPC server, Z3 `verify`/`abduce`, and `lean` type-checking on exported `.lean` files.
+
+---
+
+## Mandatory Pre-Completion Checklist
+
+Before reporting any task as complete, execute and pass **every step** of this pipeline:
+
+```bash
+# 1. Enforce code formatting
+cargo fmt --all -- --check
+
+# 2. Enforce strict clippy lints (0 warnings across all targets & features)
+cargo clippy --workspace --all-targets --all-features -- -D warnings
+
+# 3. Dependency license, ban & source governance
+cargo deny check
+
+# 4. RustSec vulnerability scan
+cargo audit
+
+# 5. Process-isolated unit, integration & proptest suite
+cargo nextest run --all-features
+
+# 6. Runnable rustdoc examples
+cargo test --doc --all-features
+
+# 7. Real showcase verification & Lean 4 export compilation
+cargo build --release
+for f in \
+  examples/01_us_tax_code/irc_tax_showcase.law.md \
+  examples/02_municipal_zoning/adu_permitting.law.md \
+  examples/03_lease_contract/residential_lease.law \
+  examples/04_evidentiary_law/civil_vs_criminal.law; do
+  ./target/release/juris check "$f"
+  ./target/release/juris audit "$f"
+  ./target/release/juris verify "$f"
+  ./target/release/juris export "$f" --target lean4 -o "/tmp/$(basename "$f").lean"
+  lean "/tmp/$(basename "$f").lean"
+done
+./target/release/juris test examples/01_us_tax_code/irc_tax_showcase.law.md
+./target/release/juris test examples/02_municipal_zoning/adu_permitting.law.md
+./target/release/juris test examples/04_evidentiary_law/civil_vs_criminal.law
+
+# 8. Coverage & mutation smoke check (when modifying core logic)
+cargo llvm-cov --all-features --workspace --summary-only
+cargo mutants --file crates/juris-core/src/date.rs
+```
+
+If an external verifier (`z3`, `cvc5`, `lean`) is unavailable in an offline environment, explicitly state which verification step could not run in the handoff report—never silently skip it.

@@ -1,0 +1,243 @@
+#![forbid(unsafe_code)]
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, missing_docs)]
+
+use juris_core::date::{
+    add_duration, civil_from_days, days_between, days_from_civil, days_in_month, is_leap_year,
+    parse_iso_date,
+};
+use juris_core::decimal::ExactDecimal;
+use juris_core::types::Ty;
+use juris_syntax::ast::{DateValue, DurationUnit, EvidenceStandard};
+use proptest::prelude::*;
+
+fn arb_date() -> impl Strategy<Value = DateValue> {
+    (-500_i32..=2400_i32, 1_u8..=12_u8).prop_flat_map(|(year, month)| {
+        let max_d = days_in_month(year, month);
+        (Just(year), Just(month), 1_u8..=max_d).prop_map(|(y, m, d)| DateValue {
+            year: y,
+            month: m,
+            day: d,
+        })
+    })
+}
+
+#[test]
+fn date_leap_years_months_years_and_iso_validation() {
+    // Leap-year rules: /4, /100, /400
+    assert!(is_leap_year(2000));
+    assert!(is_leap_year(2024));
+    assert!(!is_leap_year(1900));
+    assert!(!is_leap_year(2023));
+    assert_eq!(days_in_month(2024, 2), 29);
+    assert_eq!(days_in_month(2023, 2), 28);
+    assert_eq!(days_in_month(2023, 4), 30);
+    assert_eq!(days_in_month(2023, 1), 31);
+
+    // BCE / pre-epoch round-trip (exercises negative era branches)
+    for d in [
+        DateValue {
+            year: -400,
+            month: 1,
+            day: 1,
+        },
+        DateValue {
+            year: -1,
+            month: 12,
+            day: 31,
+        },
+        DateValue {
+            year: 0,
+            month: 2,
+            day: 29,
+        },
+        DateValue {
+            year: 1970,
+            month: 1,
+            day: 1,
+        },
+    ] {
+        let serial = days_from_civil(d);
+        assert_eq!(civil_from_days(serial), d);
+    }
+    assert_eq!(
+        days_from_civil(DateValue {
+            year: 1970,
+            month: 1,
+            day: 1
+        }),
+        0
+    );
+    assert_eq!(
+        days_from_civil(DateValue {
+            year: -1,
+            month: 12,
+            day: 31
+        }),
+        -719_529
+    );
+
+    // Months and years duration arithmetic (positive, negative, leap clamping)
+    let jan31 = DateValue {
+        year: 2023,
+        month: 1,
+        day: 31,
+    };
+    assert_eq!(
+        add_duration(jan31, 1, DurationUnit::Months),
+        DateValue {
+            year: 2023,
+            month: 2,
+            day: 28
+        }
+    );
+    assert_eq!(
+        add_duration(
+            DateValue {
+                year: 2024,
+                month: 1,
+                day: 31
+            },
+            1,
+            DurationUnit::Months
+        ),
+        DateValue {
+            year: 2024,
+            month: 2,
+            day: 29
+        }
+    );
+    assert_eq!(
+        add_duration(
+            DateValue {
+                year: 2024,
+                month: 11,
+                day: 15
+            },
+            3,
+            DurationUnit::Months
+        ),
+        DateValue {
+            year: 2025,
+            month: 2,
+            day: 15
+        }
+    );
+    assert_eq!(
+        add_duration(
+            DateValue {
+                year: 2024,
+                month: 2,
+                day: 15
+            },
+            -3,
+            DurationUnit::Months
+        ),
+        DateValue {
+            year: 2023,
+            month: 11,
+            day: 15
+        }
+    );
+    assert_eq!(
+        add_duration(
+            DateValue {
+                year: 2024,
+                month: 2,
+                day: 29
+            },
+            1,
+            DurationUnit::Years
+        ),
+        DateValue {
+            year: 2025,
+            month: 2,
+            day: 28
+        }
+    );
+
+    // ISO date parsing valid & invalid boundaries
+    assert_eq!(
+        parse_iso_date("2024-02-29").unwrap(),
+        DateValue {
+            year: 2024,
+            month: 2,
+            day: 29
+        }
+    );
+    assert_eq!(
+        parse_iso_date("2024-01-01").unwrap(),
+        DateValue {
+            year: 2024,
+            month: 1,
+            day: 1
+        }
+    );
+    assert!(parse_iso_date("2023-02-29").is_err());
+    assert!(parse_iso_date("2024-00-10").is_err());
+    assert!(parse_iso_date("2024-13-10").is_err());
+    assert!(parse_iso_date("2024-01-00").is_err());
+    assert!(parse_iso_date("2024-01-32").is_err());
+    assert!(parse_iso_date("2024-01").is_err());
+    assert!(parse_iso_date("2024-01-01-01").is_err());
+}
+
+fn arb_standard() -> impl Strategy<Value = EvidenceStandard> {
+    prop_oneof![
+        Just(EvidenceStandard::Unproven),
+        Just(EvidenceStandard::Alleged),
+        Just(EvidenceStandard::ReasonableSuspicion),
+        Just(EvidenceStandard::ProbableCause),
+        Just(EvidenceStandard::Preponderance),
+        Just(EvidenceStandard::ClearAndConvincing),
+        Just(EvidenceStandard::BeyondReasonableDoubt),
+        Just(EvidenceStandard::Stipulated),
+    ]
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(300))]
+
+    #[test]
+    fn exact_decimal_display_parse_roundtrip(raw in -1_000_000_000_000_i128..=1_000_000_000_000_i128) {
+        let d = ExactDecimal::from_raw(raw);
+        let reparsed = ExactDecimal::parse(&d.to_string()).expect("formatted decimal parses back");
+        prop_assert_eq!(d, reparsed);
+    }
+
+    #[test]
+    fn exact_decimal_algebraic_and_rounding_invariants(
+        a_raw in -10_000_000_000_i128..=10_000_000_000_i128,
+        b_raw in -10_000_000_000_i128..=10_000_000_000_i128,
+    ) {
+        let a = ExactDecimal::from_raw(a_raw);
+        let b = ExactDecimal::from_raw(b_raw);
+        prop_assert_eq!(a + b, b + a);
+        prop_assert_eq!((a + b) - b, a);
+        prop_assert_eq!(a + (-a), ExactDecimal::ZERO);
+        prop_assert!(a.floor_whole() <= a);
+        prop_assert!(a <= a.ceil_whole());
+        prop_assert!(a.abs() >= ExactDecimal::ZERO);
+    }
+
+    #[test]
+    fn gregorian_calendar_civil_roundtrip(date in arb_date(), delta_days in -30_000_i64..=30_000_i64) {
+        let serial = days_from_civil(date);
+        prop_assert_eq!(civil_from_days(serial), date);
+
+        let shifted = add_duration(date, delta_days, DurationUnit::Days);
+        prop_assert_eq!(days_between(date, shifted), delta_days);
+        prop_assert!(shifted.month >= 1 && shifted.month <= 12);
+        prop_assert!(shifted.day >= 1 && shifted.day <= days_in_month(shifted.year, shifted.month));
+    }
+
+    #[test]
+    fn evidentiary_lattice_subtyping_matches_total_order(
+        actual in arb_standard(),
+        required in arb_standard(),
+    ) {
+        let a_ty = Ty::Proven(Box::new(Ty::Bool), actual);
+        let r_ty = Ty::Proven(Box::new(Ty::Bool), required);
+        let assignable = a_ty.is_assignable_to(&r_ty).is_ok();
+        prop_assert_eq!(assignable, actual >= required);
+    }
+}

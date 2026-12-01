@@ -1,0 +1,544 @@
+#![forbid(unsafe_code)]
+#![deny(
+    clippy::all,
+    clippy::pedantic,
+    clippy::nursery,
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::todo,
+    clippy::unimplemented,
+    missing_docs,
+    rust_2018_idioms
+)]
+#![allow(
+    clippy::missing_errors_doc,
+    clippy::too_many_lines,
+    clippy::must_use_candidate
+)]
+
+//! # `juris-eval`: Kleene 3-Valued Evaluator, Oracles, Fixpoints & Deontic Simulator
+//!
+//! Executes checked `juris` programs with:
+//! - Strong Kleene 3-valued partial-information evaluation (`Known`, `Unknown`, `NeedsAdjudication`)
+//! - Deterministic `safe_harbor` bypasses and bounded judicial/agency `OracleMap` validation
+//! - Bounded monotonic Jacobi `fixpoint` iteration for cyclic ownership attribution
+//! - Event-driven deontic contract timeline simulation with `on_breach` cascades
+//!
+//! ## Example
+//!
+//! ```rust
+//! use juris_core::check_program;
+//! use juris_eval::{EvalOptions, EvalVal, Value, eval_rule};
+//! use juris_syntax::parse_source;
+//!
+//! let src = "pure rule eligible(age: Int, felony: Bool) -> Bool { age >= 18 && !felony }";
+//! let checked = check_program(&parse_source(src, "e.law").expect("parse")).expect("check");
+//! let out = eval_rule(
+//!     &checked,
+//!     "eligible",
+//!     vec![EvalVal::known(Value::Int(16)), EvalVal::unknown_fact("felony")],
+//!     EvalOptions::default(),
+//! ).expect("eval");
+//! assert_eq!(out.result, EvalVal::known(Value::Bool(false)));
+//! ```
+
+/// Event-driven deontic state machine simulator and normative consistency analyzer.
+pub mod deontic;
+/// Kleene 3-valued rule interpreter, bitemporal resolver, fixpoints, and test runner.
+pub mod eval;
+/// Pluggable judicial/agency Oracle map and statutory return-bound validator.
+pub mod oracle;
+/// Auditable legal justification and statutory citation proof trace.
+pub mod trace;
+/// Runtime values, 3-valued `EvalVal`, and JSON decoding.
+pub mod value;
+
+pub use deontic::{
+    DeonticConsistencyIssue, DeonticSimulationResult, TimelineEvent, check_deontic_consistency,
+    simulate_deontic,
+};
+pub use eval::{
+    EvalError, EvalOptions, EvalOutput, TestReport, eval_rule, eval_rule_from_json, run_tests,
+};
+pub use oracle::{OracleMap, OracleRuling};
+pub use trace::{ProofTrace, TraceEntry, TraceKind};
+pub use value::{AdjudicationRequest, EvalVal, Value};
+
+#[cfg(test)]
+#[allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::needless_raw_string_hashes,
+    missing_docs
+)]
+mod tests {
+    use super::*;
+    use juris_core::check_program;
+    use juris_core::decimal::ExactDecimal;
+    use juris_syntax::ast::DateValue;
+    use juris_syntax::parse_source;
+
+    #[test]
+    fn evaluates_safe_harbor_purely_and_suspends_when_discretionary() {
+        let src = r#"
+authority Statute(Federal);
+domain Tax;
+
+enum Category { Payroll, Entertainment }
+
+struct Expense {
+    amount: Money<USD>,
+    category: Category,
+}
+
+rule deductible(exp: Expense) -> Money<USD> ! Discretionary<TaxCourt> {
+    let ok = discretionary("IRC §162(a)")
+        adjudicator TaxCourt
+        returns Bool
+        factors ["customary in trade", "helpful and appropriate"]
+    {
+        safe_harbor "Payroll" when exp.category == Category::Payroll && exp.amount <= $250_000.00 => true;
+        ask("Is this expense ordinary and necessary?")
+    };
+    if ok { exp.amount } else { $0.00 }
+}
+
+test "Payroll hits safe harbor purely" {
+    let r = deductible(Expense { amount: $80_000.00, category: Category::Payroll });
+    assert_pure(r);
+    assert_eq(r, $80_000.00);
+}
+
+test "Entertainment suspends for TaxCourt without oracle" {
+    let r = deductible(Expense { amount: $12_000.00, category: Category::Entertainment });
+    assert_needs_adjudication(r);
+}
+
+test "TaxCourt oracle resolves Entertainment" {
+    let r = with_oracle("IRC §162(a)", false, || {
+        deductible(Expense { amount: $12_000.00, category: Category::Entertainment })
+    });
+    assert_eq(r, $0.00);
+}
+"#;
+        let prog = parse_source(src, "tax162.law").unwrap();
+        let checked = check_program(&prog).unwrap();
+        let reports = run_tests(&checked);
+        assert_eq!(reports.len(), 3);
+        for rep in &reports {
+            assert!(rep.passed, "test `{}` failed: {:?}", rep.name, rep.error);
+        }
+    }
+
+    #[test]
+    fn enforces_bounded_discretionary_oracle_contract() {
+        let src = r#"
+rule civil_penalty(severity: Int) -> Money<USD> ! Discretionary<Judge> {
+    discretionary("Stat §99")
+        adjudicator Judge
+        returns Money<USD> in $0.00..=$10_000.00
+    {
+        ask("Set statutory fine")
+    }
+}
+"#;
+        let prog = parse_source(src, "bounds.law").unwrap();
+        let checked = check_program(&prog).unwrap();
+
+        let mut bad_oracles = OracleMap::new();
+        bad_oracles.insert(
+            "Stat §99",
+            Value::Money {
+                currency: "USD".to_string(),
+                amount: ExactDecimal::parse("50000.00").unwrap(),
+            },
+            None,
+        );
+        let err = eval_rule(
+            &checked,
+            "civil_penalty",
+            vec![EvalVal::known(Value::Int(5))],
+            EvalOptions {
+                oracles: bad_oracles,
+                ..Default::default()
+            },
+        )
+        .expect_err("oracle exceeding statutory cap must be rejected");
+        assert!(matches!(err, EvalError::OracleBoundsViolation(_)));
+    }
+
+    #[test]
+    fn kleene_three_valued_logic_prunes_irrelevant_unknowns() {
+        let src = r#"
+rule eligible(age: Int, has_felony: Bool, residency_years: Int) -> Bool {
+    age >= 18 && !has_felony && residency_years >= 2
+}
+"#;
+        let prog = parse_source(src, "kleene.law").unwrap();
+        let checked = check_program(&prog).unwrap();
+
+        // age = 15 makes whole conjunction false even though residency_years is Unknown!
+        let out = eval_rule(
+            &checked,
+            "eligible",
+            vec![
+                EvalVal::known(Value::Int(15)),
+                EvalVal::unknown_fact("has_felony"),
+                EvalVal::unknown_fact("residency_years"),
+            ],
+            EvalOptions::default(),
+        )
+        .unwrap();
+        assert_eq!(out.result, EvalVal::known(Value::Bool(false)));
+
+        // age = 25, has_felony = false, residency_years = Unknown -> reports ONLY residency_years!
+        let out2 = eval_rule(
+            &checked,
+            "eligible",
+            vec![
+                EvalVal::known(Value::Int(25)),
+                EvalVal::known(Value::Bool(false)),
+                EvalVal::unknown_fact("residency_years"),
+            ],
+            EvalOptions::default(),
+        )
+        .unwrap();
+        match out2.result {
+            EvalVal::Unknown { missing_facts } => {
+                assert_eq!(missing_facts.len(), 1);
+                assert!(missing_facts.contains("residency_years"));
+            }
+            other => panic!("expected Unknown(residency_years), got {other}"),
+        }
+    }
+
+    #[test]
+    fn cyclic_corporate_ownership_fixpoint_converges() {
+        let src = r#"
+struct Edge {
+    from: String,
+    to: String,
+    share: Percent,
+}
+
+fixpoint effective_ownership(owner: String, target: String, edges: List<Edge>) -> Percent
+  max_iters 100
+  tolerance 0.0001
+{
+    let direct = sum(filter(edges, |e| e.from == owner && e.to == target), |e| e.share);
+    let indirect = sum(filter(edges, |e| e.from == owner && e.to != target), |e| {
+        e.share * effective_ownership(e.to, target, edges)
+    });
+    min(100%, direct + indirect)
+}
+"#;
+        let prog = parse_source(src, "cycle.law").unwrap();
+        let checked = check_program(&prog).unwrap();
+
+        // Cycle: A -> B (50%), B -> C (50%), C -> B (20%)
+        // Wait: B -> C (50%) directly; also B -> C (50%) -> B (20%) -> C (50%) ...
+        // Or simple cycle A <-> B with A -> B (50%), B -> A (50%), B -> Target (50%):
+        // A's ownership of Target = 0.5 * B(Target); B(Target) = 0.5 + 0.5 * A(Target)
+        // => B(Target) = 0.5 / (1 - 0.25) = 2/3 = 66.6667%, A(Target) = 1/3 = 33.3333%!
+        let make_edge = |from: &str, to: &str, pct: &str| {
+            let mut fields = std::collections::BTreeMap::new();
+            fields.insert(
+                "from".to_string(),
+                EvalVal::known(Value::String(from.to_string())),
+            );
+            fields.insert(
+                "to".to_string(),
+                EvalVal::known(Value::String(to.to_string())),
+            );
+            fields.insert(
+                "share".to_string(),
+                EvalVal::known(Value::Percent(ExactDecimal::parse_percent(pct).unwrap())),
+            );
+            EvalVal::known(Value::Struct {
+                name: "Edge".to_string(),
+                fields,
+            })
+        };
+        let edges = EvalVal::known(Value::List(vec![
+            make_edge("A", "B", "50"),
+            make_edge("B", "A", "50"),
+            make_edge("B", "Target", "50"),
+        ]));
+
+        let out = eval_rule(
+            &checked,
+            "effective_ownership",
+            vec![
+                EvalVal::known(Value::String("A".to_string())),
+                EvalVal::known(Value::String("Target".to_string())),
+                edges,
+            ],
+            EvalOptions::default(),
+        )
+        .unwrap();
+
+        match out.result {
+            EvalVal::Known {
+                value: Value::Percent(d),
+                ..
+            } => {
+                let expected = ExactDecimal::parse("0.333333").unwrap();
+                assert!(
+                    (d - expected).abs() <= ExactDecimal::parse("0.0005").unwrap(),
+                    "expected ~33.33%, got {d}"
+                );
+            }
+            other => panic!("expected Percent, got {other}"),
+        }
+    }
+
+    #[test]
+    fn bitemporal_retroactive_amendment_and_grandfather_clause() {
+        let src = r#"
+authority Statute(Federal);
+domain Tax;
+
+rule energy_credit(filing_date: Date) -> Money<USD>
+  effective 2023-01-01..
+  enacted 2022-08-16
+{
+    $7_500.00
+}
+
+rule energy_credit_retro_cut(filing_date: Date) -> Money<USD>
+  effective 2023-01-01..
+  enacted 2024-07-01
+  amends energy_credit
+  grandfather_if filing_date < 2024-04-15
+{
+    $3_750.00
+}
+"#;
+        let prog = parse_source(src, "retro.law").unwrap();
+        let checked = check_program(&prog).unwrap();
+        let event_2023 = DateValue {
+            year: 2023,
+            month: 6,
+            day: 1,
+        };
+
+        // Before the retroactive amendment was enacted (as_of 2024-03-01): gets $7,500
+        let before = eval_rule(
+            &checked,
+            "energy_credit",
+            vec![EvalVal::known(Value::Date(DateValue {
+                year: 2024,
+                month: 5,
+                day: 1,
+            }))],
+            EvalOptions {
+                event_date: event_2023,
+                as_of: DateValue {
+                    year: 2024,
+                    month: 3,
+                    day: 1,
+                },
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            before.result,
+            EvalVal::known(Value::Money {
+                currency: "USD".to_string(),
+                amount: ExactDecimal::parse("7500.00").unwrap(),
+            })
+        );
+
+        // After enactment (as_of 2024-09-01), late filer (filed 2024-05-01): gets reduced $3,750
+        let after_late = eval_rule(
+            &checked,
+            "energy_credit",
+            vec![EvalVal::known(Value::Date(DateValue {
+                year: 2024,
+                month: 5,
+                day: 1,
+            }))],
+            EvalOptions {
+                event_date: event_2023,
+                as_of: DateValue {
+                    year: 2024,
+                    month: 9,
+                    day: 1,
+                },
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            after_late.result,
+            EvalVal::known(Value::Money {
+                currency: "USD".to_string(),
+                amount: ExactDecimal::parse("3750.00").unwrap(),
+            })
+        );
+
+        // After enactment (as_of 2024-09-01), early filer (filed 2024-03-10): GRANDFATHERED at $7,500!
+        let after_early = eval_rule(
+            &checked,
+            "energy_credit",
+            vec![EvalVal::known(Value::Date(DateValue {
+                year: 2024,
+                month: 3,
+                day: 10,
+            }))],
+            EvalOptions {
+                event_date: event_2023,
+                as_of: DateValue {
+                    year: 2024,
+                    month: 9,
+                    day: 1,
+                },
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            after_early.result,
+            EvalVal::known(Value::Money {
+                currency: "USD".to_string(),
+                amount: ExactDecimal::parse("7500.00").unwrap(),
+            })
+        );
+    }
+
+    #[test]
+    fn simulates_deontic_breach_cascade_and_non_derogable_statutory_floor() {
+        let src = r#"
+authority Statute(State) non_derogable;
+party Landlord, Tenant;
+
+deontic housing_floor() {
+    prohibition no_habitability_waiver:
+        bearer Landlord
+        must_not WaiveHabitability
+        on_breach => remedy VoidClause + StatutoryDamages($1_000.00)
+}
+
+authority Contract;
+deontic lease(tenant: Party, landlord: Party, rent: Money<USD>) {
+    obligation pay_rent:
+        bearer tenant
+        beneficiary landlord
+        must Pay(rent) within 5.days of MonthStart
+        on_breach => {
+            obligation late_fee:
+                bearer tenant
+                beneficiary landlord
+                must Pay(min(rent * 5%, $75.00)) within 10.days of Breach
+                on_breach => permission evict: bearer landlord may InitiateEvictionNotice
+        }
+}
+"#;
+        let prog = parse_source(src, "lease.law").unwrap();
+        let checked = check_program(&prog).unwrap();
+
+        assert!(
+            check_deontic_consistency(&checked, "lease")
+                .unwrap()
+                .is_empty()
+        );
+
+        let mut params = std::collections::BTreeMap::new();
+        params.insert(
+            "tenant".to_string(),
+            EvalVal::known(Value::Party("Alice".to_string())),
+        );
+        params.insert(
+            "landlord".to_string(),
+            EvalVal::known(Value::Party("Landlord".to_string())),
+        );
+        params.insert(
+            "rent".to_string(),
+            EvalVal::known(Value::Money {
+                currency: "USD".to_string(),
+                amount: ExactDecimal::parse("2000.00").unwrap(),
+            }),
+        );
+
+        // Scenario: MonthStart on Jan 1, Alice never pays -> pay_rent breaches Jan 6 ->
+        // late_fee ($75) breaches Jan 16 -> Landlord gets InitiateEvictionNotice permission!
+        // Meanwhile Landlord attempts WaiveHabitability on Jan 10 -> triggers non-derogable statutory remedy!
+        let events = vec![
+            TimelineEvent {
+                date: DateValue {
+                    year: 2026,
+                    month: 1,
+                    day: 1,
+                },
+                actor: None,
+                action: "MonthStart".to_string(),
+                amount: None,
+            },
+            TimelineEvent {
+                date: DateValue {
+                    year: 2026,
+                    month: 1,
+                    day: 10,
+                },
+                actor: Some("Landlord".to_string()),
+                action: "WaiveHabitability".to_string(),
+                amount: None,
+            },
+        ];
+
+        let sim = simulate_deontic(
+            &checked,
+            "lease",
+            params,
+            events,
+            DateValue {
+                year: 2026,
+                month: 1,
+                day: 20,
+            },
+            &EvalOptions::default(),
+        )
+        .unwrap();
+
+        assert!(!sim.compliant);
+        assert_eq!(sim.breaches.len(), 3); // pay_rent, WaiveHabitability, late_fee
+        assert!(
+            sim.active_permissions
+                .iter()
+                .any(|p| p.action == "InitiateEvictionNotice")
+        );
+        assert!(
+            sim.remedies_triggered
+                .iter()
+                .any(|r| r.contains("VoidClause"))
+        );
+        assert!(
+            sim.remedies_triggered
+                .iter()
+                .any(|r| r.contains("StatutoryDamages($1000.00)"))
+        );
+    }
+
+    #[test]
+    fn detects_simultaneous_must_and_must_not_deontic_contradiction() {
+        let src = r#"
+party Vendor;
+deontic broken_contract() {
+    obligation must_disclose:
+        bearer Vendor
+        must DiscloseSource
+    prohibition ban_disclose:
+        bearer Vendor
+        must_not DiscloseSource
+}
+"#;
+        let prog = parse_source(src, "broken.law").unwrap();
+        let checked = check_program(&prog).unwrap();
+        let issues = check_deontic_consistency(&checked, "broken_contract").unwrap();
+        assert_eq!(issues.len(), 1);
+        assert_eq!(issues[0].kind, "NormativeContradiction");
+    }
+}

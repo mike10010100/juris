@@ -1,0 +1,81 @@
+// Civil vs. Criminal Evidentiary Standards, Rebuttable Presumptions & Ex Post Facto Verification
+// Demonstrates:
+// - Lattice-indexed evidentiary types: Preponderance < ClearAndConvincing < BeyondReasonableDoubt
+// - Rebuttable presumptions (`presumed(...)`)
+// - Constitutional `forbid_retroactive where domain == Criminal` verification
+
+authority Constitution non_derogable;
+domain Criminal;
+party Prosecution, Defendant, Plaintiff;
+
+#[cite("Model Penal Code § 210")]
+pure rule criminal_conviction(
+    actus_reus: Proven<Bool, BeyondReasonableDoubt> burden(Prosecution at BeyondReasonableDoubt),
+    mens_rea: Proven<Bool, BeyondReasonableDoubt> burden(Prosecution at BeyondReasonableDoubt),
+    rebutted_innocence: Proven<Bool, BeyondReasonableDoubt>,
+) -> Proven<Bool, BeyondReasonableDoubt>
+  effective 2024-01-01..
+  enacted 2023-11-01
+{
+    let still_innocent = presumed(true, rebuttable_by Prosecution at BeyondReasonableDoubt, rebutted_innocence);
+    !still_innocent && actus_reus && mens_rea
+}
+
+authority Statute(State);
+domain Civil;
+
+#[cite("Restatement (Third) of Torts § 1")]
+pure rule civil_wrongful_death(
+    wrongful_act: Proven<Bool, Preponderance> burden(Plaintiff at Preponderance),
+    causation: Proven<Bool, Preponderance> burden(Plaintiff at Preponderance),
+) -> Proven<Bool, Preponderance>
+  effective 2020-01-01..
+  enacted 2019-06-01
+{
+    wrongful_act && causation
+}
+
+#[cite("Restatement (Third) of Torts § 10 — Civil Fraud")]
+pure rule civil_fraud_with_presumption(
+    material_misrep: Proven<Bool, Preponderance>,
+    fraud_rebuttal: Proven<Bool, ClearAndConvincing>,
+) -> Proven<Bool, Preponderance>
+  effective 2020-01-01..
+  enacted 2019-06-01
+{
+    // Good faith is presumed true unless Plaintiff rebuts it at ClearAndConvincing!
+    let good_faith = presumed(true, rebuttable_by Plaintiff at ClearAndConvincing, fraud_rebuttal);
+    material_misrep && !good_faith
+}
+
+verify "Constitutional Ex Post Facto prohibition on Criminal laws" {
+    forbid_retroactive where domain == Criminal
+}
+
+verify "Zero unresolved rule conflicts" {
+    no_conflicts
+}
+
+test "Criminal conviction requires BeyondReasonableDoubt to rebut innocence" {
+    let guilty = criminal_conviction(
+        evidence(true, BeyondReasonableDoubt),
+        evidence(true, BeyondReasonableDoubt),
+        evidence(true, BeyondReasonableDoubt),
+    );
+    assert_eq(guilty, true);
+
+    // Stronger criminal proof satisfies civil Preponderance seamlessly via lattice subtyping!
+    let civil = civil_wrongful_death(
+        evidence(true, BeyondReasonableDoubt),
+        evidence(true, Preponderance),
+    );
+    assert_eq(civil, true);
+}
+
+test "Civil fraud presumption of good faith holds unless rebutted at ClearAndConvincing" {
+    let not_proven_enough = civil_fraud_with_presumption(
+        evidence(true, Preponderance),
+        evidence(true, ClearAndConvincing),
+    );
+    assert_eq(not_proven_enough, true);
+}

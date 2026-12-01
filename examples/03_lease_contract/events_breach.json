@@ -1,0 +1,5 @@
+[
+  { "date": "2026-01-01", "action": "MonthStart" },
+  { "date": "2026-01-10", "actor": "Landlord", "action": "WaiveHabitability" },
+  { "date": "2026-01-12", "actor": "Tenant", "action": "HeatingFailureReported" }
+]

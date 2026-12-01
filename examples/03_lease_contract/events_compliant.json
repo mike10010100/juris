@@ -1,0 +1,6 @@
+[
+  { "date": "2026-01-01", "action": "MonthStart" },
+  { "date": "2026-01-03", "actor": "Alice", "action": "Pay", "amount": "$2000.00" },
+  { "date": "2026-01-12", "actor": "Alice", "action": "HeatingFailureReported" },
+  { "date": "2026-01-14", "actor": "Landlord", "action": "CompleteRepair" }
+]

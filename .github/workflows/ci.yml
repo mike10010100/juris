@@ -1,0 +1,75 @@
+name: CI
+
+on:
+  push:
+    branches: [ "main" ]
+  pull_request:
+    branches: [ "main" ]
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  quality-gate:
+    name: Rust Quality Gate & Legal Verification
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout Source Code
+        uses: actions/checkout@v4
+
+      - name: Install Rust Toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt, llvm-tools-preview
+
+      - name: Enable Rust Cache
+        uses: Swatinem/rust-cache@v2
+
+      - name: Install CI Cargo Utilities
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-nextest,cargo-llvm-cov,cargo-deny,cargo-audit,cargo-mutants
+
+      - name: Install Z3 SMT Solver
+        run: sudo apt-get update && sudo apt-get install -y z3
+
+      - name: Enforce Code Formatting
+        run: cargo fmt --all -- --check
+
+      - name: Run Strict Clippy Lints
+        run: cargo clippy --all-targets --all-features -- -D warnings
+
+      - name: Dependency Policy Governance (cargo-deny)
+        run: cargo deny check
+
+      - name: Security Vulnerability Scan (cargo-audit)
+        run: cargo audit
+
+      - name: Run Test Suite (cargo-nextest)
+        run: cargo nextest run --all-features
+
+      - name: Run Documentation Tests
+        run: cargo test --doc --all-features
+
+      - name: Run Showcase Verification & In-File Legal Tests
+        run: |
+          cargo build --release
+          for f in \
+            examples/01_us_tax_code/irc_tax_showcase.law.md \
+            examples/02_municipal_zoning/adu_permitting.law.md \
+            examples/03_lease_contract/residential_lease.law \
+            examples/04_evidentiary_law/civil_vs_criminal.law; do
+            ./target/release/juris check "$f"
+            ./target/release/juris audit "$f"
+            ./target/release/juris verify "$f"
+          done
+          ./target/release/juris test examples/01_us_tax_code/irc_tax_showcase.law.md
+          ./target/release/juris test examples/02_municipal_zoning/adu_permitting.law.md
+          ./target/release/juris test examples/04_evidentiary_law/civil_vs_criminal.law
+
+      - name: Generate Code Coverage (cargo-llvm-cov)
+        run: cargo llvm-cov --all-features --workspace --lcov --output-path lcov.info
+
+      - name: Run Mutation Testing Smoke Test (cargo-mutants)
+        run: cargo mutants --file crates/juris-core/src/date.rs -p juris-core

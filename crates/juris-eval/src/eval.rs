@@ -1,0 +1,1977 @@
+use crate::oracle::{OracleMap, validate_ruling_bounds};
+use crate::trace::{ProofTrace, TraceKind};
+use crate::value::{AdjudicationRequest, EvalVal, Value};
+use juris_core::bitemporal::resolve_rule_family;
+use juris_core::date::{add_duration, days_between, default_today};
+use juris_core::decimal::ExactDecimal;
+use juris_core::ir::{CheckedProgram, CheckedRule};
+use juris_core::types::Ty;
+use juris_syntax::ast::{
+    BinaryOp, Block, DateValue, DiscretionaryExpr, DurationUnit, EvidenceStandard, Expr, ExprKind,
+    FixpointSpec, Pattern, PhysicalUnit, Stmt, TypeExpr, UnaryOp,
+};
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet};
+use thiserror::Error;
+
+/// Runtime evaluation error produced by `juris-eval`.
+#[derive(Debug, Error, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum EvalError {
+    /// No active rule matched `(rule, event_date, as_of)`.
+    #[error("no active rule `{rule}` at event_date={event_date}, as_of={as_of}")]
+    NoActiveRule {
+        /// Rule name invoked.
+        rule: String,
+        /// Event/valid date queried.
+        event_date: DateValue,
+        /// Enactment/knowledge snapshot date queried.
+        as_of: DateValue,
+    },
+    /// Multiple same-tier rules conflicted without an explicit override or priority.
+    #[error("unresolved rule conflict for `{rule}`: competing rules {competing:?}")]
+    RuleConflict {
+        /// Target rule family name.
+        rule: String,
+        /// Names of the competing rules.
+        competing: Vec<String>,
+    },
+    /// A supplied judicial/agency Oracle ruling violated the statutory return-type bounds.
+    #[error("oracle ruling out of statutory bounds: {0}")]
+    OracleBoundsViolation(String),
+    /// An in-file `test` assertion failed.
+    #[error("assertion failed: {0}")]
+    AssertionFailed(String),
+    /// Generic runtime evaluation failure.
+    #[error("runtime error: {0}")]
+    Runtime(String),
+}
+
+/// Bitemporal dates and optional judicial/agency Oracles controlling rule evaluation.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EvalOptions {
+    /// Event/valid date of the facts being evaluated.
+    pub event_date: DateValue,
+    /// Enactment/knowledge date of the governing law snapshot.
+    pub as_of: DateValue,
+    /// Pluggable Oracle rulings for `discretionary` blocks.
+    pub oracles: OracleMap,
+}
+
+impl Default for EvalOptions {
+    fn default() -> Self {
+        let today = default_today();
+        Self {
+            event_date: today,
+            as_of: today,
+            oracles: OracleMap::new(),
+        }
+    }
+}
+
+/// Result of evaluating a rule together with its auditable [`ProofTrace`].
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EvalOutput {
+    /// Final 3-valued, evidence-carrying, discretion-aware result.
+    pub result: EvalVal,
+    /// Auditable statutory citation and reasoning trace.
+    pub trace: ProofTrace,
+}
+
+/// Execution report for a single in-file `test "..." { ... }` block.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TestReport {
+    /// Test case name.
+    pub name: String,
+    /// `true` if all assertions succeeded.
+    pub passed: bool,
+    /// Failure message if `passed == false`.
+    pub error: Option<String>,
+    /// Execution trace captured during the test.
+    pub trace: ProofTrace,
+}
+
+/// Evaluate a named rule with typed arguments under bitemporal `(event_date, as_of)` and optional Oracles.
+pub fn eval_rule(
+    program: &CheckedProgram,
+    rule_name: &str,
+    args: Vec<EvalVal>,
+    options: EvalOptions,
+) -> Result<EvalOutput, EvalError> {
+    let mut evaluator = Evaluator::new(program, options);
+    let result = evaluator.call_rule(rule_name, args)?;
+    Ok(EvalOutput {
+        result,
+        trace: evaluator.trace,
+    })
+}
+
+/// Evaluate a named rule from a JSON map of parameter name -> JSON value.
+pub fn eval_rule_from_json(
+    program: &CheckedProgram,
+    rule_name: &str,
+    inputs: &serde_json::Map<String, serde_json::Value>,
+    options: EvalOptions,
+) -> Result<EvalOutput, EvalError> {
+    let resolved = resolve_rule_family(program, rule_name, options.event_date, options.as_of);
+    let rule = if let Some(&idx) = resolved.winners.first() {
+        &program.rules[idx]
+    } else if let Some(r) = program.rules.iter().find(|r| r.name == rule_name) {
+        r
+    } else {
+        return Err(EvalError::NoActiveRule {
+            rule: rule_name.to_string(),
+            event_date: options.event_date,
+            as_of: options.as_of,
+        });
+    };
+
+    let mut args = Vec::with_capacity(rule.param_types.len());
+    for (pname, pty) in &rule.param_types {
+        let val = match inputs.get(pname) {
+            Some(j) => {
+                Value::from_json_with_program(program, j, pty, pname).map_err(EvalError::Runtime)?
+            }
+            None => EvalVal::unknown_fact(pname.clone()),
+        };
+        args.push(val);
+    }
+    eval_rule(program, rule_name, args, options)
+}
+
+/// Execute all in-file `test "..." { ... }` blocks.
+pub fn run_tests(program: &CheckedProgram) -> Vec<TestReport> {
+    let mut reports = Vec::new();
+    for test in &program.tests {
+        let mut evaluator = Evaluator::new(program, EvalOptions::default());
+        let mut env = BTreeMap::new();
+        for p in &program.parties {
+            env.insert(p.clone(), EvalVal::known(Value::Party(p.clone())));
+        }
+        match evaluator.eval_block(&test.body, &env) {
+            Ok(_) => reports.push(TestReport {
+                name: test.name.clone(),
+                passed: true,
+                error: None,
+                trace: evaluator.trace,
+            }),
+            Err(e) => reports.push(TestReport {
+                name: test.name.clone(),
+                passed: false,
+                error: Some(e.to_string()),
+                trace: evaluator.trace,
+            }),
+        }
+    }
+    reports
+}
+
+enum ControlFlow {
+    Value(EvalVal),
+    Return(EvalVal),
+}
+
+struct FixpointFrame {
+    target_rule: String,
+    prev_table: BTreeMap<String, EvalVal>,
+    discovered: BTreeMap<String, Vec<EvalVal>>,
+}
+
+struct Evaluator<'a> {
+    program: &'a CheckedProgram,
+    options: EvalOptions,
+    trace: ProofTrace,
+    depth: usize,
+    fixpoint: Option<FixpointFrame>,
+}
+
+impl<'a> Evaluator<'a> {
+    fn new(program: &'a CheckedProgram, options: EvalOptions) -> Self {
+        Self {
+            program,
+            options,
+            trace: ProofTrace::default(),
+            depth: 0,
+            fixpoint: None,
+        }
+    }
+
+    fn call_rule(&mut self, rule_name: &str, args: Vec<EvalVal>) -> Result<EvalVal, EvalError> {
+        if let Some(frame) = &mut self.fixpoint
+            && frame.target_rule == rule_name
+        {
+            let key = make_call_key(rule_name, &args);
+            frame.discovered.entry(key.clone()).or_insert(args);
+            if let Some(prev) = frame.prev_table.get(&key) {
+                return Ok(prev.clone());
+            }
+            let zero = self
+                .program
+                .rules
+                .iter()
+                .find(|r| r.name == rule_name)
+                .map_or(Value::Int(0), |r| Value::zero_for_ty(&r.return_type));
+            return Ok(EvalVal::known(zero));
+        }
+
+        let resolution = resolve_rule_family(
+            self.program,
+            rule_name,
+            self.options.event_date,
+            self.options.as_of,
+        );
+
+        for sup in &resolution.superseded {
+            self.trace.push(
+                self.depth,
+                TraceKind::RuleResolved,
+                &sup.rule_name,
+                self.program.rules[sup.rule_index].decl.cite.clone(),
+                format!("superseded by `{}` ({})", sup.superseded_by, sup.reason),
+            );
+        }
+
+        // Evaluate grandfather_if predicates before accepting amendments or repeals
+        let mut selected_indices = resolution.winners.clone();
+        for gf in &resolution.grandfather_candidates {
+            let orig = &self.program.rules[gf.original_index];
+            let pred_opt = if let Some(sup_idx) = gf.superseding_index {
+                self.program.rules[sup_idx].decl.grandfather_if.as_ref()
+            } else if let Some(rep_idx) = gf.repeal_index {
+                self.program.repeals[rep_idx].decl.grandfather_if.as_ref()
+            } else {
+                None
+            };
+
+            if let Some(pred) = pred_opt {
+                let mut gf_env = self.bind_params(orig, &args);
+                let cond_val = self.eval_expr(pred, &mut gf_env)?;
+                if matches!(
+                    cond_val,
+                    EvalVal::Known {
+                        value: Value::Bool(true),
+                        ..
+                    }
+                ) {
+                    self.trace.push(
+                        self.depth,
+                        TraceKind::Grandfathered,
+                        &orig.name,
+                        orig.decl.cite.clone(),
+                        "grandfather_if matched -> preserving original pre-amendment/pre-repeal rule",
+                    );
+                    if let Some(sup_idx) = gf.superseding_index {
+                        selected_indices.retain(|&i| i != sup_idx);
+                    }
+                    if !selected_indices.contains(&gf.original_index) {
+                        selected_indices.push(gf.original_index);
+                    }
+                }
+            }
+        }
+
+        if selected_indices.is_empty() {
+            return Err(EvalError::NoActiveRule {
+                rule: rule_name.to_string(),
+                event_date: self.options.event_date,
+                as_of: self.options.as_of,
+            });
+        }
+        if selected_indices.len() > 1 {
+            let competing: Vec<String> = selected_indices
+                .iter()
+                .map(|&i| self.program.rules[i].name.clone())
+                .collect();
+            self.trace.push(
+                self.depth,
+                TraceKind::Conflict,
+                rule_name,
+                None,
+                format!("unresolved same-tier rule conflict: {competing:?}"),
+            );
+            return Err(EvalError::RuleConflict {
+                rule: rule_name.to_string(),
+                competing,
+            });
+        }
+
+        let rule = &self.program.rules[selected_indices[0]];
+
+        // If this is a `fixpoint` rule, run bounded monotonic Jacobi fixed-point iteration!
+        if rule.decl.is_fixpoint && self.fixpoint.is_none() {
+            return self.eval_fixpoint(rule, args);
+        }
+
+        self.eval_single_rule(rule, &args)
+    }
+
+    fn eval_single_rule(
+        &mut self,
+        rule: &CheckedRule,
+        args: &[EvalVal],
+    ) -> Result<EvalVal, EvalError> {
+        self.trace.push(
+            self.depth,
+            TraceKind::RuleEntered,
+            &rule.name,
+            rule.decl.cite.clone(),
+            format!(
+                "authority: {}, domain: {}, event_date: {}, as_of: {}",
+                rule.authority, rule.domain, self.options.event_date, self.options.as_of
+            ),
+        );
+
+        let env = self.bind_params(rule, args);
+        self.depth += 1;
+        let flow = self.eval_block(&rule.decl.body, &env)?;
+        self.depth = self.depth.saturating_sub(1);
+
+        let result = match flow {
+            ControlFlow::Value(v) | ControlFlow::Return(v) => v,
+        };
+        if let EvalVal::Unknown { missing_facts } = &result {
+            self.trace.push(
+                self.depth,
+                TraceKind::MissingFacts,
+                &rule.name,
+                rule.decl.cite.clone(),
+                format!("indeterminate; missing facts: {missing_facts:?}"),
+            );
+        }
+        Ok(result)
+    }
+
+    fn eval_fixpoint(
+        &mut self,
+        rule: &CheckedRule,
+        root_args: Vec<EvalVal>,
+    ) -> Result<EvalVal, EvalError> {
+        let spec = rule.decl.fixpoint.clone().unwrap_or_else(|| FixpointSpec {
+            max_iters: 100,
+            tolerance: Some("0.0001".to_string()),
+        });
+        let tol = spec
+            .tolerance
+            .as_deref()
+            .and_then(|s| ExactDecimal::parse(s).ok())
+            .unwrap_or_else(|| ExactDecimal::from_raw(100)); // 0.0001
+        let zero = EvalVal::known(Value::zero_for_ty(&rule.return_type));
+        let root_key = make_call_key(&rule.name, &root_args);
+
+        let mut prev_table: BTreeMap<String, EvalVal> = BTreeMap::new();
+        let mut all_keys: BTreeMap<String, Vec<EvalVal>> = BTreeMap::new();
+        prev_table.insert(root_key.clone(), zero.clone());
+        all_keys.insert(root_key.clone(), root_args);
+
+        let mut iters_used = 0usize;
+        let mut converged = false;
+
+        for iter in 1..=spec.max_iters {
+            iters_used = iter;
+            let mut next_table: BTreeMap<String, EvalVal> = BTreeMap::new();
+            let mut discovered_this_pass: BTreeMap<String, Vec<EvalVal>> = BTreeMap::new();
+
+            // Evaluate all currently known keys using `prev_table` for recursive lookups
+            let keys_snapshot: Vec<(String, Vec<EvalVal>)> = all_keys
+                .iter()
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect();
+
+            for (key, args) in keys_snapshot {
+                self.fixpoint = Some(FixpointFrame {
+                    target_rule: rule.name.clone(),
+                    prev_table: prev_table.clone(),
+                    discovered: BTreeMap::new(),
+                });
+                let env = self.bind_params(rule, &args);
+                let flow = self.eval_block(&rule.decl.body, &env);
+                if let Some(frame) = self.fixpoint.take() {
+                    for (dk, dv) in frame.discovered {
+                        discovered_this_pass.entry(dk).or_insert(dv);
+                    }
+                }
+                let val = match flow? {
+                    ControlFlow::Value(v) | ControlFlow::Return(v) => v,
+                };
+                next_table.insert(key, val);
+            }
+
+            let mut found_new_keys = false;
+            for (dk, dv) in discovered_this_pass {
+                if !all_keys.contains_key(&dk) {
+                    all_keys.insert(dk.clone(), dv);
+                    prev_table.entry(dk).or_insert_with(|| zero.clone());
+                    found_new_keys = true;
+                }
+            }
+
+            if !found_new_keys && iter > 1 {
+                let all_within =
+                    next_table
+                        .iter()
+                        .all(|(k, next_v)| match (prev_table.get(k), next_v) {
+                            (
+                                Some(EvalVal::Known { value: a, .. }),
+                                EvalVal::Known { value: b, .. },
+                            ) => a.diff_within(b, tol),
+                            (Some(a), b) => a == b,
+                            _ => false,
+                        });
+                prev_table = next_table;
+                if all_within {
+                    converged = true;
+                    break;
+                }
+            } else {
+                for (k, v) in next_table {
+                    prev_table.insert(k, v);
+                }
+            }
+        }
+
+        let final_val = prev_table.get(&root_key).cloned().unwrap_or(zero);
+        self.trace.push(
+            self.depth,
+            TraceKind::FixpointConverged,
+            &rule.name,
+            rule.decl.cite.clone(),
+            format!(
+                "{} in {iters_used} iteration(s) across {} reachable state(s) -> {final_val}",
+                if converged {
+                    "converged"
+                } else {
+                    "reached max_iters"
+                },
+                all_keys.len()
+            ),
+        );
+        Ok(final_val)
+    }
+
+    fn bind_params(&self, rule: &CheckedRule, args: &[EvalVal]) -> BTreeMap<String, EvalVal> {
+        let mut env = BTreeMap::new();
+        for p in &self.program.parties {
+            env.insert(p.clone(), EvalVal::known(Value::Party(p.clone())));
+        }
+        for ((pname, _), arg) in rule.param_types.iter().zip(args.iter()) {
+            env.insert(pname.clone(), arg.clone());
+        }
+        env
+    }
+
+    fn eval_block(
+        &mut self,
+        block: &Block,
+        env: &BTreeMap<String, EvalVal>,
+    ) -> Result<ControlFlow, EvalError> {
+        let mut local = env.clone();
+        let mut last = EvalVal::known(Value::Unit);
+
+        for stmt in &block.stmts {
+            match stmt {
+                Stmt::Let { name, value, .. } => {
+                    let v = self.eval_expr(value, &mut local)?;
+                    if let EvalVal::NeedsAdjudication(_) = &v {
+                        return Ok(ControlFlow::Return(v));
+                    }
+                    local.insert(name.clone(), v);
+                }
+                Stmt::Require {
+                    cond, else_expr, ..
+                } => {
+                    let cv = self.eval_expr(cond, &mut local)?;
+                    match cv {
+                        EvalVal::Known {
+                            value: Value::Bool(true),
+                            ..
+                        } => {}
+                        EvalVal::Known {
+                            value: Value::Bool(false),
+                            ..
+                        } => {
+                            let ev = self.eval_expr(else_expr, &mut local)?;
+                            return Ok(ControlFlow::Return(ev));
+                        }
+                        EvalVal::Unknown { missing_facts } => {
+                            return Ok(ControlFlow::Return(EvalVal::Unknown { missing_facts }));
+                        }
+                        EvalVal::NeedsAdjudication(req) => {
+                            return Ok(ControlFlow::Return(EvalVal::NeedsAdjudication(req)));
+                        }
+                        other @ EvalVal::Known { .. } => {
+                            return Err(EvalError::Runtime(format!(
+                                "`require` condition evaluated to non-Bool: {other}"
+                            )));
+                        }
+                    }
+                }
+                Stmt::Return { value, .. } => {
+                    let v = self.eval_expr(value, &mut local)?;
+                    return Ok(ControlFlow::Return(v));
+                }
+                Stmt::Expr { expr, .. } => {
+                    let v = self.eval_expr(expr, &mut local)?;
+                    if let EvalVal::NeedsAdjudication(_) = &v {
+                        return Ok(ControlFlow::Return(v));
+                    }
+                    last = v;
+                }
+            }
+        }
+
+        if let Some(tail) = &block.tail {
+            let v = self.eval_expr(tail, &mut local)?;
+            Ok(ControlFlow::Value(v))
+        } else {
+            Ok(ControlFlow::Value(last))
+        }
+    }
+
+    fn eval_expr(
+        &mut self,
+        expr: &Expr,
+        env: &mut BTreeMap<String, EvalVal>,
+    ) -> Result<EvalVal, EvalError> {
+        match &expr.kind {
+            ExprKind::IntLit(v) => Ok(EvalVal::known(Value::Int(*v))),
+            ExprKind::DecimalLit(s) => Ok(EvalVal::known(Value::Decimal(
+                ExactDecimal::parse(s).map_err(EvalError::Runtime)?,
+            ))),
+            ExprKind::MoneyLit { currency, amount } => Ok(EvalVal::known(Value::Money {
+                currency: currency.clone(),
+                amount: ExactDecimal::parse(amount).map_err(EvalError::Runtime)?,
+            })),
+            ExprKind::PercentLit(s) => Ok(EvalVal::known(Value::Percent(
+                ExactDecimal::parse_percent(s).map_err(EvalError::Runtime)?,
+            ))),
+            ExprKind::DateLit(d) => Ok(EvalVal::known(Value::Date(*d))),
+            ExprKind::DurationLit { amount, unit } => Ok(EvalVal::known(Value::Duration {
+                amount: *amount,
+                unit: *unit,
+            })),
+            ExprKind::PhysicalLit { amount, unit } => Ok(EvalVal::known(Value::Physical {
+                amount: ExactDecimal::parse(amount).map_err(EvalError::Runtime)?,
+                unit: *unit,
+            })),
+            ExprKind::BoolLit(b) => Ok(EvalVal::known(Value::Bool(*b))),
+            ExprKind::UnknownLit => Ok(EvalVal::unknown_fact("literal_unknown")),
+            ExprKind::StringLit(s) => Ok(EvalVal::known(Value::String(s.clone()))),
+            ExprKind::Ident(name) => {
+                if let Some(v) = env.get(name) {
+                    Ok(v.clone())
+                } else if self.program.parties.contains(name) {
+                    Ok(EvalVal::known(Value::Party(name.clone())))
+                } else {
+                    Err(EvalError::Runtime(format!("unbound variable `{name}`")))
+                }
+            }
+            ExprKind::Path(segs) => {
+                if segs.len() == 2 {
+                    Ok(EvalVal::known(Value::Enum {
+                        enum_name: segs[0].clone(),
+                        variant: segs[1].clone(),
+                    }))
+                } else {
+                    Err(EvalError::Runtime(format!(
+                        "unsupported path `{}`",
+                        segs.join("::")
+                    )))
+                }
+            }
+            ExprKind::ListLit(elems) => {
+                let mut out = Vec::with_capacity(elems.len());
+                for e in elems {
+                    out.push(self.eval_expr(e, env)?);
+                }
+                Ok(EvalVal::known(Value::List(out)))
+            }
+            ExprKind::StructLit { name, fields } => {
+                let mut map = BTreeMap::new();
+                for (fname, fexpr) in fields {
+                    let v = self.eval_expr(fexpr, env)?;
+                    map.insert(fname.clone(), v);
+                }
+                Ok(EvalVal::known(Value::Struct {
+                    name: name.clone(),
+                    fields: map,
+                }))
+            }
+            ExprKind::FieldAccess { target, field } => {
+                let tv = self.eval_expr(target, env)?;
+                match tv {
+                    EvalVal::Known {
+                        value: Value::Struct { fields, .. },
+                        ..
+                    } => fields.get(field).cloned().ok_or_else(|| {
+                        EvalError::Runtime(format!("missing struct field `{field}`"))
+                    }),
+                    EvalVal::Known {
+                        value: Value::Date(d),
+                        evidence,
+                    } => {
+                        let v = match field.as_str() {
+                            "year" => i128::from(d.year),
+                            "month" => i128::from(d.month),
+                            "day" => i128::from(d.day),
+                            _ => {
+                                return Err(EvalError::Runtime(format!(
+                                    "unknown Date field `{field}`"
+                                )));
+                            }
+                        };
+                        Ok(EvalVal::known_with_evidence(Value::Int(v), evidence))
+                    }
+                    EvalVal::Unknown { missing_facts } => {
+                        let narrowed: BTreeSet<String> = missing_facts
+                            .into_iter()
+                            .map(|f| format!("{f}.{field}"))
+                            .collect();
+                        Ok(EvalVal::Unknown {
+                            missing_facts: narrowed,
+                        })
+                    }
+                    EvalVal::NeedsAdjudication(req) => Ok(EvalVal::NeedsAdjudication(req)),
+                    other @ EvalVal::Known { .. } => Err(EvalError::Runtime(format!(
+                        "cannot access field `{field}` on {other}"
+                    ))),
+                }
+            }
+            ExprKind::Index { target, index } => {
+                let tv = self.eval_expr(target, env)?;
+                let iv = self.eval_expr(index, env)?;
+                match (tv, iv) {
+                    (
+                        EvalVal::Known {
+                            value: Value::List(items),
+                            ..
+                        },
+                        EvalVal::Known {
+                            value: Value::Int(i),
+                            ..
+                        },
+                    ) => {
+                        let idx = usize::try_from(i).map_err(|_| {
+                            EvalError::Runtime(format!("list index {i} out of bounds"))
+                        })?;
+                        items.get(idx).cloned().ok_or_else(|| {
+                            EvalError::Runtime(format!("list index {i} out of bounds"))
+                        })
+                    }
+                    (EvalVal::Unknown { missing_facts }, _)
+                    | (_, EvalVal::Unknown { missing_facts }) => {
+                        Ok(EvalVal::Unknown { missing_facts })
+                    }
+                    (EvalVal::NeedsAdjudication(r), _) | (_, EvalVal::NeedsAdjudication(r)) => {
+                        Ok(EvalVal::NeedsAdjudication(r))
+                    }
+                    (t, i) => Err(EvalError::Runtime(format!("cannot index {t} with {i}"))),
+                }
+            }
+            ExprKind::Unary { op, expr: inner } => {
+                let v = self.eval_expr(inner, env)?;
+                match v {
+                    EvalVal::Unknown { missing_facts } => Ok(EvalVal::Unknown { missing_facts }),
+                    EvalVal::NeedsAdjudication(req) => Ok(EvalVal::NeedsAdjudication(req)),
+                    EvalVal::Known { value, evidence } => match (op, value) {
+                        (UnaryOp::Not, Value::Bool(b)) => {
+                            Ok(EvalVal::known_with_evidence(Value::Bool(!b), evidence))
+                        }
+                        (UnaryOp::Neg, Value::Int(i)) => {
+                            Ok(EvalVal::known_with_evidence(Value::Int(-i), evidence))
+                        }
+                        (UnaryOp::Neg, Value::Decimal(d)) => {
+                            Ok(EvalVal::known_with_evidence(Value::Decimal(-d), evidence))
+                        }
+                        (UnaryOp::Neg, Value::Percent(d)) => {
+                            Ok(EvalVal::known_with_evidence(Value::Percent(-d), evidence))
+                        }
+                        (UnaryOp::Neg, Value::Money { currency, amount }) => {
+                            Ok(EvalVal::known_with_evidence(
+                                Value::Money {
+                                    currency,
+                                    amount: -amount,
+                                },
+                                evidence,
+                            ))
+                        }
+                        (UnaryOp::Neg, Value::Physical { amount, unit }) => {
+                            Ok(EvalVal::known_with_evidence(
+                                Value::Physical {
+                                    amount: -amount,
+                                    unit,
+                                },
+                                evidence,
+                            ))
+                        }
+                        (op, val) => Err(EvalError::Runtime(format!(
+                            "invalid unary op `{op:?}` on {val}"
+                        ))),
+                    },
+                }
+            }
+            ExprKind::Binary { op, left, right } => self.eval_binary(*op, left, right, env),
+            ExprKind::InList { item, list } => {
+                let iv = self.eval_expr(item, env)?;
+                let lv = self.eval_expr(list, env)?;
+                match (iv, lv) {
+                    (EvalVal::NeedsAdjudication(r), _) | (_, EvalVal::NeedsAdjudication(r)) => {
+                        Ok(EvalVal::NeedsAdjudication(r))
+                    }
+                    (EvalVal::Unknown { missing_facts }, _)
+                    | (_, EvalVal::Unknown { missing_facts }) => {
+                        Ok(EvalVal::Unknown { missing_facts })
+                    }
+                    (
+                        EvalVal::Known {
+                            value: needle,
+                            evidence: ev_n,
+                        },
+                        EvalVal::Known {
+                            value: Value::List(haystack),
+                            evidence: ev_h,
+                        },
+                    ) => {
+                        let mut unknown_deps = BTreeSet::new();
+                        for el in haystack {
+                            match el {
+                                EvalVal::Known { value, evidence } if value == needle => {
+                                    return Ok(EvalVal::known_with_evidence(
+                                        Value::Bool(true),
+                                        ev_n.min(ev_h).min(evidence),
+                                    ));
+                                }
+                                EvalVal::Unknown { missing_facts } => {
+                                    unknown_deps.extend(missing_facts);
+                                }
+                                _ => {}
+                            }
+                        }
+                        if unknown_deps.is_empty() {
+                            Ok(EvalVal::known_with_evidence(
+                                Value::Bool(false),
+                                ev_n.min(ev_h),
+                            ))
+                        } else {
+                            Ok(EvalVal::Unknown {
+                                missing_facts: unknown_deps,
+                            })
+                        }
+                    }
+                    (a, b) => Err(EvalError::Runtime(format!("cannot evaluate `{a} in {b}`"))),
+                }
+            }
+            ExprKind::If {
+                cond,
+                then_branch,
+                else_branch,
+            } => {
+                let cv = self.eval_expr(cond, env)?;
+                match cv {
+                    EvalVal::Known {
+                        value: Value::Bool(true),
+                        evidence: cond_ev,
+                    } => {
+                        let res = match self.eval_block(then_branch, env)? {
+                            ControlFlow::Value(v) | ControlFlow::Return(v) => v,
+                        };
+                        Ok(weaken_evidence(res, cond_ev))
+                    }
+                    EvalVal::Known {
+                        value: Value::Bool(false),
+                        evidence: cond_ev,
+                    } => {
+                        if let Some(eb) = else_branch {
+                            let res = self.eval_expr(eb, env)?;
+                            Ok(weaken_evidence(res, cond_ev))
+                        } else {
+                            Ok(EvalVal::known(Value::Unit))
+                        }
+                    }
+                    EvalVal::Unknown { missing_facts } => {
+                        // Kleene branch equivalence check: if both branches produce the exact same Known value
+                        // regardless of the unknown condition, the condition is irrelevant!
+                        if let Some(eb) = else_branch {
+                            let saved_trace = self.trace.clone();
+                            let t_res = self.eval_block(then_branch, env);
+                            let e_res = self.eval_expr(eb, env);
+                            self.trace = saved_trace;
+                            if let (Ok(ControlFlow::Value(tv) | ControlFlow::Return(tv)), Ok(ev)) =
+                                (t_res, e_res)
+                                && tv.is_known()
+                                && tv == ev
+                            {
+                                return Ok(tv);
+                            }
+                        }
+                        Ok(EvalVal::Unknown { missing_facts })
+                    }
+                    EvalVal::NeedsAdjudication(req) => Ok(EvalVal::NeedsAdjudication(req)),
+                    other @ EvalVal::Known { .. } => Err(EvalError::Runtime(format!(
+                        "`if` condition must be Bool, got {other}"
+                    ))),
+                }
+            }
+            ExprKind::Match { scrutinee, arms } => {
+                let sv = self.eval_expr(scrutinee, env)?;
+                match sv {
+                    EvalVal::Unknown { missing_facts } => Ok(EvalVal::Unknown { missing_facts }),
+                    EvalVal::NeedsAdjudication(req) => Ok(EvalVal::NeedsAdjudication(req)),
+                    EvalVal::Known { value, evidence } => {
+                        for arm in arms {
+                            let mut arm_env = env.clone();
+                            if pattern_matches(&arm.pattern, &value, evidence, &mut arm_env) {
+                                let res = self.eval_expr(&arm.body, &mut arm_env)?;
+                                return Ok(weaken_evidence(res, evidence));
+                            }
+                        }
+                        Err(EvalError::Runtime(format!(
+                            "non-exhaustive match for value {value}"
+                        )))
+                    }
+                }
+            }
+            ExprKind::Block(b) => match self.eval_block(b, env)? {
+                ControlFlow::Value(v) | ControlFlow::Return(v) => Ok(v),
+            },
+            ExprKind::Lambda { .. } => Err(EvalError::Runtime(
+                "bare lambda expression can only be passed to higher-order combinators".to_string(),
+            )),
+            ExprKind::Discretionary(d) => self.eval_discretionary(d, env),
+            ExprKind::Presumed {
+                default_expr,
+                rebuttable_by,
+                standard,
+                rebuttal,
+            } => {
+                let def_v = self.eval_expr(default_expr, env)?;
+                let reb_v = self.eval_expr(rebuttal, env)?;
+                match reb_v {
+                    EvalVal::Known {
+                        value: Value::Bool(true),
+                        evidence,
+                    } if evidence >= *standard => {
+                        // Presumption successfully rebutted!
+                        self.trace.push(
+                            self.depth,
+                            TraceKind::PresumptionRebutted,
+                            rebuttable_by,
+                            None,
+                            format!(
+                                "presumption rebutted by {rebuttable_by} at {evidence} (required {standard})"
+                            ),
+                        );
+                        match def_v {
+                            EvalVal::Known {
+                                value: Value::Bool(b),
+                                ..
+                            } => Ok(EvalVal::known_with_evidence(Value::Bool(!b), evidence)),
+                            other => Ok(other),
+                        }
+                    }
+                    _ => {
+                        self.trace.push(
+                            self.depth,
+                            TraceKind::PresumptionApplied,
+                            rebuttable_by,
+                            None,
+                            format!(
+                                "presumption holds (not rebutted by {rebuttable_by} at {standard})"
+                            ),
+                        );
+                        Ok(def_v)
+                    }
+                }
+            }
+            ExprKind::Call { callee, args } => self.eval_call(callee, args, env),
+        }
+    }
+
+    fn eval_binary(
+        &mut self,
+        op: BinaryOp,
+        left: &Expr,
+        right: &Expr,
+        env: &mut BTreeMap<String, EvalVal>,
+    ) -> Result<EvalVal, EvalError> {
+        // Strong Kleene 3-valued short-circuiting for && and ||!
+        if op == BinaryOp::And {
+            let lv = self.eval_expr(left, env)?;
+            if matches!(
+                lv,
+                EvalVal::Known {
+                    value: Value::Bool(false),
+                    ..
+                }
+            ) {
+                return Ok(lv);
+            }
+            let rv = self.eval_expr(right, env)?;
+            if matches!(
+                rv,
+                EvalVal::Known {
+                    value: Value::Bool(false),
+                    ..
+                }
+            ) {
+                return Ok(rv);
+            }
+            return match (lv, rv) {
+                (EvalVal::NeedsAdjudication(r), _) | (_, EvalVal::NeedsAdjudication(r)) => {
+                    Ok(EvalVal::NeedsAdjudication(r))
+                }
+                (
+                    EvalVal::Known {
+                        value: Value::Bool(true),
+                        evidence: e1,
+                    },
+                    EvalVal::Known {
+                        value: Value::Bool(true),
+                        evidence: e2,
+                    },
+                ) => Ok(EvalVal::known_with_evidence(Value::Bool(true), e1.min(e2))),
+                (
+                    EvalVal::Unknown {
+                        missing_facts: mut d1,
+                    },
+                    EvalVal::Unknown { missing_facts: d2 },
+                ) => {
+                    d1.extend(d2);
+                    Ok(EvalVal::Unknown { missing_facts: d1 })
+                }
+                (EvalVal::Unknown { missing_facts }, _)
+                | (_, EvalVal::Unknown { missing_facts }) => Ok(EvalVal::Unknown { missing_facts }),
+                (a, b) => Err(EvalError::Runtime(format!("invalid `&&` on {a} and {b}"))),
+            };
+        }
+
+        if op == BinaryOp::Or {
+            let lv = self.eval_expr(left, env)?;
+            if matches!(
+                lv,
+                EvalVal::Known {
+                    value: Value::Bool(true),
+                    ..
+                }
+            ) {
+                return Ok(lv);
+            }
+            let rv = self.eval_expr(right, env)?;
+            if matches!(
+                rv,
+                EvalVal::Known {
+                    value: Value::Bool(true),
+                    ..
+                }
+            ) {
+                return Ok(rv);
+            }
+            return match (lv, rv) {
+                (EvalVal::NeedsAdjudication(r), _) | (_, EvalVal::NeedsAdjudication(r)) => {
+                    Ok(EvalVal::NeedsAdjudication(r))
+                }
+                (
+                    EvalVal::Known {
+                        value: Value::Bool(false),
+                        evidence: e1,
+                    },
+                    EvalVal::Known {
+                        value: Value::Bool(false),
+                        evidence: e2,
+                    },
+                ) => Ok(EvalVal::known_with_evidence(Value::Bool(false), e1.min(e2))),
+                (
+                    EvalVal::Unknown {
+                        missing_facts: mut d1,
+                    },
+                    EvalVal::Unknown { missing_facts: d2 },
+                ) => {
+                    d1.extend(d2);
+                    Ok(EvalVal::Unknown { missing_facts: d1 })
+                }
+                (EvalVal::Unknown { missing_facts }, _)
+                | (_, EvalVal::Unknown { missing_facts }) => Ok(EvalVal::Unknown { missing_facts }),
+                (a, b) => Err(EvalError::Runtime(format!("invalid `||` on {a} and {b}"))),
+            };
+        }
+
+        let lv = self.eval_expr(left, env)?;
+        let rv = self.eval_expr(right, env)?;
+        match (lv, rv) {
+            (EvalVal::NeedsAdjudication(r), _) | (_, EvalVal::NeedsAdjudication(r)) => {
+                Ok(EvalVal::NeedsAdjudication(r))
+            }
+            (
+                EvalVal::Unknown {
+                    missing_facts: mut d1,
+                },
+                EvalVal::Unknown { missing_facts: d2 },
+            ) => {
+                d1.extend(d2);
+                Ok(EvalVal::Unknown { missing_facts: d1 })
+            }
+            (EvalVal::Unknown { missing_facts }, _) | (_, EvalVal::Unknown { missing_facts }) => {
+                Ok(EvalVal::Unknown { missing_facts })
+            }
+            (
+                EvalVal::Known {
+                    value: a,
+                    evidence: e1,
+                },
+                EvalVal::Known {
+                    value: b,
+                    evidence: e2,
+                },
+            ) => {
+                let ev = e1.min(e2);
+                let out = apply_binary_values(op, a, b)?;
+                Ok(EvalVal::known_with_evidence(out, ev))
+            }
+        }
+    }
+
+    fn eval_discretionary(
+        &mut self,
+        d: &DiscretionaryExpr,
+        env: &mut BTreeMap<String, EvalVal>,
+    ) -> Result<EvalVal, EvalError> {
+        let mut checked_names = Vec::new();
+        let mut unknown_sh_deps = BTreeSet::new();
+
+        // 1. Try deterministic `safe_harbor` fast paths in order
+        for sh in &d.safe_harbors {
+            checked_names.push(sh.name.clone());
+            let cond_val = self.eval_expr(&sh.condition, env)?;
+            match cond_val {
+                EvalVal::Known {
+                    value: Value::Bool(true),
+                    ..
+                } => {
+                    let res = self.eval_expr(&sh.result, env)?;
+                    self.trace.safe_harbors_used.push(sh.name.clone());
+                    self.trace.push(
+                        self.depth,
+                        TraceKind::SafeHarborMatched,
+                        &sh.name,
+                        Some(d.citation.clone()),
+                        format!(
+                            "safe harbor `{}` matched -> bypassed adjudicator `{}` purely with {res}",
+                            sh.name, d.adjudicator
+                        ),
+                    );
+                    return Ok(res);
+                }
+                EvalVal::Unknown { missing_facts } => {
+                    unknown_sh_deps.extend(missing_facts);
+                }
+                _ => {}
+            }
+        }
+
+        // 2. No safe harbor matched — check pluggable Oracle provider
+        if let Some(ruling) = self
+            .options
+            .oracles
+            .lookup(&d.citation, &d.adjudicator)
+            .cloned()
+        {
+            let expected_ty = resolve_simple_bound_type(&d.return_type);
+            validate_ruling_bounds(&ruling.value, &expected_ty, &d.citation)
+                .map_err(EvalError::OracleBoundsViolation)?;
+
+            self.trace.used_discretion = true;
+            self.trace.push(
+                self.depth,
+                TraceKind::DiscretionaryOracleUsed,
+                &d.adjudicator,
+                Some(d.citation.clone()),
+                format!(
+                    "oracle ruling supplied: {}{}",
+                    ruling.value,
+                    ruling
+                        .rationale
+                        .as_ref()
+                        .map_or_else(String::new, |r| format!(" (rationale: \"{r}\")"))
+                ),
+            );
+            return Ok(EvalVal::known(ruling.value));
+        }
+
+        // 3. No safe harbor and no Oracle -> explicitly suspend with structured `NeedsAdjudication`!
+        let ret_ty = resolve_simple_bound_type(&d.return_type);
+        self.trace.used_discretion = true;
+        self.trace.push(
+            self.depth,
+            TraceKind::DiscretionarySuspended,
+            &d.adjudicator,
+            Some(d.citation.clone()),
+            format!(
+                "no safe harbor matched ({} checked); requires {} ruling: \"{}\"",
+                checked_names.len(),
+                d.adjudicator,
+                d.prompt
+            ),
+        );
+        Ok(EvalVal::NeedsAdjudication(Box::new(AdjudicationRequest {
+            citation: d.citation.clone(),
+            adjudicator: d.adjudicator.clone(),
+            prompt: d.prompt.clone(),
+            return_type: ret_ty.to_string(),
+            factors: d.factors.clone(),
+            safe_harbors_checked: checked_names,
+            unknown_safe_harbor_deps: unknown_sh_deps,
+        })))
+    }
+
+    fn eval_call(
+        &mut self,
+        callee: &Expr,
+        args: &[Expr],
+        env: &mut BTreeMap<String, EvalVal>,
+    ) -> Result<EvalVal, EvalError> {
+        let name = match &callee.kind {
+            ExprKind::Ident(n) => n.as_str(),
+            _ => {
+                return Err(EvalError::Runtime(
+                    "callee must be a rule or function name".to_string(),
+                ));
+            }
+        };
+
+        // Special test & combinator builtins that take lazy expressions or lambdas
+        match name {
+            "with_oracle" => {
+                if args.len() != 3 {
+                    return Err(EvalError::Runtime(
+                        "with_oracle expects (citation, value, || expr)".to_string(),
+                    ));
+                }
+                let EvalVal::Known {
+                    value: Value::String(cite),
+                    ..
+                } = self.eval_expr(&args[0], env)?
+                else {
+                    return Err(EvalError::Runtime(
+                        "with_oracle first arg must be citation string".to_string(),
+                    ));
+                };
+                let val = match self.eval_expr(&args[1], env)? {
+                    EvalVal::Known { value, .. } => value,
+                    other => {
+                        return Err(EvalError::Runtime(format!(
+                            "with_oracle value must be Known, got {other}"
+                        )));
+                    }
+                };
+                let prev = self.options.oracles.clone();
+                self.options
+                    .oracles
+                    .insert(cite, val, Some("test oracle".to_string()));
+                let res = match &args[2].kind {
+                    ExprKind::Lambda { body, .. } => self.eval_expr(body, env),
+                    _ => self.eval_expr(&args[2], env),
+                };
+                self.options.oracles = prev;
+                return res;
+            }
+            "as_of" => {
+                if args.len() != 3 {
+                    return Err(EvalError::Runtime(
+                        "as_of expects (event_date, law_date, || expr)".to_string(),
+                    ));
+                }
+                let EvalVal::Known {
+                    value: Value::Date(ev_date),
+                    ..
+                } = self.eval_expr(&args[0], env)?
+                else {
+                    return Err(EvalError::Runtime("as_of arg 1 must be Date".to_string()));
+                };
+                let EvalVal::Known {
+                    value: Value::Date(law_date),
+                    ..
+                } = self.eval_expr(&args[1], env)?
+                else {
+                    return Err(EvalError::Runtime("as_of arg 2 must be Date".to_string()));
+                };
+                let prev_ev = self.options.event_date;
+                let prev_as_of = self.options.as_of;
+                self.options.event_date = ev_date;
+                self.options.as_of = law_date;
+                let res = match &args[2].kind {
+                    ExprKind::Lambda { body, .. } => self.eval_expr(body, env),
+                    _ => self.eval_expr(&args[2], env),
+                };
+                self.options.event_date = prev_ev;
+                self.options.as_of = prev_as_of;
+                return res;
+            }
+            "evidence" => {
+                if args.len() != 2 {
+                    return Err(EvalError::Runtime(
+                        "evidence expects (value, Standard)".to_string(),
+                    ));
+                }
+                let mut val = self.eval_expr(&args[0], env)?;
+                let std_name = match &args[1].kind {
+                    ExprKind::Ident(s) => s.as_str(),
+                    _ => {
+                        return Err(EvalError::Runtime(
+                            "evidence standard must be an identifier".to_string(),
+                        ));
+                    }
+                };
+                let std = EvidenceStandard::from_name(std_name).ok_or_else(|| {
+                    EvalError::Runtime(format!("unknown evidence standard `{std_name}`"))
+                })?;
+                if let EvalVal::Known { evidence, .. } = &mut val {
+                    *evidence = std;
+                }
+                return Ok(val);
+            }
+            "meets_standard" => {
+                if args.len() != 2 {
+                    return Err(EvalError::Runtime(
+                        "meets_standard expects (value, Standard)".to_string(),
+                    ));
+                }
+                let val = self.eval_expr(&args[0], env)?;
+                let std_name = match &args[1].kind {
+                    ExprKind::Ident(s) => s.as_str(),
+                    _ => {
+                        return Err(EvalError::Runtime(
+                            "meets_standard second arg must be Standard".to_string(),
+                        ));
+                    }
+                };
+                let req_std = EvidenceStandard::from_name(std_name).ok_or_else(|| {
+                    EvalError::Runtime(format!("unknown evidence standard `{std_name}`"))
+                })?;
+                return match val {
+                    EvalVal::Known { evidence, .. } => {
+                        Ok(EvalVal::known(Value::Bool(evidence >= req_std)))
+                    }
+                    EvalVal::Unknown { missing_facts } => Ok(EvalVal::Unknown { missing_facts }),
+                    EvalVal::NeedsAdjudication(r) => Ok(EvalVal::NeedsAdjudication(r)),
+                };
+            }
+            "fold" | "sum" | "any" | "all" | "filter" => {
+                return self.eval_collection_combinator(name, args, env);
+            }
+            _ => {}
+        }
+
+        // Evaluate arguments eagerly for remaining built-ins and rule calls
+        let mut eval_args = Vec::with_capacity(args.len());
+        for a in args {
+            eval_args.push(self.eval_expr(a, env)?);
+        }
+
+        match name {
+            "min" | "max" => {
+                if eval_args.len() != 2 {
+                    return Err(EvalError::Runtime(format!("{name} expects 2 arguments")));
+                }
+                match (&eval_args[0], &eval_args[1]) {
+                    (EvalVal::NeedsAdjudication(r), _) | (_, EvalVal::NeedsAdjudication(r)) => {
+                        return Ok(EvalVal::NeedsAdjudication(r.clone()));
+                    }
+                    (
+                        EvalVal::Unknown { missing_facts: a },
+                        EvalVal::Unknown { missing_facts: b },
+                    ) => {
+                        let mut deps = a.clone();
+                        deps.extend(b.iter().cloned());
+                        return Ok(EvalVal::Unknown {
+                            missing_facts: deps,
+                        });
+                    }
+                    (EvalVal::Unknown { missing_facts }, _)
+                    | (_, EvalVal::Unknown { missing_facts }) => {
+                        return Ok(EvalVal::Unknown {
+                            missing_facts: missing_facts.clone(),
+                        });
+                    }
+                    (
+                        EvalVal::Known {
+                            value: a,
+                            evidence: e1,
+                        },
+                        EvalVal::Known {
+                            value: b,
+                            evidence: e2,
+                        },
+                    ) => {
+                        let da = a.as_numeric_decimal().ok_or_else(|| {
+                            EvalError::Runtime(format!("{name} requires numeric values"))
+                        })?;
+                        let db = b.as_numeric_decimal().ok_or_else(|| {
+                            EvalError::Runtime(format!("{name} requires numeric values"))
+                        })?;
+                        let chosen = if (name == "min" && da <= db) || (name == "max" && da >= db) {
+                            a.clone()
+                        } else {
+                            b.clone()
+                        };
+                        return Ok(EvalVal::known_with_evidence(chosen, (*e1).min(*e2)));
+                    }
+                }
+            }
+            "clamp" => {
+                if eval_args.len() != 3 {
+                    return Err(EvalError::Runtime("clamp expects 3 arguments".to_string()));
+                }
+                let lo = apply_min_max("max", &eval_args[0], &eval_args[1])?;
+                return apply_min_max("min", &lo, &eval_args[2]);
+            }
+            "round_half_up" => {
+                let digits = match eval_args.get(1) {
+                    Some(EvalVal::Known {
+                        value: Value::Int(d),
+                        ..
+                    }) => u32::try_from(*d).unwrap_or(0),
+                    _ => 0,
+                };
+                return Ok(map_numeric(&eval_args[0], |d| d.round_half_up(digits)));
+            }
+            "floor_dollars" => {
+                return Ok(map_numeric(&eval_args[0], ExactDecimal::floor_whole));
+            }
+            "ceil_dollars" => {
+                return Ok(map_numeric(&eval_args[0], ExactDecimal::ceil_whole));
+            }
+            "abs" => {
+                return Ok(map_numeric(&eval_args[0], ExactDecimal::abs));
+            }
+            "days_between" => {
+                if eval_args.len() != 2 {
+                    return Err(EvalError::Runtime(
+                        "days_between expects 2 Date arguments".to_string(),
+                    ));
+                }
+                return match (&eval_args[0], &eval_args[1]) {
+                    (
+                        EvalVal::Known {
+                            value: Value::Date(a),
+                            evidence: e1,
+                        },
+                        EvalVal::Known {
+                            value: Value::Date(b),
+                            evidence: e2,
+                        },
+                    ) => Ok(EvalVal::known_with_evidence(
+                        Value::Int(i128::from(days_between(*a, *b))),
+                        (*e1).min(*e2),
+                    )),
+                    (EvalVal::Unknown { missing_facts }, _)
+                    | (_, EvalVal::Unknown { missing_facts }) => Ok(EvalVal::Unknown {
+                        missing_facts: missing_facts.clone(),
+                    }),
+                    _ => Err(EvalError::Runtime(
+                        "days_between expects two Dates".to_string(),
+                    )),
+                };
+            }
+            "len" => {
+                return match eval_args.first() {
+                    Some(EvalVal::Known {
+                        value: Value::List(items),
+                        evidence,
+                    }) => Ok(EvalVal::known_with_evidence(
+                        Value::Int(items.len() as i128),
+                        *evidence,
+                    )),
+                    Some(EvalVal::Known {
+                        value: Value::String(s),
+                        evidence,
+                    }) => Ok(EvalVal::known_with_evidence(
+                        Value::Int(s.len() as i128),
+                        *evidence,
+                    )),
+                    Some(EvalVal::Unknown { missing_facts }) => Ok(EvalVal::Unknown {
+                        missing_facts: missing_facts.clone(),
+                    }),
+                    _ => Err(EvalError::Runtime(
+                        "len expects a List or String".to_string(),
+                    )),
+                };
+            }
+            "assert" => match eval_args.first() {
+                Some(EvalVal::Known {
+                    value: Value::Bool(true),
+                    ..
+                }) => return Ok(EvalVal::known(Value::Unit)),
+                other => {
+                    return Err(EvalError::AssertionFailed(format!(
+                        "assert failed: got {other:?}"
+                    )));
+                }
+            },
+            "assert_eq" => {
+                if eval_args.len() != 2 {
+                    return Err(EvalError::Runtime(
+                        "assert_eq expects 2 arguments".to_string(),
+                    ));
+                }
+                match (&eval_args[0], &eval_args[1]) {
+                    (EvalVal::Known { value: a, .. }, EvalVal::Known { value: b, .. })
+                        if values_equal(a, b) =>
+                    {
+                        return Ok(EvalVal::known(Value::Unit));
+                    }
+                    (a, b) => {
+                        return Err(EvalError::AssertionFailed(format!(
+                            "assert_eq failed:\n  left:  {a}\n  right: {b}"
+                        )));
+                    }
+                }
+            }
+            "assert_pure" => {
+                if self.trace.used_discretion {
+                    return Err(EvalError::AssertionFailed(
+                        "assert_pure failed: evaluation invoked human discretion".to_string(),
+                    ));
+                }
+                if let Some(EvalVal::NeedsAdjudication(req)) = eval_args.first() {
+                    return Err(EvalError::AssertionFailed(format!(
+                        "assert_pure failed: result needs adjudication ({})",
+                        req.citation
+                    )));
+                }
+                return Ok(EvalVal::known(Value::Unit));
+            }
+            "assert_needs_adjudication" => {
+                if matches!(eval_args.first(), Some(EvalVal::NeedsAdjudication(_))) {
+                    return Ok(EvalVal::known(Value::Unit));
+                }
+                return Err(EvalError::AssertionFailed(format!(
+                    "assert_needs_adjudication failed: got {:?}",
+                    eval_args.first()
+                )));
+            }
+            "assert_unknown" => {
+                if matches!(eval_args.first(), Some(EvalVal::Unknown { .. })) {
+                    return Ok(EvalVal::known(Value::Unit));
+                }
+                return Err(EvalError::AssertionFailed(format!(
+                    "assert_unknown failed: got {:?}",
+                    eval_args.first()
+                )));
+            }
+            _ => {}
+        }
+
+        // User-defined rule invocation
+        self.call_rule(name, eval_args)
+    }
+
+    fn eval_collection_combinator(
+        &mut self,
+        name: &str,
+        args: &[Expr],
+        env: &mut BTreeMap<String, EvalVal>,
+    ) -> Result<EvalVal, EvalError> {
+        let list_val = self.eval_expr(&args[0], env)?;
+        let items = match list_val {
+            EvalVal::Known {
+                value: Value::List(v),
+                ..
+            } => v,
+            EvalVal::Unknown { missing_facts } => return Ok(EvalVal::Unknown { missing_facts }),
+            EvalVal::NeedsAdjudication(r) => return Ok(EvalVal::NeedsAdjudication(r)),
+            other @ EvalVal::Known { .. } => {
+                return Err(EvalError::Runtime(format!(
+                    "`{name}` first argument must be a List, got {other}"
+                )));
+            }
+        };
+
+        match name {
+            "fold" => {
+                let mut acc = self.eval_expr(&args[1], env)?;
+                let ExprKind::Lambda { params, body } = &args[2].kind else {
+                    return Err(EvalError::Runtime("fold expects a lambda".to_string()));
+                };
+                for item in items {
+                    let mut lenv = env.clone();
+                    if let Some(p0) = params.first() {
+                        lenv.insert(p0.clone(), acc);
+                    }
+                    if let Some(p1) = params.get(1) {
+                        lenv.insert(p1.clone(), item);
+                    }
+                    acc = self.eval_expr(body, &mut lenv)?;
+                }
+                Ok(acc)
+            }
+            "sum" => {
+                let ExprKind::Lambda { params, body } = &args[1].kind else {
+                    return Err(EvalError::Runtime("sum expects a lambda".to_string()));
+                };
+                let mut acc: Option<EvalVal> = None;
+                for item in items {
+                    let mut lenv = env.clone();
+                    if let Some(p0) = params.first() {
+                        lenv.insert(p0.clone(), item);
+                    }
+                    let v = self.eval_expr(body, &mut lenv)?;
+                    acc = Some(match acc {
+                        None => v,
+                        Some(prev) => match (prev, v) {
+                            (
+                                EvalVal::Known {
+                                    value: a,
+                                    evidence: e1,
+                                },
+                                EvalVal::Known {
+                                    value: b,
+                                    evidence: e2,
+                                },
+                            ) => EvalVal::known_with_evidence(
+                                apply_binary_values(BinaryOp::Add, a, b)?,
+                                e1.min(e2),
+                            ),
+                            (EvalVal::Unknown { missing_facts }, _)
+                            | (_, EvalVal::Unknown { missing_facts }) => {
+                                EvalVal::Unknown { missing_facts }
+                            }
+                            (EvalVal::NeedsAdjudication(r), _)
+                            | (_, EvalVal::NeedsAdjudication(r)) => EvalVal::NeedsAdjudication(r),
+                        },
+                    });
+                }
+                Ok(acc.unwrap_or_else(|| EvalVal::known(Value::Percent(ExactDecimal::ZERO))))
+            }
+            "filter" => {
+                let ExprKind::Lambda { params, body } = &args[1].kind else {
+                    return Err(EvalError::Runtime("filter expects a lambda".to_string()));
+                };
+                let mut out = Vec::new();
+                for item in items {
+                    let mut lenv = env.clone();
+                    if let Some(p0) = params.first() {
+                        lenv.insert(p0.clone(), item.clone());
+                    }
+                    if matches!(
+                        self.eval_expr(body, &mut lenv)?,
+                        EvalVal::Known {
+                            value: Value::Bool(true),
+                            ..
+                        }
+                    ) {
+                        out.push(item);
+                    }
+                }
+                Ok(EvalVal::known(Value::List(out)))
+            }
+            "any" | "all" => {
+                let ExprKind::Lambda { params, body } = &args[1].kind else {
+                    return Err(EvalError::Runtime(format!("{name} expects a lambda")));
+                };
+                let mut unknown_deps = BTreeSet::new();
+                for item in items {
+                    let mut lenv = env.clone();
+                    if let Some(p0) = params.first() {
+                        lenv.insert(p0.clone(), item);
+                    }
+                    match self.eval_expr(body, &mut lenv)? {
+                        EvalVal::Known {
+                            value: Value::Bool(true),
+                            evidence,
+                        } if name == "any" => {
+                            return Ok(EvalVal::known_with_evidence(Value::Bool(true), evidence));
+                        }
+                        EvalVal::Known {
+                            value: Value::Bool(false),
+                            evidence,
+                        } if name == "all" => {
+                            return Ok(EvalVal::known_with_evidence(Value::Bool(false), evidence));
+                        }
+                        EvalVal::Unknown { missing_facts } => {
+                            unknown_deps.extend(missing_facts);
+                        }
+                        EvalVal::NeedsAdjudication(r) => return Ok(EvalVal::NeedsAdjudication(r)),
+                        EvalVal::Known { .. } => {}
+                    }
+                }
+                if unknown_deps.is_empty() {
+                    Ok(EvalVal::known(Value::Bool(name == "all")))
+                } else {
+                    Ok(EvalVal::Unknown {
+                        missing_facts: unknown_deps,
+                    })
+                }
+            }
+            _ => Err(EvalError::Runtime(format!("unknown combinator `{name}`"))),
+        }
+    }
+}
+
+fn weaken_evidence(val: EvalVal, cond_ev: EvidenceStandard) -> EvalVal {
+    match val {
+        EvalVal::Known { value, evidence } => EvalVal::Known {
+            value,
+            evidence: evidence.min(cond_ev),
+        },
+        other => other,
+    }
+}
+
+fn pattern_matches(
+    pat: &Pattern,
+    val: &Value,
+    ev: EvidenceStandard,
+    env: &mut BTreeMap<String, EvalVal>,
+) -> bool {
+    match pat {
+        Pattern::Wildcard => true,
+        Pattern::Ident(name) => {
+            env.insert(name.clone(), EvalVal::known_with_evidence(val.clone(), ev));
+            true
+        }
+        Pattern::Variant(segs) => {
+            if let Value::Enum { enum_name, variant } = val {
+                segs.len() == 2 && segs[0] == *enum_name && segs[1] == *variant
+            } else {
+                false
+            }
+        }
+        Pattern::BoolLit(b) => matches!(val, Value::Bool(v) if v == b),
+        Pattern::IntLit(i) => matches!(val, Value::Int(v) if v == i),
+        Pattern::StringLit(s) => matches!(val, Value::String(v) if v == s),
+    }
+}
+
+fn values_equal(a: &Value, b: &Value) -> bool {
+    if a == b {
+        return true;
+    }
+    match (a, b) {
+        (Value::Int(i), Value::Decimal(d)) | (Value::Decimal(d), Value::Int(i)) => {
+            ExactDecimal::from_int(*i) == *d
+        }
+        (Value::Party(p), Value::String(s)) | (Value::String(s), Value::Party(p)) => p == s,
+        _ => false,
+    }
+}
+
+fn apply_binary_values(op: BinaryOp, a: Value, b: Value) -> Result<Value, EvalError> {
+    match op {
+        BinaryOp::Eq => Ok(Value::Bool(values_equal(&a, &b))),
+        BinaryOp::Ne => Ok(Value::Bool(!values_equal(&a, &b))),
+        BinaryOp::Lt | BinaryOp::Le | BinaryOp::Gt | BinaryOp::Ge => {
+            let ord = if let (Value::Date(d1), Value::Date(d2)) = (&a, &b) {
+                d1.cmp(d2)
+            } else {
+                let da = a
+                    .as_numeric_decimal()
+                    .ok_or_else(|| EvalError::Runtime(format!("cannot order {a} and {b}")))?;
+                let db = b
+                    .as_numeric_decimal()
+                    .ok_or_else(|| EvalError::Runtime(format!("cannot order {a} and {b}")))?;
+                da.cmp(&db)
+            };
+            let res = match op {
+                BinaryOp::Lt => ord.is_lt(),
+                BinaryOp::Le => ord.is_le(),
+                BinaryOp::Gt => ord.is_gt(),
+                BinaryOp::Ge => ord.is_ge(),
+                _ => false,
+            };
+            Ok(Value::Bool(res))
+        }
+        BinaryOp::Add => match (a, b) {
+            (Value::Int(x), Value::Int(y)) => Ok(Value::Int(x + y)),
+            (Value::Decimal(x), Value::Decimal(y)) => Ok(Value::Decimal(x + y)),
+            (Value::Int(x), Value::Decimal(y)) | (Value::Decimal(y), Value::Int(x)) => {
+                Ok(Value::Decimal(ExactDecimal::from_int(x) + y))
+            }
+            (Value::Percent(x), Value::Percent(y)) => Ok(Value::Percent(x + y)),
+            (
+                Value::Money {
+                    currency: c1,
+                    amount: a1,
+                },
+                Value::Money {
+                    currency: c2,
+                    amount: a2,
+                },
+            ) if c1 == c2 => Ok(Value::Money {
+                currency: c1,
+                amount: a1 + a2,
+            }),
+            (
+                Value::Physical {
+                    amount: a1,
+                    unit: u1,
+                },
+                Value::Physical {
+                    amount: a2,
+                    unit: u2,
+                },
+            ) if u1 == u2 => Ok(Value::Physical {
+                amount: a1 + a2,
+                unit: u1,
+            }),
+            (Value::Date(d), Value::Duration { amount, unit }) => {
+                let delta = i64::try_from(amount).unwrap_or(i64::MAX);
+                Ok(Value::Date(add_duration(d, delta, unit)))
+            }
+            (x, y) => Err(EvalError::Runtime(format!("cannot add {x} and {y}"))),
+        },
+        BinaryOp::Sub => match (a, b) {
+            (Value::Int(x), Value::Int(y)) => Ok(Value::Int(x - y)),
+            (Value::Decimal(x), Value::Decimal(y)) => Ok(Value::Decimal(x - y)),
+            (Value::Int(x), Value::Decimal(y)) => Ok(Value::Decimal(ExactDecimal::from_int(x) - y)),
+            (Value::Decimal(x), Value::Int(y)) => Ok(Value::Decimal(x - ExactDecimal::from_int(y))),
+            (Value::Percent(x), Value::Percent(y)) => Ok(Value::Percent(x - y)),
+            (
+                Value::Money {
+                    currency: c1,
+                    amount: a1,
+                },
+                Value::Money {
+                    currency: c2,
+                    amount: a2,
+                },
+            ) if c1 == c2 => Ok(Value::Money {
+                currency: c1,
+                amount: a1 - a2,
+            }),
+            (
+                Value::Physical {
+                    amount: a1,
+                    unit: u1,
+                },
+                Value::Physical {
+                    amount: a2,
+                    unit: u2,
+                },
+            ) if u1 == u2 => Ok(Value::Physical {
+                amount: a1 - a2,
+                unit: u1,
+            }),
+            (Value::Date(d), Value::Duration { amount, unit }) => {
+                let delta = i64::try_from(amount).unwrap_or(i64::MAX);
+                Ok(Value::Date(add_duration(d, delta.saturating_neg(), unit)))
+            }
+            (Value::Date(d1), Value::Date(d2)) => Ok(Value::Duration {
+                amount: i128::from(days_between(d2, d1)),
+                unit: DurationUnit::Days,
+            }),
+            (x, y) => Err(EvalError::Runtime(format!("cannot subtract {y} from {x}"))),
+        },
+        BinaryOp::Mul => match (a, b) {
+            (Value::Int(x), Value::Int(y)) => Ok(Value::Int(x * y)),
+            (Value::Decimal(x), Value::Decimal(y)) => Ok(Value::Decimal(x * y)),
+            (Value::Int(x), Value::Decimal(y)) | (Value::Decimal(y), Value::Int(x)) => {
+                Ok(Value::Decimal(ExactDecimal::from_int(x) * y))
+            }
+            (Value::Money { currency, amount }, Value::Percent(p) | Value::Decimal(p))
+            | (Value::Percent(p) | Value::Decimal(p), Value::Money { currency, amount }) => {
+                Ok(Value::Money {
+                    currency,
+                    amount: amount * p,
+                })
+            }
+            (Value::Money { currency, amount }, Value::Int(k))
+            | (Value::Int(k), Value::Money { currency, amount }) => Ok(Value::Money {
+                currency,
+                amount: amount * ExactDecimal::from_int(k),
+            }),
+            (Value::Percent(x), Value::Percent(y) | Value::Decimal(y))
+            | (Value::Decimal(x), Value::Percent(y)) => Ok(Value::Percent(x * y)),
+            (
+                Value::Physical {
+                    amount: a1,
+                    unit: PhysicalUnit::Feet,
+                },
+                Value::Physical {
+                    amount: a2,
+                    unit: PhysicalUnit::Feet,
+                },
+            ) => Ok(Value::Physical {
+                amount: a1 * a2,
+                unit: PhysicalUnit::SqFt,
+            }),
+            (Value::Physical { amount, unit }, other)
+            | (other, Value::Physical { amount, unit }) => {
+                let f = other.as_numeric_decimal().ok_or_else(|| {
+                    EvalError::Runtime(format!("cannot multiply physical unit by {other}"))
+                })?;
+                Ok(Value::Physical {
+                    amount: amount * f,
+                    unit,
+                })
+            }
+            (x, y) => Err(EvalError::Runtime(format!("cannot multiply {x} and {y}"))),
+        },
+        BinaryOp::Div => match (a, b) {
+            (_, Value::Int(0)) => Err(EvalError::Runtime("division by zero".to_string())),
+            (Value::Int(x), Value::Int(y)) => Ok(Value::Decimal(
+                ExactDecimal::from_int(x) / ExactDecimal::from_int(y),
+            )),
+            (Value::Money { currency, amount }, other) => {
+                let d = other
+                    .as_numeric_decimal()
+                    .ok_or_else(|| EvalError::Runtime(format!("cannot divide money by {other}")))?;
+                if d == ExactDecimal::ZERO {
+                    return Err(EvalError::Runtime("division by zero".to_string()));
+                }
+                if matches!(other, Value::Money { .. }) {
+                    Ok(Value::Decimal(amount / d))
+                } else {
+                    Ok(Value::Money {
+                        currency,
+                        amount: amount / d,
+                    })
+                }
+            }
+            (
+                Value::Physical {
+                    amount: a1,
+                    unit: u1,
+                },
+                Value::Physical {
+                    amount: a2,
+                    unit: u2,
+                },
+            ) if u1 == u2 => {
+                if a2 == ExactDecimal::ZERO {
+                    return Err(EvalError::Runtime("division by zero".to_string()));
+                }
+                Ok(Value::Decimal(a1 / a2))
+            }
+            (x, y) => {
+                let dx = x
+                    .as_numeric_decimal()
+                    .ok_or_else(|| EvalError::Runtime(format!("cannot divide {x} by {y}")))?;
+                let dy = y
+                    .as_numeric_decimal()
+                    .ok_or_else(|| EvalError::Runtime(format!("cannot divide {x} by {y}")))?;
+                if dy == ExactDecimal::ZERO {
+                    return Err(EvalError::Runtime("division by zero".to_string()));
+                }
+                Ok(Value::Decimal(dx / dy))
+            }
+        },
+        BinaryOp::And | BinaryOp::Or => Err(EvalError::Runtime(
+            "logical operators handled via Kleene short-circuit path".to_string(),
+        )),
+    }
+}
+
+fn apply_min_max(op: &str, a: &EvalVal, b: &EvalVal) -> Result<EvalVal, EvalError> {
+    match (a, b) {
+        (
+            EvalVal::Known {
+                value: va,
+                evidence: e1,
+            },
+            EvalVal::Known {
+                value: vb,
+                evidence: e2,
+            },
+        ) => {
+            let da = va
+                .as_numeric_decimal()
+                .ok_or_else(|| EvalError::Runtime(format!("{op} requires numeric values")))?;
+            let db = vb
+                .as_numeric_decimal()
+                .ok_or_else(|| EvalError::Runtime(format!("{op} requires numeric values")))?;
+            let chosen = if (op == "min" && da <= db) || (op == "max" && da >= db) {
+                va.clone()
+            } else {
+                vb.clone()
+            };
+            Ok(EvalVal::known_with_evidence(chosen, (*e1).min(*e2)))
+        }
+        (EvalVal::Unknown { missing_facts }, _) | (_, EvalVal::Unknown { missing_facts }) => {
+            Ok(EvalVal::Unknown {
+                missing_facts: missing_facts.clone(),
+            })
+        }
+        (EvalVal::NeedsAdjudication(r), _) | (_, EvalVal::NeedsAdjudication(r)) => {
+            Ok(EvalVal::NeedsAdjudication(r.clone()))
+        }
+    }
+}
+
+fn map_numeric(v: &EvalVal, f: impl FnOnce(ExactDecimal) -> ExactDecimal) -> EvalVal {
+    match v {
+        EvalVal::Known { value, evidence } => {
+            let mapped = match value {
+                Value::Decimal(d) => Value::Decimal(f(*d)),
+                Value::Percent(d) => Value::Percent(f(*d)),
+                Value::Money { currency, amount } => Value::Money {
+                    currency: currency.clone(),
+                    amount: f(*amount),
+                },
+                Value::Physical { amount, unit } => Value::Physical {
+                    amount: f(*amount),
+                    unit: *unit,
+                },
+                Value::Int(i) => Value::Int(f(ExactDecimal::from_int(*i)).to_int_trunc()),
+                other => other.clone(),
+            };
+            EvalVal::Known {
+                value: mapped,
+                evidence: *evidence,
+            }
+        }
+        other => other.clone(),
+    }
+}
+
+fn resolve_simple_bound_type(te: &TypeExpr) -> Ty {
+    match te {
+        TypeExpr::Named(n, _) => match n.as_str() {
+            "Bool" => Ty::Bool,
+            "Int" => Ty::Int,
+            "Decimal" => Ty::Decimal,
+            "Percent" => Ty::Percent,
+            "Feet" => Ty::Physical(PhysicalUnit::Feet),
+            "SqFt" => Ty::Physical(PhysicalUnit::SqFt),
+            other => Ty::Enum(other.to_string()),
+        },
+        TypeExpr::Money { currency, .. } => Ty::Money(currency.clone()),
+        TypeExpr::Bounded {
+            inner,
+            min,
+            max,
+            inclusive,
+            ..
+        } => Ty::Bounded {
+            inner: Box::new(resolve_simple_bound_type(inner)),
+            min: expr_to_bound_str(min),
+            max: expr_to_bound_str(max),
+            inclusive: *inclusive,
+        },
+        _ => Ty::Any,
+    }
+}
+
+fn expr_to_bound_str(e: &Expr) -> String {
+    match &e.kind {
+        ExprKind::IntLit(v) => v.to_string(),
+        ExprKind::DecimalLit(s) => s.clone(),
+        ExprKind::MoneyLit { amount, .. } => format!("${amount}"),
+        ExprKind::PercentLit(s) => format!("{s}%"),
+        ExprKind::PhysicalLit { amount, unit } => format!("{amount}.{unit}"),
+        ExprKind::Unary {
+            op: UnaryOp::Neg,
+            expr,
+        } => format!("-{}", expr_to_bound_str(expr)),
+        _ => "0".to_string(),
+    }
+}
+
+fn make_call_key(rule_name: &str, args: &[EvalVal]) -> String {
+    let mut s = format!("{rule_name}(");
+    for (i, a) in args.iter().enumerate() {
+        if i > 0 {
+            s.push(',');
+        }
+        s.push_str(&a.to_string());
+    }
+    s.push(')');
+    s
+}
