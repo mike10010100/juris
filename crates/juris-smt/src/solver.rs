@@ -2,6 +2,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::io::Write;
 use std::process::{Command, Stdio};
+use std::sync::OnceLock;
 
 /// Available SMT-LIB2 solver execution backends.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -49,18 +50,23 @@ pub struct SmtRunResult {
     pub smt2_script: String,
 }
 
-/// Auto-discover the best available SMT-LIB2 solver on this machine.
+/// Auto-discover the best available SMT-LIB2 solver on this machine (cached per process).
 pub fn detect_solver() -> SolverEngine {
-    if command_exists("z3", &["--version"]) {
-        return SolverEngine::NativeZ3;
-    }
-    if command_exists("cvc5", &["--version"]) {
-        return SolverEngine::NativeCvc5;
-    }
-    if uv_z3_available() {
-        return SolverEngine::UvPythonZ3;
-    }
-    SolverEngine::PureRustFallback
+    static DETECTED: OnceLock<SolverEngine> = OnceLock::new();
+    DETECTED
+        .get_or_init(|| {
+            if command_exists("z3", &["--version"]) {
+                return SolverEngine::NativeZ3;
+            }
+            if command_exists("cvc5", &["--version"]) {
+                return SolverEngine::NativeCvc5;
+            }
+            if uv_z3_available() {
+                return SolverEngine::UvPythonZ3;
+            }
+            SolverEngine::PureRustFallback
+        })
+        .clone()
 }
 
 fn command_exists(bin: &str, args: &[&str]) -> bool {
@@ -117,6 +123,187 @@ pub fn run_smt2(script: &str, tracked_vars: &[String]) -> SmtRunResult {
         engine,
         status,
         smt2_script: script.to_string(),
+    }
+}
+
+/// Run a batch of SMT-LIB2 scripts, amortizing Python/Z3 startup across all queries when using `uv`.
+pub fn run_smt2_batch(queries: &[(String, Vec<String>)]) -> Vec<SmtRunResult> {
+    if queries.is_empty() {
+        return Vec::new();
+    }
+    let engine = detect_solver();
+    match engine {
+        SolverEngine::UvPythonZ3 => run_uv_python_z3_batch(queries),
+        _ => queries
+            .iter()
+            .map(|(script, tracked)| run_smt2(script, tracked))
+            .collect(),
+    }
+}
+
+fn run_uv_python_z3_batch(queries: &[(String, Vec<String>)]) -> Vec<SmtRunResult> {
+    let Some(uv) = find_uv_bin() else {
+        return queries
+            .iter()
+            .map(|(script, _)| SmtRunResult {
+                engine: SolverEngine::UvPythonZ3,
+                status: SmtStatus::Unknown("uv not found".to_string()),
+                smt2_script: script.clone(),
+            })
+            .collect();
+    };
+
+    let items: Vec<serde_json::Value> = queries
+        .iter()
+        .map(|(script, tracked)| {
+            let filtered: String = script
+                .lines()
+                .filter(|l| {
+                    let t = l.trim();
+                    t != "(check-sat)" && t != "(get-model)"
+                })
+                .collect::<Vec<_>>()
+                .join("\n");
+            serde_json::json!({
+                "smt2": filtered,
+                "tracked": tracked,
+            })
+        })
+        .collect();
+
+    let py_bridge = r#"
+import sys, json, z3
+items = json.loads(sys.stdin.read())
+results = []
+for item in items:
+    try:
+        smt2 = item["smt2"]
+        tracked = set(item["tracked"])
+        s = z3.Solver()
+        assertions = z3.parse_smt2_string(smt2)
+        s.add(assertions)
+        res = s.check()
+        if res == z3.unsat:
+            results.append({"status": "unsat"})
+        elif res == z3.sat:
+            m = s.model()
+            out = {}
+            for d in m.decls():
+                name = d.name()
+                if not tracked or name in tracked:
+                    val = m[d]
+                    if z3.is_rational_value(val):
+                        out[name] = val.as_decimal(6).rstrip('?')
+                    else:
+                        out[name] = str(val)
+            results.append({"status": "sat", "model": out})
+        else:
+            results.append({"status": "unknown", "reason": str(res)})
+    except Exception as exc:
+        results.append({"status": "unknown", "reason": str(exc)})
+print(json.dumps(results))
+"#;
+
+    let mut child = match Command::new(uv)
+        .args(["run", "--with", "z3-solver", "python3", "-c", py_bridge])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+    {
+        Ok(c) => c,
+        Err(e) => {
+            return queries
+                .iter()
+                .map(|(script, _)| SmtRunResult {
+                    engine: SolverEngine::UvPythonZ3,
+                    status: SmtStatus::Unknown(format!("failed to spawn uv z3 bridge: {e}")),
+                    smt2_script: script.clone(),
+                })
+                .collect();
+        }
+    };
+
+    if let Some(mut stdin) = child.stdin.take() {
+        let _ = stdin.write_all(serde_json::Value::Array(items).to_string().as_bytes());
+    }
+
+    let output = match child.wait_with_output() {
+        Ok(o) => o,
+        Err(e) => {
+            return queries
+                .iter()
+                .map(|(script, _)| SmtRunResult {
+                    engine: SolverEngine::UvPythonZ3,
+                    status: SmtStatus::Unknown(format!("failed waiting on uv z3 bridge: {e}")),
+                    smt2_script: script.clone(),
+                })
+                .collect();
+        }
+    };
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let last_json = stdout
+        .lines()
+        .rev()
+        .find(|l| l.trim_start().starts_with('['))
+        .unwrap_or("");
+    let parsed: Vec<serde_json::Value> = match serde_json::from_str(last_json) {
+        Ok(v) => v,
+        Err(e) => {
+            let reason = format!(
+                "invalid JSON array from z3 batch bridge ({e}): stdout={stdout} stderr={}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return queries
+                .iter()
+                .map(|(script, _)| SmtRunResult {
+                    engine: SolverEngine::UvPythonZ3,
+                    status: SmtStatus::Unknown(reason.clone()),
+                    smt2_script: script.clone(),
+                })
+                .collect();
+        }
+    };
+
+    queries
+        .iter()
+        .enumerate()
+        .map(|(idx, (script, _))| {
+            let status = parsed.get(idx).map_or_else(
+                || SmtStatus::Unknown("missing batch result entry".to_string()),
+                parse_py_z3_entry,
+            );
+            SmtRunResult {
+                engine: SolverEngine::UvPythonZ3,
+                status,
+                smt2_script: script.clone(),
+            }
+        })
+        .collect()
+}
+
+fn parse_py_z3_entry(entry: &serde_json::Value) -> SmtStatus {
+    match entry.get("status").and_then(serde_json::Value::as_str) {
+        Some("unsat") => SmtStatus::Unsat,
+        Some("sat") => {
+            let mut model = BTreeMap::new();
+            if let Some(obj) = entry.get("model").and_then(serde_json::Value::as_object) {
+                for (k, v) in obj {
+                    if let Some(sv) = v.as_str() {
+                        model.insert(k.clone(), sv.to_string());
+                    }
+                }
+            }
+            SmtStatus::Sat(model)
+        }
+        _ => SmtStatus::Unknown(
+            entry
+                .get("reason")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("unknown")
+                .to_string(),
+        ),
     }
 }
 

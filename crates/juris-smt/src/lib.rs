@@ -42,6 +42,8 @@
 
 /// Abductive what-if solver synthesizing missing facts to achieve target legal outcomes.
 pub mod abduce;
+/// Z3-backed legislative bill impact analysis (`juris diff`) across codebases or bitemporal snapshots.
+pub mod diff;
 /// SMT-LIB2 formula emitter for `juris` Core IR expressions and bounded discretionary blocks.
 pub mod emitter;
 /// Pluggable SMT-LIB2 solver discovery and execution (`z3`, `cvc5`, `uv` `z3-solver`, fallback).
@@ -50,7 +52,12 @@ pub mod solver;
 pub mod verify;
 
 pub use abduce::{AbductionResult, abduce_rule};
-pub use solver::{SmtRunResult, SmtStatus, SolverEngine, detect_solver};
+pub use diff::{
+    AuditDelta, DiffOptions, DiffWitness, DirectionalImpact, DiscretionaryExposureDelta,
+    LegislativeDiffReport, RuleDiffResult, SemanticDiffStatus, StructuralDelta, VerifyDelta,
+    VerifyRegression, diff_programs,
+};
+pub use solver::{SmtRunResult, SmtStatus, SolverEngine, detect_solver, run_smt2_batch};
 pub use verify::{PropertyResult, VerificationReport, VerifyOutcome, verify_program};
 
 #[cfg(test)]
@@ -178,5 +185,158 @@ rule adu_permitted(p: AduProposal) -> Bool {
         assert!(sol.contains_key("p__adu_area"));
         assert!(sol.contains_key("p__height"));
         assert!(sol.contains_key("p__rear_setback"));
+    }
+
+    #[test]
+    fn z3_diff_proves_equivalence_directional_impact_discretion_exposure_and_regressions() {
+        let before_src = r#"
+rule tax_credit(income: Money<USD>) -> Money<USD> {
+    let phaseout = max($0.00, (income - $50_000.00) * 10%);
+    max($0.00, $2_000.00 - phaseout)
+}
+
+rule unchanged_recodified(x: Money<USD>) -> Money<USD> {
+    x * 20% + $100.00
+}
+
+rule adu_permit(area: SqFt) -> Bool ! Discretionary<ZoningBoard> {
+    discretionary("BMC § 21.40") adjudicator ZoningBoard returns Bool {
+        safe_harbor "Small ADU" when area <= 800.sqft => true;
+        ask("Grant variance?")
+    }
+}
+
+verify "Smooth credit has no cliff" {
+    forall a: Money<USD> in $0.00..=$100_000.00, b: Money<USD> in $0.00..=$100_000.00
+    where a < b {
+        a + tax_credit(a) <= b + tax_credit(b)
+    }
+}
+"#;
+        // Proposed bill:
+        // 1. `tax_credit`: raises base credit to $3,000 for <= $40k, cuts to $0 above $40k -> MIXED IMPACT + breaks welfare-cliff verify invariant!
+        // 2. `unchanged_recodified`: algebraically rewritten `($500.00 + x) * 20%` -> PROVED EQUIVALENT!
+        // 3. `adu_permit`: tightens safe harbor from 800.sqft to 600.sqft -> NEW DISCRETIONARY EXPOSURE!
+        let after_src = r#"
+rule tax_credit(income: Money<USD>) -> Money<USD> {
+    if income <= $40_000.00 { $3_000.00 } else { $0.00 }
+}
+
+rule unchanged_recodified(x: Money<USD>) -> Money<USD> {
+    ($500.00 + x) * 20%
+}
+
+rule adu_permit(area: SqFt) -> Bool ! Discretionary<ZoningBoard> {
+    discretionary("BMC § 21.40") adjudicator ZoningBoard returns Bool {
+        safe_harbor "Tighter Small ADU" when area <= 600.sqft => true;
+        ask("Grant variance?")
+    }
+}
+
+verify "Smooth credit has no cliff" {
+    forall a: Money<USD> in $0.00..=$100_000.00, b: Money<USD> in $0.00..=$100_000.00
+    where a < b {
+        a + tax_credit(a) <= b + tax_credit(b)
+    }
+}
+"#;
+        let before = check_program(&parse_source(before_src, "before.law").unwrap()).unwrap();
+        let after = check_program(&parse_source(after_src, "after.law").unwrap()).unwrap();
+
+        let report = diff_programs(&before, &after, &DiffOptions::default());
+
+        // Regression caught!
+        assert!(!report.has_no_verify_regressions());
+        assert_eq!(report.verify_delta.regressions.len(), 1);
+        assert!(report.verify_delta.regressions[0].was_proved_before);
+
+        // Algebraically rewritten rule is PROVED EQUIVALENT!
+        let recod = report
+            .rule_diffs
+            .iter()
+            .find(|r| r.rule_name == "unchanged_recodified")
+            .unwrap();
+        assert_eq!(recod.status, SemanticDiffStatus::ProvedEquivalent);
+
+        // Tax credit change is MIXED (winners <= 40k, losers in 40k..70k)!
+        let credit = report
+            .rule_diffs
+            .iter()
+            .find(|r| r.rule_name == "tax_credit")
+            .unwrap();
+        assert_eq!(credit.status, SemanticDiffStatus::BehaviorChanged);
+        assert_eq!(credit.direction, Some(DirectionalImpact::Mixed));
+        assert!(credit.positive_witness.is_some());
+        assert!(credit.negative_witness.is_some());
+
+        // ADU safe harbor tightening detected as NEW DISCRETIONARY EXPOSURE!
+        let adu = report
+            .rule_diffs
+            .iter()
+            .find(|r| r.rule_name == "adu_permit")
+            .unwrap();
+        let disc_delta = adu
+            .discretionary_exposure
+            .as_ref()
+            .expect("should detect discretionary exposure shift");
+        assert!(disc_delta.newly_exposed_witness.is_some());
+        assert!(disc_delta.newly_codified_witness.is_none());
+    }
+
+    #[test]
+    fn z3_bitemporal_diff_detects_statutory_amendment_impact() {
+        let src = r#"
+authority Statute(Federal);
+domain Tax;
+
+rule rebate(income: Money<USD>) -> Money<USD>
+  effective 2023-01-01..
+  enacted 2022-12-01
+{
+    if income <= $100_000.00 { $500.00 } else { $0.00 }
+}
+
+rule rebate_2024_expansion(income: Money<USD>) -> Money<USD>
+  amends rebate
+  effective 2024-01-01..
+  enacted 2024-03-01
+{
+    if income <= $120_000.00 { $750.00 } else { $0.00 }
+}
+"#;
+        let prog = check_program(&parse_source(src, "rebate.law").unwrap()).unwrap();
+        let opts = DiffOptions {
+            rule_filter: Some("rebate".to_string()),
+            before_event_date: Some(juris_syntax::ast::DateValue {
+                year: 2024,
+                month: 2,
+                day: 1,
+            }),
+            before_as_of: Some(juris_syntax::ast::DateValue {
+                year: 2024,
+                month: 2,
+                day: 1,
+            }),
+            after_event_date: Some(juris_syntax::ast::DateValue {
+                year: 2024,
+                month: 2,
+                day: 1,
+            }),
+            after_as_of: Some(juris_syntax::ast::DateValue {
+                year: 2024,
+                month: 6,
+                day: 1,
+            }),
+            include_smt: false,
+        };
+        let report = diff_programs(&prog, &prog, &opts);
+        assert_eq!(report.rule_diffs.len(), 1);
+        let r = &report.rule_diffs[0];
+        assert_eq!(r.before_active_rule, "rebate");
+        assert_eq!(r.after_active_rule, "rebate_2024_expansion");
+        assert_eq!(r.status, SemanticDiffStatus::BehaviorChanged);
+        assert_eq!(r.direction, Some(DirectionalImpact::StrictlyNonDecreasing));
+        assert!(r.positive_witness.is_some());
+        assert!(r.negative_witness.is_none());
     }
 }

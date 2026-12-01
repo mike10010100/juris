@@ -40,6 +40,8 @@ pub enum TokenKind {
     /// UTF-8 string literal.
     StringLit(String),
 
+    /// Keyword `import`.
+    Import,
     /// Keyword `authority`.
     Authority,
     /// Keyword `non_derogable`.
@@ -238,6 +240,7 @@ impl TokenKind {
     /// Resolve a `juris` keyword string into its corresponding [`TokenKind`].
     pub fn keyword(word: &str) -> Option<Self> {
         Some(match word {
+            "import" => Self::Import,
             "authority" => Self::Authority,
             "non_derogable" => Self::NonDerogable,
             "domain" => Self::Domain,

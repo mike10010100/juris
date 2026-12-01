@@ -9,7 +9,6 @@ name = "juris"
 path = "src/main.rs"
 
 [dependencies]
-juris-syntax.workspace = true
 juris-core.workspace = true
 juris-eval.workspace = true
 juris-smt.workspace = true

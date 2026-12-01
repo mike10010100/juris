@@ -1,0 +1,12 @@
+[package]
+name = "bay-city-housing-code-sb42"
+version = "2.0.0-draft"
+jurisdiction = "US-CA-BayCity"
+description = "Proposed Bay City Bill SB-42: lowers per-sqft ADU fee from $4 to $3 while raising cap to $7,500, expands by-right ADU size to 1,000 sqft while raising minimum lot size to 4,500 sqft, and recodifies the local rent cap."
+entries = [
+    "municipal_zoning_sb42.law.md",
+    "../contracts/residential_lease.law",
+]
+
+[dependencies]
+base = { path = ".." }

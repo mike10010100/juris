@@ -35,16 +35,17 @@
 
 use juris_core::date::parse_iso_date;
 use juris_core::decimal::ExactDecimal;
-use juris_core::{CheckedProgram, audit_program, check_program};
+use juris_core::{CheckedProgram, StatuteGraph, audit_program, check_program, load_and_check_path};
 use juris_eval::{
     EvalOptions, EvalVal, OracleMap, TimelineEvent, Value, eval_rule_from_json, simulate_deontic,
 };
 use juris_lean::export_lean4;
-use juris_smt::{abduce_rule, verify_program};
+use juris_smt::{DiffOptions, abduce_rule, diff_programs, verify_program};
 use juris_syntax::parse_source;
 use serde_json::{Value as JsonValue, json};
 use std::collections::BTreeMap;
 use std::io::{BufRead, Write};
+use std::path::Path;
 
 /// Run the `juris` AI-native MCP server over stdio (JSON-RPC 2.0).
 pub fn run_stdio_server() -> std::io::Result<()> {
@@ -223,7 +224,7 @@ fn tool_schemas() -> JsonValue {
         },
         {
             "name": "juris_export_lean",
-            "description": "Export a checked .law or .law.md file to Lean 4 code with explicit discretionary axioms and theorem obligations.",
+            "description": "Export a checked .law, .law.md, or juris.toml legal package to Lean 4 code with explicit discretionary axioms and theorem obligations.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -232,33 +233,93 @@ fn tool_schemas() -> JsonValue {
                     "filename": { "type": "string" }
                 }
             }
+        },
+        {
+            "name": "juris_graph",
+            "description": "Extract the multi-file statutory dependency graph, package metadata, authority tiers, and cross-file overrides/amends/repeals/non-derogable floor relationships (supports text, mermaid, dot, or structured JSON).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string", "description": "Path to .law, .law.md, juris.toml, or package directory" },
+                    "source": { "type": "string" },
+                    "filename": { "type": "string" },
+                    "format": { "type": "string", "description": "Optional rendered format: json (default), text, mermaid, or dot" }
+                }
+            }
+        },
+        {
+            "name": "juris_diff",
+            "description": "Run Z3-backed legislative bill impact analysis comparing a baseline statute/package against a proposed bill (or across two bitemporal snapshots on one codebase): reports audit/discretion deltas, formal verify regressions, equivalence proofs, winner/loser witnesses, and newly exposed discretionary surfaces.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "before_path": { "type": "string", "description": "Baseline .law, .law.md, juris.toml, or package directory" },
+                    "before_source": { "type": "string", "description": "Inline baseline source (alternative to before_path)" },
+                    "before_filename": { "type": "string" },
+                    "after_path": { "type": "string", "description": "Proposed bill path/package (omit to diff before across bitemporal dates)" },
+                    "after_source": { "type": "string", "description": "Inline proposed bill source (alternative to after_path)" },
+                    "after_filename": { "type": "string" },
+                    "rule": { "type": "string", "description": "Optional single rule name filter" },
+                    "before_event_date": { "type": "string", "description": "ISO date YYYY-MM-DD for baseline event time" },
+                    "before_as_of": { "type": "string", "description": "ISO date YYYY-MM-DD for baseline enactment time" },
+                    "after_event_date": { "type": "string", "description": "ISO date YYYY-MM-DD for proposed event time" },
+                    "after_as_of": { "type": "string", "description": "ISO date YYYY-MM-DD for proposed enactment time" },
+                    "include_smt": { "type": "boolean" }
+                }
+            }
         }
     ])
 }
 
 fn load_checked(args: &JsonValue) -> Result<CheckedProgram, String> {
-    let (src, filename) = if let Some(path) = args.get("path").and_then(|v| v.as_str()) {
-        let content =
-            std::fs::read_to_string(path).map_err(|e| format!("failed to read `{path}`: {e}"))?;
-        (content, path.to_string())
-    } else if let Some(source) = args.get("source").and_then(|v| v.as_str()) {
-        let fname = args
+    if let Some(path) = args.get("path").and_then(|v| v.as_str()) {
+        return load_and_check_path(Path::new(path))
+            .map(|ws| ws.program)
+            .map_err(|e| e.render());
+    }
+    if let Some(source) = args.get("source").and_then(|v| v.as_str()) {
+        let filename = args
             .get("filename")
             .and_then(|v| v.as_str())
             .unwrap_or("inline.law")
             .to_string();
-        (source.to_string(), fname)
-    } else {
-        return Err("either `path` or `source` must be provided".to_string());
-    };
+        let parsed = parse_source(source, &filename).map_err(|e| e.render(source))?;
+        return check_program(&parsed).map_err(|errs| {
+            errs.iter()
+                .map(|e| e.render(source))
+                .collect::<Vec<_>>()
+                .join("\n")
+        });
+    }
+    Err("either `path` or `source` must be provided".to_string())
+}
 
-    let parsed = parse_source(&src, &filename).map_err(|e| e.render(&src))?;
-    check_program(&parsed).map_err(|errs| {
-        errs.iter()
-            .map(|e| e.render(&src))
-            .collect::<Vec<_>>()
-            .join("\n")
-    })
+fn load_checked_prefixed(args: &JsonValue, prefix: &str) -> Result<Option<CheckedProgram>, String> {
+    let path_key = format!("{prefix}_path");
+    let src_key = format!("{prefix}_source");
+    let fname_key = format!("{prefix}_filename");
+    if let Some(path) = args.get(&path_key).and_then(|v| v.as_str()) {
+        let prog = load_and_check_path(Path::new(path))
+            .map(|ws| ws.program)
+            .map_err(|e| e.render())?;
+        return Ok(Some(prog));
+    }
+    if let Some(source) = args.get(&src_key).and_then(|v| v.as_str()) {
+        let filename = args
+            .get(&fname_key)
+            .and_then(|v| v.as_str())
+            .unwrap_or("inline.law")
+            .to_string();
+        let parsed = parse_source(source, &filename).map_err(|e| e.render(source))?;
+        let prog = check_program(&parsed).map_err(|errs| {
+            errs.iter()
+                .map(|e| e.render(source))
+                .collect::<Vec<_>>()
+                .join("\n")
+        })?;
+        return Ok(Some(prog));
+    }
+    Ok(None)
 }
 
 fn handle_tool_call(params: &JsonValue) -> Result<JsonValue, (i32, String)> {
@@ -276,6 +337,8 @@ fn handle_tool_call(params: &JsonValue) -> Result<JsonValue, (i32, String)> {
             json!({
                 "ok": true,
                 "source_name": checked.source_name,
+                "package": checked.package.as_ref().map(|p| &p.name),
+                "modules": checked.modules.len(),
                 "rules": checked.rules.len(),
                 "deontics": checked.deontics.len(),
                 "verifies": checked.verifies.len(),
@@ -414,6 +477,61 @@ fn handle_tool_call(params: &JsonValue) -> Result<JsonValue, (i32, String)> {
             let lean_code = export_lean4(&checked);
             json!({ "lean4": lean_code })
         }),
+        "juris_graph" => load_checked(&args).and_then(|checked| {
+            let graph = StatuteGraph::from_program(&checked);
+            let format = args
+                .get("format")
+                .and_then(JsonValue::as_str)
+                .unwrap_or("json");
+            match format {
+                "json" => {
+                    serde_json::to_value(graph).map_err(|e| format!("serialization error: {e}"))
+                }
+                "text" => Ok(json!({ "format": "text", "rendered": graph.render_pretty() })),
+                "mermaid" => Ok(json!({ "format": "mermaid", "rendered": graph.render_mermaid() })),
+                "dot" => Ok(json!({ "format": "dot", "rendered": graph.render_dot() })),
+                other => Err(format!(
+                    "unsupported graph format `{other}` (expected: json, text, mermaid, dot)"
+                )),
+            }
+        }),
+        "juris_diff" => (|| {
+            let before = load_checked_prefixed(&args, "before")?
+                .ok_or("either `before_path` or `before_source` must be provided")?;
+            let after = load_checked_prefixed(&args, "after")?.unwrap_or_else(|| before.clone());
+            let opts = DiffOptions {
+                rule_filter: args
+                    .get("rule")
+                    .and_then(JsonValue::as_str)
+                    .map(String::from),
+                before_event_date: args
+                    .get("before_event_date")
+                    .and_then(JsonValue::as_str)
+                    .map(parse_iso_date)
+                    .transpose()?,
+                before_as_of: args
+                    .get("before_as_of")
+                    .and_then(JsonValue::as_str)
+                    .map(parse_iso_date)
+                    .transpose()?,
+                after_event_date: args
+                    .get("after_event_date")
+                    .and_then(JsonValue::as_str)
+                    .map(parse_iso_date)
+                    .transpose()?,
+                after_as_of: args
+                    .get("after_as_of")
+                    .and_then(JsonValue::as_str)
+                    .map(parse_iso_date)
+                    .transpose()?,
+                include_smt: args
+                    .get("include_smt")
+                    .and_then(JsonValue::as_bool)
+                    .unwrap_or(false),
+            };
+            let report = diff_programs(&before, &after, &opts);
+            serde_json::to_value(report).map_err(|e| format!("serialization error: {e}"))
+        })(),
         other => return Err((-32602, format!("Unknown tool: {other}"))),
     };
 
@@ -483,7 +601,7 @@ mod tests {
         assert_eq!(init["result"]["serverInfo"]["name"], "juris-mcp");
 
         let list = handle_request(&json!({"jsonrpc":"2.0","id":2,"method":"tools/list"})).unwrap();
-        assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 7);
+        assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 9);
 
         let src = r#"
 rule check_expense(amount: Money<USD>) -> Money<USD> ! Discretionary<TaxCourt> {
@@ -532,5 +650,41 @@ rule check_expense(amount: Money<USD>) -> Money<USD> ! Discretionary<TaxCourt> {
         let text2 = call_disc["result"]["content"][0]["text"].as_str().unwrap();
         assert!(text2.contains("NeedsAdjudication"));
         assert!(text2.contains("TaxCourt"));
+
+        // Test `juris_graph` and `juris_diff` MCP tools
+        let graph_resp = handle_request(&json!({
+            "jsonrpc": "2.0",
+            "id": 5,
+            "method": "tools/call",
+            "params": {
+                "name": "juris_graph",
+                "arguments": { "source": src, "format": "mermaid" }
+            }
+        }))
+        .unwrap();
+        assert_eq!(graph_resp["result"]["isError"], false);
+        assert!(
+            graph_resp["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("flowchart TD")
+        );
+
+        let diff_resp = handle_request(&json!({
+            "jsonrpc": "2.0",
+            "id": 6,
+            "method": "tools/call",
+            "params": {
+                "name": "juris_diff",
+                "arguments": {
+                    "before_source": "pure rule fee(x: Money<USD>) -> Money<USD> { x * 5% }",
+                    "after_source": "pure rule fee(x: Money<USD>) -> Money<USD> { x * 10% }"
+                }
+            }
+        }))
+        .unwrap();
+        assert_eq!(diff_resp["result"]["isError"], false);
+        let diff_text = diff_resp["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(diff_text.contains("StrictlyNonDecreasing"));
     }
 }

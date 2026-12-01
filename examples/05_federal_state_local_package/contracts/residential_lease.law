@@ -1,0 +1,36 @@
+import "fair_housing" as fed;
+import "state_housing" as state;
+
+authority Contract;
+domain Housing;
+
+// Compliant residential lease statically verified across files against BOTH
+// `federal_fair_housing_floor` (Statute(Federal) non_derogable) AND
+// `state_housing_floor` (Statute(State) non_derogable).
+deontic bay_city_lease(tenant: Party, landlord: Party, rent: Money<USD>)
+  effective 2026-01-01..
+{
+    obligation pay_monthly_rent:
+        bearer tenant
+        beneficiary landlord
+        must Pay(rent) within 5.days of MonthStart
+        on_breach => {
+            obligation pay_late_fee:
+                bearer tenant
+                beneficiary landlord
+                must Pay(min(rent * 5%, $75.00)) within 10.days of Breach
+                on_breach => permission serve_notice:
+                    bearer landlord
+                    may ServeCureOrQuitNotice
+        }
+
+    obligation maintain_premises:
+        bearer landlord
+        beneficiary tenant
+        must MaintainHabitablePremises within 14.days of RepairRequest
+        on_breach => remedy RentAbatement($250.00)
+}
+
+verify "Bay City lease is deontically consistent with federal and state floors" {
+    deontic_consistent bay_city_lease
+}

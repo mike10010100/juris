@@ -80,18 +80,19 @@ If adding async runtimes, network servers, or concurrent evaluators (e.g., LSP o
 | Crate | Path | Responsibility |
 | :--- | :--- | :--- |
 | **`juris-syntax`** | `crates/juris-syntax` | Lexer, `.law.md` literate Markdown extractor (with span & heading-citation mapping), recursive-descent/Pratt parser, AST |
-| **`juris-core`** | `crates/juris-core` | Unified Core IR, exact 6-decimal `ExactDecimal`, Gregorian calendar math, evidentiary lattice & `discretionary` effect checker, `authority` / `non_derogable` supremacy, bitemporal resolution, `cargo-geiger`-style `audit` |
+| **`juris-core`** | `crates/juris-core` | Unified Core IR, `juris.toml` manifests & multi-file `import` graph loader/alias linker, `StatuteGraph` (text/Mermaid/DOT), exact 6-decimal `ExactDecimal`, Gregorian calendar math, evidentiary lattice & `discretionary` effect checker, cross-file `authority` / `non_derogable` supremacy, bitemporal resolution, `cargo-geiger`-style `audit` |
 | **`juris-eval`** | `crates/juris-eval` | Kleene 3-valued interpreter (`Unknown` + minimal missing facts), `safe_harbor` bypasses, bounded `OracleMap`, Jacobi bounded monotonic `fixpoint` engine, citation proof traces, event-driven `deontic` timeline simulator |
-| **`juris-smt`** | `crates/juris-smt` | SMT-LIB2 emitter (including bounded symbolic `discretionary` variables), `z3`/`cvc5`/`uv` solver bridge, universal `verify` runner, *ex post facto* / conflict / deontic checks, `abduce` what-if solver |
-| **`juris-lean`** | `crates/juris-lean` | Lean 4 exporter emitting inductive evidentiary types, explicit `discretionary` axioms, `noncomputable def`s, and theorem obligations |
-| **`juris-mcp`** | `crates/juris-mcp` | Stdio JSON-RPC 2.0 MCP server exposing 7 deterministic legal tools to AI agents |
-| **`juris-cli`** | `crates/juris-cli` | `juris` binary (`check`, `audit`, `eval`, `verify`, `abduce`, `simulate`, `test`, `export`, `mcp`) |
+| **`juris-smt`** | `crates/juris-smt` | SMT-LIB2 emitter (path-sensitive discretionary triggers & bitemporal snapshots), `z3`/`cvc5`/`uv` batch solver bridge, universal `verify` runner, *ex post facto* / conflict / deontic checks, `abduce` what-if solver, and `juris diff` legislative bill impact analyzer |
+| **`juris-lean`** | `crates/juris-lean` | Lean 4 exporter emitting inductive evidentiary types, topologically ordered structs, explicit `discretionary` axioms, `noncomputable def`s, and theorem obligations |
+| **`juris-mcp`** | `crates/juris-mcp` | Stdio JSON-RPC 2.0 MCP server exposing 9 deterministic legal tools (including `juris_graph` and `juris_diff`) to AI agents |
+| **`juris-cli`** | `crates/juris-cli` | `juris` binary (`check`, `audit`, `graph`, `diff`, `eval`, `verify`, `abduce`, `simulate`, `test`, `export`, `mcp`) |
 
 ### Real-World Validation Showcases (`examples/`)
 1. `examples/01_us_tax_code/irc_tax_showcase.law.md` — Literate IRC § 121, § 162(a) safe harbors, § 6662 bounded penalty, smooth credit phaseout, bitemporal retroactive amendment + grandfathering, cyclic § 318 ownership `fixpoint`.
 2. `examples/02_municipal_zoning/adu_permitting.law.md` — Typed physical units (`Feet`, `SqFt`), by-right safe harbor, `ZoningBoard` variance, Z3 abduction.
 3. `examples/03_lease_contract/residential_lease.law` — `Statute(State) non_derogable` housing floor + cascading `on_breach` residential lease state machine.
 4. `examples/04_evidentiary_law/civil_vs_criminal.law` — Evidentiary lattice (`Preponderance` vs `ClearAndConvincing` vs `BeyondReasonableDoubt`), rebuttable presumptions, criminal *ex post facto* check.
+5. `examples/05_federal_state_local_package/` — 4-tier `juris.toml` legal package (`Federal` → `State` → `Local` → `Contract`) with aliased & diamond imports, cross-file `non_derogable` floor checks, and Z3 legislative bill diffs (`proposed_bill_sb42/` & `proposed_bill_flawed_ab99.law.md`).
 
 ---
 
@@ -135,16 +136,23 @@ for f in \
   examples/01_us_tax_code/irc_tax_showcase.law.md \
   examples/02_municipal_zoning/adu_permitting.law.md \
   examples/03_lease_contract/residential_lease.law \
-  examples/04_evidentiary_law/civil_vs_criminal.law; do
+  examples/04_evidentiary_law/civil_vs_criminal.law \
+  examples/05_federal_state_local_package; do
   ./target/release/juris check "$f"
   ./target/release/juris audit "$f"
   ./target/release/juris verify "$f"
   ./target/release/juris export "$f" --target lean4 -o "/tmp/$(basename "$f").lean"
   lean "/tmp/$(basename "$f").lean"
 done
+./target/release/juris graph examples/05_federal_state_local_package
+./target/release/juris diff \
+  examples/05_federal_state_local_package \
+  examples/05_federal_state_local_package/proposed_bill_sb42 \
+  --fail-on-regression
 ./target/release/juris test examples/01_us_tax_code/irc_tax_showcase.law.md
 ./target/release/juris test examples/02_municipal_zoning/adu_permitting.law.md
 ./target/release/juris test examples/04_evidentiary_law/civil_vs_criminal.law
+./target/release/juris test examples/05_federal_state_local_package
 
 # 8. Coverage & mutation smoke check (when modifying core logic)
 cargo llvm-cov --all-features --workspace --summary-only

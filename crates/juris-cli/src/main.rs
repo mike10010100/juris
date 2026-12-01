@@ -18,15 +18,14 @@
 use clap::{Parser, Subcommand};
 use juris_core::date::{default_today, parse_iso_date};
 use juris_core::decimal::ExactDecimal;
-use juris_core::{CheckedProgram, audit_program, check_program};
+use juris_core::{CheckedProgram, StatuteGraph, audit_program, load_and_check_path};
 use juris_eval::{
     EvalOptions, OracleMap, TimelineEvent, Value, eval_rule_from_json, run_tests, simulate_deontic,
 };
 use juris_lean::export_lean4;
-use juris_smt::{abduce_rule, verify_program};
-use juris_syntax::parse_source;
+use juris_smt::{DiffOptions, abduce_rule, diff_programs, verify_program};
 use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 #[derive(Parser)]
@@ -129,22 +128,54 @@ enum Commands {
         #[arg(short, long)]
         output: Option<PathBuf>,
     },
+    /// Display the multi-file statutory dependency and authority-supremacy graph
+    Graph {
+        /// `.law`/`.law.md` file, `juris.toml` manifest, or package directory
+        target: PathBuf,
+        /// Output format: text, mermaid, or dot
+        #[arg(long, default_value = "text")]
+        format: String,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Legislative bill impact analysis via Z3 across two statutes/packages or two bitemporal dates
+    Diff {
+        /// Baseline `.law`/`.law.md` file, `juris.toml` manifest, or package directory
+        before: PathBuf,
+        /// Optional proposed bill path/package (omit to diff `before` across bitemporal dates)
+        after: Option<PathBuf>,
+        /// Optional single rule name to focus semantic analysis on
+        #[arg(long)]
+        rule: Option<String>,
+        /// Event date YYYY-MM-DD for the baseline snapshot
+        #[arg(long)]
+        before_event_date: Option<String>,
+        /// Enactment snapshot date YYYY-MM-DD for the baseline
+        #[arg(long)]
+        before_as_of: Option<String>,
+        /// Event date YYYY-MM-DD for the proposed snapshot
+        #[arg(long)]
+        after_event_date: Option<String>,
+        /// Enactment snapshot date YYYY-MM-DD for the proposed bill
+        #[arg(long)]
+        after_as_of: Option<String>,
+        /// Exit with non-zero status (2) if any formal `verify` invariant regresses
+        #[arg(long)]
+        fail_on_regression: bool,
+        /// Print generated SMT-LIB2 equivalence scripts
+        #[arg(long)]
+        dump_smt: bool,
+        #[arg(long)]
+        json: bool,
+    },
     /// Start the AI-native MCP server over stdio (JSON-RPC 2.0)
     Mcp,
 }
 
-fn load_program(file: &PathBuf) -> Result<(String, CheckedProgram), String> {
-    let fname = file.to_string_lossy().to_string();
-    let source =
-        std::fs::read_to_string(file).map_err(|e| format!("failed to read `{fname}`: {e}"))?;
-    let parsed = parse_source(&source, &fname).map_err(|e| e.render(&source))?;
-    let checked = check_program(&parsed).map_err(|errs| {
-        errs.iter()
-            .map(|e| e.render(&source))
-            .collect::<Vec<_>>()
-            .join("\n")
-    })?;
-    Ok((source, checked))
+fn load_program(file: &Path) -> Result<CheckedProgram, String> {
+    load_and_check_path(file)
+        .map(|ws| ws.program)
+        .map_err(|e| e.render())
 }
 
 fn load_json_arg(raw: &str) -> Result<serde_json::Value, String> {
@@ -200,11 +231,13 @@ fn to_pretty_json<T: serde::Serialize>(val: &T) -> Result<String, String> {
 fn run(cli: Cli) -> Result<ExitCode, String> {
     match cli.command {
         Commands::Check { file, json } => {
-            let (_, checked) = load_program(&file)?;
+            let checked = load_program(&file)?;
             if json {
                 let text = to_pretty_json(&serde_json::json!({
                     "ok": true,
                     "source": checked.source_name,
+                    "package": checked.package.as_ref().map(|p| &p.name),
+                    "modules": checked.modules.len(),
                     "is_literate": checked.is_literate,
                     "rules": checked.rules.len(),
                     "deontics": checked.deontics.len(),
@@ -214,8 +247,9 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
                 println!("{text}");
             } else {
                 println!(
-                    "OK: `{}` checked cleanly ({} rules, {} deontics, {} verify properties, {} tests)",
+                    "OK: `{}` checked cleanly ({} module(s), {} rules, {} deontics, {} verify properties, {} tests)",
                     checked.source_name,
+                    checked.modules.len(),
                     checked.rules.len(),
                     checked.deontics.len(),
                     checked.verifies.len(),
@@ -226,7 +260,7 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
         }
 
         Commands::Audit { file, json } => {
-            let (_, checked) = load_program(&file)?;
+            let checked = load_program(&file)?;
             let report = audit_program(&checked);
             if json {
                 println!("{}", to_pretty_json(&report)?);
@@ -246,7 +280,7 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
             explain,
             json,
         } => {
-            let (_, checked) = load_program(&file)?;
+            let checked = load_program(&file)?;
             let input_val = load_json_arg(&inputs)?;
             let input_map = input_val
                 .as_object()
@@ -286,7 +320,7 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
             dump_smt,
             json,
         } => {
-            let (_, checked) = load_program(&file)?;
+            let checked = load_program(&file)?;
             let report = verify_program(&checked);
             if json {
                 println!("{}", to_pretty_json(&report)?);
@@ -314,7 +348,7 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
             inputs,
             json,
         } => {
-            let (_, checked) = load_program(&file)?;
+            let checked = load_program(&file)?;
             let input_val = load_json_arg(&inputs)?;
             let input_map = input_val
                 .as_object()
@@ -340,7 +374,7 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
             horizon,
             json,
         } => {
-            let (_, checked) = load_program(&file)?;
+            let checked = load_program(&file)?;
             let horizon_date = parse_iso_date(&horizon)?;
             let params_json = load_json_arg(&params)?;
             let params_obj = params_json
@@ -417,7 +451,7 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
         }
 
         Commands::Test { file, json } => {
-            let (_, checked) = load_program(&file)?;
+            let checked = load_program(&file)?;
             let reports = run_tests(&checked);
             let passed = reports.iter().filter(|r| r.passed).count();
             let total = reports.len();
@@ -448,7 +482,7 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
             target,
             output,
         } => {
-            let (_, checked) = load_program(&file)?;
+            let checked = load_program(&file)?;
             if target != "lean4" {
                 return Err(format!(
                     "unsupported export target `{target}` (currently supported: lean4)"
@@ -463,6 +497,98 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
                 print!("{lean}");
             }
             Ok(ExitCode::SUCCESS)
+        }
+
+        Commands::Graph {
+            target,
+            format,
+            json,
+        } => {
+            let checked = load_program(&target)?;
+            let graph = StatuteGraph::from_program(&checked);
+            if json {
+                println!("{}", to_pretty_json(&graph)?);
+            } else {
+                match format.as_str() {
+                    "text" => print!("{}", graph.render_pretty()),
+                    "mermaid" => print!("{}", graph.render_mermaid()),
+                    "dot" => print!("{}", graph.render_dot()),
+                    other => {
+                        return Err(format!(
+                            "unsupported graph format `{other}` (expected: text, mermaid, dot)"
+                        ));
+                    }
+                }
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+
+        Commands::Diff {
+            before,
+            after,
+            rule,
+            before_event_date,
+            before_as_of,
+            after_event_date,
+            after_as_of,
+            fail_on_regression,
+            dump_smt,
+            json,
+        } => {
+            let before_prog = load_program(&before)?;
+            let after_prog = if let Some(after_path) = &after {
+                load_program(after_path)?
+            } else {
+                if before_event_date.is_none()
+                    && before_as_of.is_none()
+                    && after_event_date.is_none()
+                    && after_as_of.is_none()
+                {
+                    return Err(
+                        "supply either a second `<after>` target or bitemporal date flags (--before-as-of / --after-as-of / --before-event-date / --after-event-date)".to_string(),
+                    );
+                }
+                before_prog.clone()
+            };
+
+            let opts = DiffOptions {
+                rule_filter: rule,
+                before_event_date: before_event_date
+                    .as_deref()
+                    .map(parse_iso_date)
+                    .transpose()?,
+                before_as_of: before_as_of.as_deref().map(parse_iso_date).transpose()?,
+                after_event_date: after_event_date
+                    .as_deref()
+                    .map(parse_iso_date)
+                    .transpose()?,
+                after_as_of: after_as_of.as_deref().map(parse_iso_date).transpose()?,
+                include_smt: dump_smt,
+            };
+
+            let report = diff_programs(&before_prog, &after_prog, &opts);
+            if json {
+                println!("{}", to_pretty_json(&report)?);
+            } else {
+                print!("{}", report.render_pretty());
+                if dump_smt {
+                    for rd in &report.rule_diffs {
+                        if let Some(smt) = &rd.smt2_script {
+                            println!(
+                                "\n--- SMT-LIB2 Equivalence Script for `{}` ---\n{smt}",
+                                rd.rule_name
+                            );
+                        }
+                    }
+                }
+            }
+            Ok(
+                if fail_on_regression && !report.has_no_verify_regressions() {
+                    ExitCode::from(2)
+                } else {
+                    ExitCode::SUCCESS
+                },
+            )
         }
 
         Commands::Mcp => {

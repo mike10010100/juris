@@ -264,4 +264,49 @@ verify "height bounds" {
         let prog = parse_source(src, "zoning.law").expect("should parse units");
         assert_eq!(prog.items.len(), 2);
     }
+
+    #[test]
+    fn parses_imports_aliases_and_qualified_references() {
+        let src = r#"
+import "./federal_floor.law.md";
+import "../state/housing.law.md" as state;
+
+authority Local(BayCity);
+
+rule local_cap(p: state::Parcel) -> Money<USD> overrides state::base_cap {
+    let q = state::Parcel { area: p.area };
+    state::base_cap(q)
+}
+
+repeals state::legacy_fee effective 2026-01-01..;
+"#;
+        let prog = parse_source(src, "local.law").expect("should parse imports and aliases");
+        assert_eq!(prog.items.len(), 5);
+        match &prog.items[0] {
+            Item::Import(imp) => {
+                assert_eq!(imp.path, "./federal_floor.law.md");
+                assert_eq!(imp.alias, None);
+            }
+            other => panic!("expected Import, got {other:?}"),
+        }
+        match &prog.items[1] {
+            Item::Import(imp) => {
+                assert_eq!(imp.path, "../state/housing.law.md");
+                assert_eq!(imp.alias.as_deref(), Some("state"));
+            }
+            other => panic!("expected aliased Import, got {other:?}"),
+        }
+        match &prog.items[3] {
+            Item::Rule(r) => {
+                assert_eq!(r.overrides.as_deref(), Some("state::base_cap"));
+            }
+            other => panic!("expected Rule, got {other:?}"),
+        }
+        match &prog.items[4] {
+            Item::Repeal(rep) => {
+                assert_eq!(rep.target, "state::legacy_fee");
+            }
+            other => panic!("expected Repeal, got {other:?}"),
+        }
+    }
 }

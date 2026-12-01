@@ -10,9 +10,18 @@ use std::fmt::Write as _;
 /// `cargo-geiger`-style static legal transparency and verification audit report.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AuditReport {
-    /// Source filename audited.
+    /// Source filename or package audited.
     pub source_name: String,
-    /// Whether the source was parsed in literate `.law.md` mode.
+    /// Optional `juris.toml` package name when loaded as a package.
+    #[serde(default)]
+    pub package_name: Option<String>,
+    /// Number of source modules in the compiled statute graph.
+    #[serde(default)]
+    pub module_count: usize,
+    /// Ordered module file paths participating in the audit.
+    #[serde(default)]
+    pub modules: Vec<String>,
+    /// Whether the entry source was parsed in literate `.law.md` mode.
     pub is_literate: bool,
     /// Total number of rules in the program.
     pub total_rules: usize,
@@ -126,6 +135,9 @@ pub fn audit_program(program: &CheckedProgram) -> AuditReport {
 
     AuditReport {
         source_name: program.source_name.clone(),
+        package_name: program.package.as_ref().map(|p| p.name.clone()),
+        module_count: program.modules.len().max(1),
+        modules: program.modules.iter().map(|m| m.path.clone()).collect(),
         is_literate: program.is_literate,
         total_rules,
         pure_rules,
@@ -147,6 +159,11 @@ impl AuditReport {
     pub fn render_pretty(&self) -> String {
         let mut out = String::new();
         let _ = writeln!(out, "=== JURIS STATUTORY AUDIT: {} ===", self.source_name);
+        if let Some(pkg) = &self.package_name {
+            let _ = writeln!(out, "Package: {pkg} ({} module(s))", self.module_count);
+        } else if self.module_count > 1 {
+            let _ = writeln!(out, "Modules: {} linked files", self.module_count);
+        }
         let _ = writeln!(
             out,
             "Mode: {}",
@@ -187,9 +204,14 @@ impl AuditReport {
             self.discretionary_sites.len()
         );
         for site in &self.discretionary_sites {
+            let file_suffix = if self.module_count > 1 && !site.source_file.is_empty() {
+                format!(" @ {}", site.source_file)
+            } else {
+                String::new()
+            };
             let _ = writeln!(
                 out,
-                "  - [{}] in rule `{}` -> adjudicator: {} | returns: {} | safe harbors: {} ({})",
+                "  - [{}] in rule `{}`{file_suffix} -> adjudicator: {} | returns: {} | safe harbors: {} ({})",
                 site.citation,
                 site.rule_name,
                 site.adjudicator,

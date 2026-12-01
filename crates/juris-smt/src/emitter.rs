@@ -1,8 +1,10 @@
+use juris_core::bitemporal::resolve_rule_family;
 use juris_core::decimal::ExactDecimal;
 use juris_core::ir::{CheckedProgram, CheckedRule};
 use juris_core::types::Ty;
 use juris_syntax::ast::{
-    BinaryOp, Block, Expr, ExprKind, MatchArm, Pattern, PhysicalUnit, Stmt, TypeExpr, UnaryOp,
+    BinaryOp, Block, DateValue, Expr, ExprKind, MatchArm, Pattern, PhysicalUnit, Stmt, TypeExpr,
+    UnaryOp,
 };
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
@@ -17,7 +19,15 @@ pub struct SmtEmitter<'a> {
     pub extra_assertions: Vec<String>,
     /// Symbolic variable names and their original `juris` types.
     pub tracked_vars: Vec<(String, Ty)>,
-    disc_counter: usize,
+    /// Optional bitemporal `(event_date, as_of)` snapshot used to resolve rule calls.
+    pub temporal_snapshot: Option<(DateValue, DateValue)>,
+    /// Shared symbolic discretionary variables keyed by `(citation|adjudicator|return_type)`.
+    pub shared_discretionary: BTreeMap<String, String>,
+    /// Path-guarded SMT boolean formulas indicating when a `discretionary` block falls through past all safe harbors.
+    pub discretionary_triggers: Vec<String>,
+    path_cond: Vec<String>,
+    /// Counter for unique discretionary symbol naming.
+    pub disc_counter: usize,
 }
 
 impl<'a> SmtEmitter<'a> {
@@ -28,7 +38,42 @@ impl<'a> SmtEmitter<'a> {
             declarations: Vec::new(),
             extra_assertions: Vec::new(),
             tracked_vars: Vec::new(),
+            temporal_snapshot: None,
+            shared_discretionary: BTreeMap::new(),
+            discretionary_triggers: Vec::new(),
+            path_cond: Vec::new(),
             disc_counter: 0,
+        }
+    }
+
+    /// Construct an [`SmtEmitter`] pinned to a specific bitemporal `(event_date, as_of)` snapshot
+    /// and optionally reusing shared discretionary symbols from another emitter.
+    pub const fn with_context(
+        program: &'a CheckedProgram,
+        temporal_snapshot: Option<(DateValue, DateValue)>,
+        shared_discretionary: BTreeMap<String, String>,
+        disc_counter: usize,
+    ) -> Self {
+        Self {
+            program,
+            declarations: Vec::new(),
+            extra_assertions: Vec::new(),
+            tracked_vars: Vec::new(),
+            temporal_snapshot,
+            shared_discretionary,
+            discretionary_triggers: Vec::new(),
+            path_cond: Vec::new(),
+            disc_counter,
+        }
+    }
+
+    /// Return an SMT boolean formula that holds iff execution falls through into at least one
+    /// `discretionary` block (past all of its `safe_harbor` guards) along a reachable path.
+    pub fn entered_discretion_formula(&self) -> String {
+        match self.discretionary_triggers.len() {
+            0 => "false".to_string(),
+            1 => self.discretionary_triggers[0].clone(),
+            _ => format!("(or {})", self.discretionary_triggers.join(" ")),
         }
     }
 
@@ -216,9 +261,16 @@ impl<'a> SmtEmitter<'a> {
                 else_branch,
             } => {
                 let c = self.emit_expr(cond, env)?.as_atom()?;
+                self.path_cond.push(c.clone());
                 let t = self.emit_block(then_branch, env)?.as_atom()?;
+                self.path_cond.pop();
                 let e = match else_branch {
-                    Some(eb) => self.emit_expr(eb, env)?.as_atom()?,
+                    Some(eb) => {
+                        self.path_cond.push(format!("(not {c})"));
+                        let ev = self.emit_expr(eb, env)?.as_atom()?;
+                        self.path_cond.pop();
+                        ev
+                    }
                     None => "0.0".to_string(),
                 };
                 Ok(SmtVal::Atom(format!("(ite {c} {t} {e})")))
@@ -229,19 +281,46 @@ impl<'a> SmtEmitter<'a> {
             }
             ExprKind::Block(b) => self.emit_block(b, env),
             ExprKind::Discretionary(d) => {
-                self.disc_counter += 1;
-                let sym_name = format!(
-                    "__discretionary_{}_{}",
-                    sanitize_ident(&d.adjudicator),
-                    self.disc_counter
-                );
                 let ret_ty = resolve_smt_type(self.program, &d.return_type);
-                let fallback = self.declare_var(&sym_name, &ret_ty)?.as_atom()?;
+                let disc_key = format!("{}|{}|{}", d.citation, d.adjudicator, ret_ty);
+                let fallback = if let Some(existing) = self.shared_discretionary.get(&disc_key) {
+                    existing.clone()
+                } else {
+                    self.disc_counter += 1;
+                    let sym_name = format!(
+                        "__discretionary_{}_{}",
+                        sanitize_ident(&d.adjudicator),
+                        self.disc_counter
+                    );
+                    let sym = self.declare_var(&sym_name, &ret_ty)?.as_atom()?;
+                    self.shared_discretionary.insert(disc_key, sym.clone());
+                    sym
+                };
 
-                let mut acc = fallback;
-                for sh in d.safe_harbors.iter().rev() {
+                let mut sh_conds = Vec::with_capacity(d.safe_harbors.len());
+                let mut sh_pairs = Vec::with_capacity(d.safe_harbors.len());
+                for sh in &d.safe_harbors {
                     let cond = self.emit_expr(&sh.condition, env)?.as_atom()?;
                     let res = self.emit_expr(&sh.result, env)?.as_atom()?;
+                    sh_conds.push(cond.clone());
+                    sh_pairs.push((cond, res));
+                }
+
+                // Path-sensitive discretionary fallthrough condition:
+                // all enclosing branch guards hold AND none of the safe harbors matched.
+                let mut trigger_parts = self.path_cond.clone();
+                for c in &sh_conds {
+                    trigger_parts.push(format!("(not {c})"));
+                }
+                let trigger = match trigger_parts.len() {
+                    0 => "true".to_string(),
+                    1 => trigger_parts[0].clone(),
+                    _ => format!("(and {})", trigger_parts.join(" ")),
+                };
+                self.discretionary_triggers.push(trigger);
+
+                let mut acc = fallback;
+                for (cond, res) in sh_pairs.into_iter().rev() {
                     acc = format!("(ite {cond} {res} {acc})");
                 }
                 Ok(SmtVal::Atom(acc))
@@ -276,10 +355,7 @@ impl<'a> SmtEmitter<'a> {
                     }
                     _ => {
                         let rule = self
-                            .program
-                            .rules
-                            .iter()
-                            .find(|r| r.name == name)
+                            .resolve_called_rule(name)
                             .ok_or_else(|| format!("undefined rule `{name}` in SMT"))?;
                         self.inline_rule(rule, args, env)
                     }
@@ -354,8 +430,12 @@ impl<'a> SmtEmitter<'a> {
                 cond, else_expr, ..
             } => {
                 let c = self.emit_expr(cond, env)?.as_atom()?;
+                self.path_cond.push(format!("(not {c})"));
                 let else_v = self.emit_expr(else_expr, env)?.as_atom()?;
+                self.path_cond.pop();
+                self.path_cond.push(c.clone());
                 let cont_v = self.emit_stmts(rest, tail, env)?.as_atom()?;
+                self.path_cond.pop();
                 Ok(SmtVal::Atom(format!("(ite {c} {cont_v} {else_v})")))
             }
             Stmt::Return { value, .. } => self.emit_expr(value, env),
@@ -424,6 +504,16 @@ impl<'a> SmtEmitter<'a> {
         s.push_str("(check-sat)\n");
         s.push_str("(get-model)\n");
         s
+    }
+
+    fn resolve_called_rule(&self, name: &str) -> Option<&'a CheckedRule> {
+        if let Some((event_date, as_of)) = self.temporal_snapshot {
+            let res = resolve_rule_family(self.program, name, event_date, as_of);
+            if let Some(&winner_idx) = res.winners.first() {
+                return self.program.rules.get(winner_idx);
+            }
+        }
+        self.program.rules.iter().find(|r| r.name == name)
     }
 }
 
