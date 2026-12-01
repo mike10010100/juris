@@ -183,6 +183,8 @@ pub struct Attribute {
 /// Top-level AST item.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Item {
+    /// Module or package import directive.
+    Import(ImportDecl),
     /// Active authority-tier directive.
     Authority(AuthorityDecl),
     /// Active legal domain directive.
@@ -205,6 +207,17 @@ pub enum Item {
     Verify(VerifyDecl),
     /// Executable in-file legal regression test block.
     Test(TestDecl),
+}
+
+/// Module or package import directive (`import "./state_housing.law.md" as state;`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ImportDecl {
+    /// Target file path, manifest module alias, or package specifier.
+    pub path: String,
+    /// Optional local module alias (`import "..." as alias;`).
+    pub alias: Option<String>,
+    /// Source span.
+    pub span: Span,
 }
 
 /// Module-level authority directive (`authority Statute(Federal) non_derogable;`).

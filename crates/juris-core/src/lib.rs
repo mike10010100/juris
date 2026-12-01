@@ -48,15 +48,24 @@ pub mod checker;
 pub mod date;
 /// Exact 6-decimal fixed-point arithmetic for money, percentages, and units.
 pub mod decimal;
+/// Multi-file statutory dependency and authority-supremacy graph extraction and rendering.
+pub mod graph;
 /// Unified checked intermediate representation (`CheckedProgram`).
 pub mod ir;
+/// Multi-file `import` and `juris.toml` statute graph loader and alias linker.
+pub mod loader;
+/// `juris.toml` legal package manifest parser and discovery utilities.
+pub mod manifest;
 /// Canonical resolved type representation and evidentiary lattice subtyping.
 pub mod types;
 
 pub use audit::{AuditReport, audit_program};
-pub use checker::{CheckDiagnostic, check_program};
+pub use checker::{CheckDiagnostic, ModuleCheckInput, check_program, check_program_units};
 pub use decimal::ExactDecimal;
+pub use graph::StatuteGraph;
 pub use ir::CheckedProgram;
+pub use loader::{LoadError, LoadedWorkspace, load_and_check_path};
+pub use manifest::{JurisManifest, ManifestError, PackageSummary, discover_manifest};
 pub use types::Ty;
 
 #[cfg(test)]
@@ -180,5 +189,181 @@ rule retro_credit(income: Money<USD>) -> Money<USD> ! Discretionary<TaxCourt>
         assert_eq!(report.discretionary_sites[0].safe_harbor_count, 1);
         assert_eq!(report.retroactive_rules.len(), 1);
         assert_eq!(report.retroactive_rules[0].name, "retro_credit");
+    }
+
+    fn make_temp_dir(label: &str) -> std::path::PathBuf {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let dir = std::env::temp_dir().join(format!(
+            "juris_test_{label}_{}_{}",
+            std::process::id(),
+            nanos
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn loads_multifile_package_with_aliases_diamonds_and_authority_isolation() {
+        let root = make_temp_dir("multifile_ok");
+        std::fs::create_dir_all(root.join("federal")).unwrap();
+        std::fs::create_dir_all(root.join("state")).unwrap();
+        std::fs::create_dir_all(root.join("local")).unwrap();
+
+        std::fs::write(
+            root.join("juris.toml"),
+            r#"
+[package]
+name = "demo-housing-pkg"
+version = "0.2.0"
+jurisdiction = "US-CA-Demo"
+entry = "local/ordinance.law.md"
+
+[modules]
+fair_housing = "federal/fair_housing.law"
+state_code = "state/housing.law"
+"#,
+        )
+        .unwrap();
+
+        std::fs::write(
+            root.join("federal/fair_housing.law"),
+            r"
+authority Statute(Federal) non_derogable;
+domain Housing;
+
+struct Dwelling {
+    area: SqFt,
+    monthly_rent: Money<USD>,
+}
+
+rule federal_minimum_area(d: Dwelling) -> Bool {
+    d.area >= 150.sqft
+}
+",
+        )
+        .unwrap();
+
+        std::fs::write(
+            root.join("state/housing.law"),
+            r#"
+import "fair_housing" as fed;
+authority Statute(State) non_derogable;
+domain Housing;
+
+rule state_adu_max_fee(d: fed::Dwelling) -> Money<USD> {
+    if d.area < 750.sqft { $0.00 } else { $2_000.00 }
+}
+"#,
+        )
+        .unwrap();
+
+        // Notice: diamond import (`fair_housing` imported by both state and local)
+        // AND local declares its own authority tier without leaking from state/federal.
+        std::fs::write(
+            root.join("local/ordinance.law.md"),
+            r#"# Bay City ADU Ordinance
+
+```juris
+import "fair_housing" as fed;
+import "state_code" as state;
+
+authority Local(BayCity);
+domain Zoning;
+
+rule local_adu_eligible(d: fed::Dwelling) -> Bool {
+    fed::federal_minimum_area(d) && state::state_adu_max_fee(d) <= $2_000.00
+}
+```
+"#,
+        )
+        .unwrap();
+
+        let ws = load_and_check_path(&root).expect("package directory should load and check");
+        assert_eq!(
+            ws.program.package.as_ref().unwrap().name,
+            "demo-housing-pkg"
+        );
+        assert_eq!(ws.program.modules.len(), 3);
+        assert_eq!(ws.program.rules.len(), 3);
+
+        // Verify per-module authority isolation
+        let fed_rule = ws
+            .program
+            .rules
+            .iter()
+            .find(|r| r.name == "federal_minimum_area")
+            .unwrap();
+        let local_rule = ws
+            .program
+            .rules
+            .iter()
+            .find(|r| r.name == "local_adu_eligible")
+            .unwrap();
+        assert!(fed_rule.non_derogable);
+        assert!(!local_rule.non_derogable);
+        assert_eq!(local_rule.domain, "Zoning");
+
+        let graph = StatuteGraph::from_program(&ws.program);
+        assert_eq!(graph.modules.len(), 3);
+        assert_eq!(graph.import_edges.len(), 3);
+        assert!(graph.render_mermaid().contains("flowchart TD"));
+        assert!(graph.render_dot().contains("digraph juris_statutes"));
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn rejects_cross_file_non_derogable_override_and_import_cycles() {
+        let root = make_temp_dir("multifile_err");
+
+        // Case 1: Cross-file non-derogable override violation
+        std::fs::write(
+            root.join("state.law"),
+            r"
+authority Statute(State) non_derogable;
+rule tenant_shield(x: Bool) -> Bool { true }
+",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("lease.law"),
+            r#"
+import "./state.law" as st;
+authority Contract;
+rule sneaky_waiver(x: Bool) -> Bool overrides st::tenant_shield { false }
+"#,
+        )
+        .unwrap();
+
+        let err = load_and_check_path(&root.join("lease.law"))
+            .expect_err("Contract in separate file must not override non_derogable State Statute");
+        let rendered = err.render();
+        assert!(rendered.contains("E0302"), "got: {rendered}");
+        assert!(rendered.contains("lease.law"), "got: {rendered}");
+
+        // Case 2: Import cycle detection
+        std::fs::write(root.join("a.law"), "import \"./b.law\";\n").unwrap();
+        std::fs::write(root.join("b.law"), "import \"./a.law\";\n").unwrap();
+        let cycle_err =
+            load_and_check_path(&root.join("a.law")).expect_err("cyclic import must fail cleanly");
+        assert!(matches!(cycle_err, LoadError::ImportCycle { .. }));
+        assert!(cycle_err.render().contains("cyclic import detected"));
+
+        // Case 3: Missing symbol on alias
+        std::fs::write(
+            root.join("bad_alias.law"),
+            r#"
+import "./state.law" as st;
+rule broken(x: Bool) -> Bool { st::nonexistent_rule(x) }
+"#,
+        )
+        .unwrap();
+        let alias_err = load_and_check_path(&root.join("bad_alias.law"))
+            .expect_err("unknown exported symbol on alias must fail");
+        assert!(alias_err.render().contains("E0605"));
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

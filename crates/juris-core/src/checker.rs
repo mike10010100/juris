@@ -1,8 +1,9 @@
 use crate::bitemporal::is_retroactive;
 use crate::ir::{
     CheckedDeontic, CheckedProgram, CheckedRepeal, CheckedRule, DiscretionarySite, EffectSummary,
-    EnumInfo, StructInfo,
+    EnumInfo, ModuleSummary, StructInfo,
 };
+use crate::manifest::PackageSummary;
 use crate::types::Ty;
 use juris_syntax::ast::{
     AuthorityTier, BinaryOp, Block, EffectSpec, EnumDecl, EvidenceStandard, Expr, ExprKind, Item,
@@ -13,6 +14,21 @@ use juris_syntax::span::Span;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use thiserror::Error;
+
+/// Input unit representing a single parsed module participating in multi-file checking.
+#[derive(Debug, Clone)]
+pub struct ModuleCheckInput {
+    /// Display source file path.
+    pub path: String,
+    /// Optional canonical filesystem path for identity comparison across packages.
+    pub canonical_path: Option<String>,
+    /// Optional enclosing `juris.toml` package name.
+    pub package: Option<String>,
+    /// Resolved direct imports (`(resolved_module_path, optional_alias)`).
+    pub imports: Vec<(String, Option<String>)>,
+    /// Parsed (and alias-canonicalized) AST for this module.
+    pub program: Program,
+}
 
 /// Static diagnostic produced by [`check_program`].
 #[derive(Debug, Error, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -41,16 +57,43 @@ impl CheckDiagnostic {
         self.span
             .render_snippet(source, &format!("[{}] {}", self.code, self.message))
     }
+
+    /// Render this diagnostic using a multi-file source map keyed by `span.file`.
+    pub fn render_with_sources(&self, sources: &BTreeMap<String, String>) -> String {
+        let src = sources.get(&self.span.file).map_or("", String::as_str);
+        self.render(src)
+    }
 }
 
-/// Type-check, effect-check, evidence-check, and authority-check a parsed [`Program`].
+/// Type-check, effect-check, evidence-check, and authority-check a single parsed [`Program`].
 pub fn check_program(program: &Program) -> Result<CheckedProgram, Vec<CheckDiagnostic>> {
-    let mut checker = Checker::new(program);
+    let unit = ModuleCheckInput {
+        path: program.source_name.clone(),
+        canonical_path: None,
+        package: None,
+        imports: Vec::new(),
+        program: program.clone(),
+    };
+    check_program_units(&program.source_name, program.is_literate, None, &[unit])
+}
+
+/// Type-check, effect-check, evidence-check, and authority-check a topologically ordered
+/// multi-file module graph while preserving per-file `authority` and `domain` isolation.
+pub fn check_program_units(
+    root_name: &str,
+    root_is_literate: bool,
+    package: Option<PackageSummary>,
+    units: &[ModuleCheckInput],
+) -> Result<CheckedProgram, Vec<CheckDiagnostic>> {
+    let mut checker = Checker::new(root_name, root_is_literate, package, units);
     checker.run()
 }
 
 struct Checker<'a> {
-    program: &'a Program,
+    root_name: &'a str,
+    root_is_literate: bool,
+    package: Option<PackageSummary>,
+    units: &'a [ModuleCheckInput],
     diagnostics: Vec<CheckDiagnostic>,
     structs: BTreeMap<String, StructInfo>,
     enums: BTreeMap<String, EnumInfo>,
@@ -64,9 +107,17 @@ struct Checker<'a> {
 }
 
 impl<'a> Checker<'a> {
-    const fn new(program: &'a Program) -> Self {
+    const fn new(
+        root_name: &'a str,
+        root_is_literate: bool,
+        package: Option<PackageSummary>,
+        units: &'a [ModuleCheckInput],
+    ) -> Self {
         Self {
-            program,
+            root_name,
+            root_is_literate,
+            package,
+            units,
             diagnostics: Vec::new(),
             structs: BTreeMap::new(),
             enums: BTreeMap::new(),
@@ -85,41 +136,82 @@ impl<'a> Checker<'a> {
     }
 
     fn run(&mut self) -> Result<CheckedProgram, Vec<CheckDiagnostic>> {
-        // Pass 1: Collect nominal types, adjudicators, parties, and contextual authority/domain
-        let mut active_authority = (AuthorityTier::StatuteFederal, false);
-        let mut active_domain = "General".to_string();
-
-        for item in &self.program.items {
-            match item {
-                Item::Struct(s) => {
-                    self.structs.insert(
-                        s.name.clone(),
-                        StructInfo {
-                            name: s.name.clone(),
-                            fields: Vec::new(),
-                            decl: s.clone(),
-                        },
-                    );
-                }
-                Item::Enum(e) => {
-                    self.enums.insert(
-                        e.name.clone(),
-                        EnumInfo {
-                            name: e.name.clone(),
-                            variants: Vec::new(),
-                            decl: e.clone(),
-                        },
-                    );
-                }
-                Item::Adjudicator(a) => {
-                    self.adjudicators.insert(a.name.clone());
-                }
-                Item::Party(p) => {
-                    for name in &p.names {
-                        self.parties.insert(name.clone());
+        // Pass 1: Collect nominal types, adjudicators, and parties across all modules
+        for unit in self.units {
+            for item in &unit.program.items {
+                match item {
+                    Item::Struct(s) => {
+                        if let Some(existing) = self.structs.get(&s.name) {
+                            let same_fields = existing.decl.fields.len() == s.fields.len()
+                                && existing
+                                    .decl
+                                    .fields
+                                    .iter()
+                                    .zip(&s.fields)
+                                    .all(|(a, b)| a.name == b.name);
+                            if existing.source_file != unit.path && !same_fields {
+                                self.err(
+                                    "E0109",
+                                    format!(
+                                        "conflicting duplicate struct `{}` (already defined in `{}`)",
+                                        s.name, existing.source_file
+                                    ),
+                                    s.span.clone(),
+                                );
+                                continue;
+                            }
+                        }
+                        self.structs.insert(
+                            s.name.clone(),
+                            StructInfo {
+                                name: s.name.clone(),
+                                source_file: unit.path.clone(),
+                                fields: Vec::new(),
+                                decl: s.clone(),
+                            },
+                        );
                     }
+                    Item::Enum(e) => {
+                        if let Some(existing) = self.enums.get(&e.name) {
+                            let same_variants = existing.decl.variants.len() == e.variants.len()
+                                && existing
+                                    .decl
+                                    .variants
+                                    .iter()
+                                    .zip(&e.variants)
+                                    .all(|(a, b)| a.name == b.name);
+                            if existing.source_file != unit.path && !same_variants {
+                                self.err(
+                                    "E0109",
+                                    format!(
+                                        "conflicting duplicate enum `{}` (already defined in `{}`)",
+                                        e.name, existing.source_file
+                                    ),
+                                    e.span.clone(),
+                                );
+                                continue;
+                            }
+                        }
+                        self.enums.insert(
+                            e.name.clone(),
+                            EnumInfo {
+                                name: e.name.clone(),
+                                source_file: unit.path.clone(),
+                                variants: Vec::new(),
+                                decl: e.clone(),
+                            },
+                        );
+                    }
+                    Item::Adjudicator(a) => {
+                        self.adjudicators.insert(a.name.clone());
+                    }
+                    Item::Party(p) => {
+                        for name in &p.names {
+                            self.parties.insert(name.clone());
+                        }
+                    }
+                    _ => {}
                 }
-                _ => {}
             }
         }
 
@@ -148,101 +240,111 @@ impl<'a> Checker<'a> {
             }
         }
 
-        // Pass 2: Collect rule signatures, repeals, deontics, verifies, tests with active authority/domain
-        for item in &self.program.items {
-            match item {
-                Item::Authority(a) => {
-                    active_authority = (a.tier.clone(), a.non_derogable);
-                }
-                Item::Domain(d) => {
-                    active_domain.clone_from(&d.domain);
-                }
-                Item::Rule(r) => {
-                    let r = r.as_ref();
-                    let (authority, non_derogable) = r
-                        .authority
-                        .clone()
-                        .unwrap_or_else(|| active_authority.clone());
-                    let domain = r.domain.clone().unwrap_or_else(|| active_domain.clone());
-                    let param_types: Vec<(String, Ty)> = r
-                        .params
-                        .iter()
-                        .map(|p| (p.name.clone(), self.resolve_type(&p.ty)))
-                        .collect();
-                    let return_type = self.resolve_type(&r.return_type);
-                    self.validate_temporal(&r.temporal, &r.name, &r.span);
+        // Pass 2: Collect rule signatures, repeals, deontics, verifies, tests per module.
+        // Crucially, `authority` and `domain` directives are scoped to each module so one
+        // imported file's authority tier can never leak into another file.
+        for unit in self.units {
+            let mut active_authority = (AuthorityTier::StatuteFederal, false);
+            let mut active_domain = "General".to_string();
 
-                    let mut effects = EffectSummary {
-                        is_fixpoint: r.is_fixpoint,
-                        ..Default::default()
-                    };
-                    for eff in &r.declared_effects {
-                        match eff {
-                            EffectSpec::Discretionary(adjs) => {
-                                for a in adjs {
-                                    effects.discretionary_adjudicators.insert(a.clone());
-                                    self.adjudicators.insert(a.clone());
-                                }
-                            }
-                            EffectSpec::Deontic => effects.has_deontic = true,
-                        }
+            for item in &unit.program.items {
+                match item {
+                    Item::Authority(a) => {
+                        active_authority = (a.tier.clone(), a.non_derogable);
                     }
+                    Item::Domain(d) => {
+                        active_domain.clone_from(&d.domain);
+                    }
+                    Item::Rule(r) => {
+                        let r = r.as_ref();
+                        let (authority, non_derogable) = r
+                            .authority
+                            .clone()
+                            .unwrap_or_else(|| active_authority.clone());
+                        let domain = r.domain.clone().unwrap_or_else(|| active_domain.clone());
+                        let param_types: Vec<(String, Ty)> = r
+                            .params
+                            .iter()
+                            .map(|p| (p.name.clone(), self.resolve_type(&p.ty)))
+                            .collect();
+                        let return_type = self.resolve_type(&r.return_type);
+                        self.validate_temporal(&r.temporal, &r.name, &r.span);
 
-                    self.rules.push(CheckedRule {
-                        name: r.name.clone(),
-                        param_types,
-                        return_type,
-                        authority,
-                        non_derogable,
-                        domain,
-                        temporal: r.temporal.clone(),
-                        is_retroactive: is_retroactive(&r.temporal),
-                        inferred_effects: effects,
-                        discretionary_sites: Vec::new(),
-                        decl: r.clone(),
-                    });
+                        let mut effects = EffectSummary {
+                            is_fixpoint: r.is_fixpoint,
+                            ..Default::default()
+                        };
+                        for eff in &r.declared_effects {
+                            match eff {
+                                EffectSpec::Discretionary(adjs) => {
+                                    for a in adjs {
+                                        effects.discretionary_adjudicators.insert(a.clone());
+                                        self.adjudicators.insert(a.clone());
+                                    }
+                                }
+                                EffectSpec::Deontic => effects.has_deontic = true,
+                            }
+                        }
+
+                        self.rules.push(CheckedRule {
+                            name: r.name.clone(),
+                            source_file: unit.path.clone(),
+                            param_types,
+                            return_type,
+                            authority,
+                            non_derogable,
+                            domain,
+                            temporal: r.temporal.clone(),
+                            is_retroactive: is_retroactive(&r.temporal),
+                            inferred_effects: effects,
+                            discretionary_sites: Vec::new(),
+                            decl: r.clone(),
+                        });
+                    }
+                    Item::Repeal(rep) => {
+                        let (authority, non_derogable) = rep
+                            .authority
+                            .clone()
+                            .unwrap_or_else(|| active_authority.clone());
+                        self.validate_temporal(&rep.temporal, &rep.target, &rep.span);
+                        self.repeals.push(CheckedRepeal {
+                            target: rep.target.clone(),
+                            source_file: unit.path.clone(),
+                            authority,
+                            non_derogable,
+                            temporal: rep.temporal.clone(),
+                            is_retroactive: is_retroactive(&rep.temporal),
+                            decl: rep.clone(),
+                        });
+                    }
+                    Item::Deontic(d) => {
+                        let (authority, non_derogable) = d
+                            .authority
+                            .clone()
+                            .unwrap_or_else(|| active_authority.clone());
+                        let domain = d.domain.clone().unwrap_or_else(|| active_domain.clone());
+                        let param_types: Vec<(String, Ty)> = d
+                            .params
+                            .iter()
+                            .map(|p| (p.name.clone(), self.resolve_type(&p.ty)))
+                            .collect();
+                        self.validate_temporal(&d.temporal, &d.name, &d.span);
+                        self.deontics.push(CheckedDeontic {
+                            name: d.name.clone(),
+                            source_file: unit.path.clone(),
+                            param_types,
+                            authority,
+                            non_derogable,
+                            domain,
+                            temporal: d.temporal.clone(),
+                            is_retroactive: is_retroactive(&d.temporal),
+                            decl: d.clone(),
+                        });
+                    }
+                    Item::Verify(v) => self.verifies.push(v.clone()),
+                    Item::Test(t) => self.tests.push(t.clone()),
+                    _ => {}
                 }
-                Item::Repeal(rep) => {
-                    let (authority, non_derogable) = rep
-                        .authority
-                        .clone()
-                        .unwrap_or_else(|| active_authority.clone());
-                    self.validate_temporal(&rep.temporal, &rep.target, &rep.span);
-                    self.repeals.push(CheckedRepeal {
-                        target: rep.target.clone(),
-                        authority,
-                        non_derogable,
-                        temporal: rep.temporal.clone(),
-                        is_retroactive: is_retroactive(&rep.temporal),
-                        decl: rep.clone(),
-                    });
-                }
-                Item::Deontic(d) => {
-                    let (authority, non_derogable) = d
-                        .authority
-                        .clone()
-                        .unwrap_or_else(|| active_authority.clone());
-                    let domain = d.domain.clone().unwrap_or_else(|| active_domain.clone());
-                    let param_types: Vec<(String, Ty)> = d
-                        .params
-                        .iter()
-                        .map(|p| (p.name.clone(), self.resolve_type(&p.ty)))
-                        .collect();
-                    self.validate_temporal(&d.temporal, &d.name, &d.span);
-                    self.deontics.push(CheckedDeontic {
-                        name: d.name.clone(),
-                        param_types,
-                        authority,
-                        non_derogable,
-                        domain,
-                        temporal: d.temporal.clone(),
-                        is_retroactive: is_retroactive(&d.temporal),
-                        decl: d.clone(),
-                    });
-                }
-                Item::Verify(v) => self.verifies.push(v.clone()),
-                Item::Test(t) => self.tests.push(t.clone()),
-                _ => {}
             }
         }
 
@@ -261,9 +363,12 @@ impl<'a> Checker<'a> {
         self.check_verifies_and_tests();
 
         if self.diagnostics.is_empty() {
+            let modules = self.build_module_summaries();
             Ok(CheckedProgram {
-                source_name: self.program.source_name.clone(),
-                is_literate: self.program.is_literate,
+                source_name: self.root_name.to_string(),
+                is_literate: self.root_is_literate,
+                package: self.package.clone(),
+                modules,
                 structs: self.structs.clone(),
                 enums: self.enums.clone(),
                 adjudicators: self.adjudicators.clone(),
@@ -277,6 +382,42 @@ impl<'a> Checker<'a> {
         } else {
             Err(self.diagnostics.clone())
         }
+    }
+
+    fn build_module_summaries(&self) -> Vec<ModuleSummary> {
+        self.units
+            .iter()
+            .map(|unit| {
+                let mut tiers: BTreeSet<String> = BTreeSet::new();
+                let mut rule_count = 0usize;
+                let mut discretionary_count = 0usize;
+                for r in &self.rules {
+                    if r.source_file == unit.path {
+                        rule_count += 1;
+                        tiers.insert(r.authority.to_string());
+                        discretionary_count += r.discretionary_sites.len();
+                    }
+                }
+                let mut deontic_count = 0usize;
+                for d in &self.deontics {
+                    if d.source_file == unit.path {
+                        deontic_count += 1;
+                        tiers.insert(d.authority.to_string());
+                    }
+                }
+                ModuleSummary {
+                    path: unit.path.clone(),
+                    canonical_path: unit.canonical_path.clone(),
+                    package: unit.package.clone(),
+                    is_literate: unit.program.is_literate,
+                    imports: unit.imports.clone(),
+                    authority_tiers: tiers.into_iter().collect(),
+                    rule_count,
+                    deontic_count,
+                    discretionary_count,
+                }
+            })
+            .collect()
     }
 
     fn validate_temporal(&mut self, t: &TemporalSpec, name: &str, span: &Span) {
@@ -918,6 +1059,7 @@ impl<'a> Checker<'a> {
 
                 sites.push(DiscretionarySite {
                     rule_name: rule_name.to_string(),
+                    source_file: expr.span.file.clone(),
                     citation: d.citation.clone(),
                     adjudicator: d.adjudicator.clone(),
                     return_type: ret_ty.to_string(),

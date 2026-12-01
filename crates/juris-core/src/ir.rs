@@ -1,3 +1,4 @@
+use crate::manifest::PackageSummary;
 use crate::types::Ty;
 use juris_syntax::ast::{
     AuthorityTier, DeonticDecl, EnumDecl, RepealDecl, RuleDecl, StructDecl, TemporalSpec, TestDecl,
@@ -7,13 +8,43 @@ use juris_syntax::span::Span;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
-/// Unified checked Core IR for a compiled `juris` program.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct CheckedProgram {
-    /// Original source filename.
-    pub source_name: String,
+/// Provenance summary of one source module participating in a [`CheckedProgram`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModuleSummary {
+    /// Display source file path (relative to package root when possible).
+    pub path: String,
+    /// Optional canonical filesystem path used for cross-package module identity comparison.
+    #[serde(default)]
+    pub canonical_path: Option<String>,
+    /// Optional enclosing `juris.toml` package name.
+    pub package: Option<String>,
     /// `true` when compiled from a `.law.md` literate file.
     pub is_literate: bool,
+    /// Resolved direct imports from this module (`(resolved_module_path, optional_alias)`).
+    pub imports: Vec<(String, Option<String>)>,
+    /// Distinct authority tiers active across declarations in this module.
+    pub authority_tiers: Vec<String>,
+    /// Number of rules declared in this module.
+    pub rule_count: usize,
+    /// Number of deontic blocks declared in this module.
+    pub deontic_count: usize,
+    /// Number of `discretionary` sites declared in this module.
+    pub discretionary_count: usize,
+}
+
+/// Unified checked Core IR for a single-file or multi-file `juris` program.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CheckedProgram {
+    /// Root source filename or package display name.
+    pub source_name: String,
+    /// `true` when compiled from a `.law.md` literate entry file.
+    pub is_literate: bool,
+    /// Optional `juris.toml` package metadata when loaded from a legal package.
+    #[serde(default)]
+    pub package: Option<PackageSummary>,
+    /// Ordered participating source modules in topological dependency order.
+    #[serde(default)]
+    pub modules: Vec<ModuleSummary>,
     /// Resolved struct declarations keyed by name.
     pub structs: BTreeMap<String, StructInfo>,
     /// Resolved enum declarations keyed by name.
@@ -39,6 +70,9 @@ pub struct CheckedProgram {
 pub struct StructInfo {
     /// Struct name.
     pub name: String,
+    /// Source file that declared this struct.
+    #[serde(default)]
+    pub source_file: String,
     /// Resolved `(field_name, field_type)` pairs.
     pub fields: Vec<(String, Ty)>,
     /// Original syntax declaration.
@@ -50,6 +84,9 @@ pub struct StructInfo {
 pub struct EnumInfo {
     /// Enum name.
     pub name: String,
+    /// Source file that declared this enum.
+    #[serde(default)]
+    pub source_file: String,
     /// Resolved `(variant_name, optional_payload_type)` pairs.
     pub variants: Vec<(String, Option<Ty>)>,
     /// Original syntax declaration.
@@ -79,6 +116,9 @@ impl EffectSummary {
 pub struct DiscretionarySite {
     /// Enclosing rule name.
     pub rule_name: String,
+    /// Source file where this discretionary boundary was written.
+    #[serde(default)]
+    pub source_file: String,
     /// Statutory or contractual citation.
     pub citation: String,
     /// Owning adjudicator (`TaxCourt`, `ZoningBoard`, `Jury`, etc.).
@@ -102,6 +142,9 @@ pub struct DiscretionarySite {
 pub struct CheckedRule {
     /// Rule name.
     pub name: String,
+    /// Source file that declared this rule.
+    #[serde(default)]
+    pub source_file: String,
     /// Resolved `(param_name, param_type)` pairs.
     pub param_types: Vec<(String, Ty)>,
     /// Resolved return type.
@@ -129,6 +172,9 @@ pub struct CheckedRule {
 pub struct CheckedRepeal {
     /// Target rule name being repealed.
     pub target: String,
+    /// Source file that declared this repeal.
+    #[serde(default)]
+    pub source_file: String,
     /// Authority tier enacting the repeal.
     pub authority: AuthorityTier,
     /// Whether the repeal itself is marked `non_derogable`.
@@ -146,6 +192,9 @@ pub struct CheckedRepeal {
 pub struct CheckedDeontic {
     /// Contract or floor identifier.
     pub name: String,
+    /// Source file that declared this deontic block.
+    #[serde(default)]
+    pub source_file: String,
     /// Resolved `(param_name, param_type)` pairs.
     pub param_types: Vec<(String, Ty)>,
     /// Governing authority tier.

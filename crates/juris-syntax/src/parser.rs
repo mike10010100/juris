@@ -2,9 +2,9 @@ use crate::ast::{
     ActionPattern, AdjudicatorDecl, Attribute, AuthorityDecl, AuthorityTier, BinaryOp, Block,
     BreachHandler, BurdenSpec, DateValue, DeadlineSpec, DeonticClause, DeonticDecl,
     DiscretionaryExpr, DomainDecl, DurationUnit, EffectSpec, EnumDecl, EnumVariant,
-    EvidenceStandard, Expr, ExprKind, FieldDef, FixpointSpec, Item, MatchArm, NormKind, Param,
-    PartyDecl, Pattern, PhysicalUnit, QuantVar, RepealDecl, RuleDecl, SafeHarbor, Stmt, StructDecl,
-    TemporalSpec, TestDecl, TypeExpr, UnaryOp, VerifyDecl, VerifyKind,
+    EvidenceStandard, Expr, ExprKind, FieldDef, FixpointSpec, ImportDecl, Item, MatchArm, NormKind,
+    Param, PartyDecl, Pattern, PhysicalUnit, QuantVar, RepealDecl, RuleDecl, SafeHarbor, Stmt,
+    StructDecl, TemporalSpec, TestDecl, TypeExpr, UnaryOp, VerifyDecl, VerifyKind,
 };
 use crate::span::Span;
 use crate::token::{Token, TokenKind};
@@ -236,6 +236,7 @@ impl Parser {
 
     fn parse_item(&mut self, attrs: &[Attribute]) -> Result<Item, ParseError> {
         match self.peek_kind() {
+            TokenKind::Import => self.parse_import_decl().map(Item::Import),
             TokenKind::Authority => self.parse_authority_decl().map(Item::Authority),
             TokenKind::Domain => self.parse_domain_decl().map(Item::Domain),
             TokenKind::Adjudicator => self.parse_adjudicator_decl().map(Item::Adjudicator),
@@ -254,6 +255,35 @@ impl Parser {
                 span: self.peek().span.clone(),
             }),
         }
+    }
+
+    fn parse_import_decl(&mut self) -> Result<ImportDecl, ParseError> {
+        let start = self.expect(&TokenKind::Import, "'import'")?.span;
+        let (path, _) = self.expect_string("import path")?;
+        let alias = if self.eat(&TokenKind::As) {
+            let (a, _) = self.expect_ident("import alias")?;
+            Some(a)
+        } else {
+            None
+        };
+        let end = self.expect(&TokenKind::Semi, "';'")?.span;
+        Ok(ImportDecl {
+            path,
+            alias,
+            span: start.merge(&end),
+        })
+    }
+
+    fn parse_qualified_ident(&mut self, label: &str) -> Result<(String, Span), ParseError> {
+        let (mut name, start) = self.expect_ident(label)?;
+        let mut end = start.clone();
+        while self.eat(&TokenKind::ColonColon) {
+            let (seg, seg_span) = self.expect_ident(label)?;
+            name.push_str("::");
+            name.push_str(&seg);
+            end = seg_span;
+        }
+        Ok((name, start.merge(&end)))
     }
 
     fn parse_authority_tier(&mut self) -> Result<(AuthorityTier, bool, Span), ParseError> {
@@ -560,12 +590,12 @@ impl Parser {
                 }
                 TokenKind::Overrides => {
                     self.bump();
-                    let (target, _) = self.expect_ident("overridden rule name")?;
+                    let (target, _) = self.parse_qualified_ident("overridden rule name")?;
                     overrides = Some(target);
                 }
                 TokenKind::Amends => {
                     self.bump();
-                    let (target, _) = self.expect_ident("amended rule name")?;
+                    let (target, _) = self.parse_qualified_ident("amended rule name")?;
                     amends = Some(target);
                 }
                 TokenKind::GrandfatherIf => {
@@ -673,7 +703,7 @@ impl Parser {
 
     fn parse_repeal_decl(&mut self, attrs: &[Attribute]) -> Result<RepealDecl, ParseError> {
         let start = self.expect(&TokenKind::Repeals, "'repeals'")?.span;
-        let (target, _) = self.expect_ident("repealed rule name")?;
+        let (target, _) = self.parse_qualified_ident("repealed rule name")?;
         let mut temporal = TemporalSpec::default();
         let mut grandfather_if = None;
         let mut authority = None;
@@ -991,7 +1021,7 @@ impl Parser {
             }
             TokenKind::DeonticConsistent => {
                 self.bump();
-                let (target, _) = self.expect_ident("deontic contract name")?;
+                let (target, _) = self.parse_qualified_ident("deontic contract name")?;
                 self.eat(&TokenKind::Semi);
                 VerifyKind::DeonticConsistent { target }
             }
@@ -1140,7 +1170,17 @@ impl Parser {
                 let end = self.expect(&TokenKind::Gt, "'>'")?.span;
                 Ok(TypeExpr::Map(Box::new(k), Box::new(v), start.merge(&end)))
             }
-            _ => Ok(TypeExpr::Named(name, start)),
+            _ => {
+                let mut full_name = name;
+                let mut end = start.clone();
+                while self.eat(&TokenKind::ColonColon) {
+                    let (seg, seg_span) = self.expect_ident("qualified type name")?;
+                    full_name.push_str("::");
+                    full_name.push_str(&seg);
+                    end = seg_span;
+                }
+                Ok(TypeExpr::Named(full_name, start.merge(&end)))
+            }
         }
     }
 
@@ -1591,10 +1631,40 @@ impl Parser {
                         segs.push(seg);
                         end = s;
                     }
-                    Ok(Expr {
-                        kind: ExprKind::Path(segs),
-                        span: tok.span.merge(&end),
-                    })
+                    let last_is_type = segs
+                        .last()
+                        .and_then(|s| s.chars().next())
+                        .is_some_and(|c| c.is_ascii_uppercase());
+                    if allow_struct
+                        && last_is_type
+                        && self.check(&TokenKind::LBrace)
+                        && self.looks_like_struct_lit()
+                    {
+                        self.bump(); // '{'
+                        let mut fields = Vec::new();
+                        while !self.check(&TokenKind::RBrace) && !self.check(&TokenKind::Eof) {
+                            let (fname, _) = self.expect_ident("struct field name")?;
+                            self.expect(&TokenKind::Colon, "':'")?;
+                            let fval = self.parse_expr()?;
+                            fields.push((fname, fval));
+                            if !self.eat(&TokenKind::Comma) {
+                                break;
+                            }
+                        }
+                        let close_end = self.expect(&TokenKind::RBrace, "'}'")?.span;
+                        Ok(Expr {
+                            kind: ExprKind::StructLit {
+                                name: segs.join("::"),
+                                fields,
+                            },
+                            span: tok.span.merge(&close_end),
+                        })
+                    } else {
+                        Ok(Expr {
+                            kind: ExprKind::Path(segs),
+                            span: tok.span.merge(&end),
+                        })
+                    }
                 } else if allow_struct
                     && first.chars().next().is_some_and(|c| c.is_ascii_uppercase())
                     && self.check(&TokenKind::LBrace)

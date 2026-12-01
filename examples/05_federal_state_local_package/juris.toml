@@ -1,0 +1,14 @@
+[package]
+name = "bay-city-housing-code"
+version = "1.0.0"
+jurisdiction = "US-CA-BayCity"
+description = "Four-tier multi-file statutory package linking Federal Fair Housing Act, State Housing Code, Bay City ADU Zoning Ordinance, and Residential Lease Contracts."
+entries = [
+    "local/municipal_zoning.law.md",
+    "contracts/residential_lease.law",
+]
+
+[modules]
+fair_housing = "federal/fair_housing.law.md"
+state_housing = "state/housing_code.law.md"
+bay_city_zoning = "local/municipal_zoning.law.md"
