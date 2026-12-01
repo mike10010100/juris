@@ -42,6 +42,8 @@
 
 /// Abductive what-if solver synthesizing missing facts to achieve target legal outcomes.
 pub mod abduce;
+/// Bounded symbolic SMT model checker for event-driven deontic state machines.
+pub mod deontic_smt;
 /// Z3-backed legislative bill impact analysis (`juris diff`) across codebases or bitemporal snapshots.
 pub mod diff;
 /// SMT-LIB2 formula emitter for `juris` Core IR expressions and bounded discretionary blocks.
@@ -52,6 +54,10 @@ pub mod solver;
 pub mod verify;
 
 pub use abduce::{AbductionResult, abduce_rule};
+pub use deontic_smt::{
+    DeonticModelCheckReport, DeonticViolationKind, SymbolicDeonticFinding, SymbolicTraceStep,
+    verify_deontic_smt,
+};
 pub use diff::{
     AuditDelta, DiffOptions, DiffWitness, DirectionalImpact, DiscretionaryExposureDelta,
     LegislativeDiffReport, RuleDiffResult, SemanticDiffStatus, StructuralDelta, VerifyDelta,
@@ -338,5 +344,170 @@ rule rebate_2024_expansion(income: Money<USD>) -> Money<USD>
         assert_eq!(r.direction, Some(DirectionalImpact::StrictlyNonDecreasing));
         assert!(r.positive_witness.is_some());
         assert!(r.negative_witness.is_none());
+    }
+
+    #[test]
+    fn z3_symbolic_deontic_model_checker_proves_clean_and_catches_catch22_floor_and_negative_fee() {
+        // 1. Clean residential lease with state floor -> PROVED with compliant trace!
+        let clean_src = r#"
+authority Statute(State) non_derogable;
+party Landlord, Tenant;
+deontic state_floor() {
+    prohibition no_lockout:
+        bearer Landlord
+        must_not LockoutTenant
+        on_breach => remedy StatutoryDamages($5_000.00)
+}
+
+authority Contract;
+deontic good_lease(tenant: Party, landlord: Party, rent: Money<USD>) {
+    obligation pay_rent:
+        bearer tenant
+        beneficiary landlord
+        must Pay(rent) within 5.days of MonthStart
+        on_breach => {
+            obligation late_fee:
+                bearer tenant
+                beneficiary landlord
+                must Pay(min(rent * 5%, $75.00)) within 10.days of Breach
+                on_breach => permission notice: bearer landlord may ServeNotice
+        }
+}
+verify "Good lease is symbolically consistent" {
+    deontic_consistent good_lease
+}
+"#;
+        let clean_prog = check_program(&parse_source(clean_src, "clean.law").unwrap()).unwrap();
+        let clean_mc = verify_deontic_smt(&clean_prog, "good_lease").unwrap();
+        assert!(
+            clean_mc.proved,
+            "clean lease should be proved: {:?}",
+            clean_mc.findings
+        );
+        assert!(clean_mc.compliant_trace.is_some());
+        let clean_rep = verify_program(&clean_prog);
+        assert!(clean_rep.all_passed());
+
+        // 2. Reachable Catch-22 deadlock: breaching obligation A activates a prohibition blocking obligation B!
+        let catch22_src = r#"
+authority Contract;
+party Tenant, Landlord;
+deontic catch22_lease(tenant: Party, landlord: Party) {
+    obligation pay_rent:
+        bearer tenant
+        must Pay within 5.days of MonthStart
+        on_breach => prohibition freeze_entry:
+            bearer tenant
+            must_not ReturnKeys
+
+    obligation return_keys:
+        bearer tenant
+        must ReturnKeys within 10.days of MoveOut
+}
+"#;
+        let c22_prog = check_program(&parse_source(catch22_src, "catch22.law").unwrap()).unwrap();
+        let c22_mc = verify_deontic_smt(&c22_prog, "catch22_lease").unwrap();
+        assert!(!c22_mc.proved);
+        assert!(
+            c22_mc
+                .findings
+                .iter()
+                .any(|f| f.kind == DeonticViolationKind::ReachableCatch22 && !f.trace.is_empty()),
+            "should find ReachableCatch22 with event trace: {:?}",
+            c22_mc.findings
+        );
+
+        // 3. Deep nested `on_breach => on_breach` statutory floor violation!
+        let deep_floor_src = r#"
+authority Statute(State) non_derogable;
+party Landlord, Tenant;
+deontic housing_floor() {
+    prohibition no_self_help_lockout:
+        bearer Landlord
+        must_not LockoutTenant
+        on_breach => remedy StatutoryDamages($5_000.00)
+}
+
+authority Contract;
+deontic sneaky_lease(tenant: Party, landlord: Party, rent: Money<USD>) {
+    obligation pay_rent:
+        bearer tenant
+        must Pay(rent) within 5.days of MonthStart
+        on_breach => {
+            obligation late_fee:
+                bearer tenant
+                must Pay($50.00) within 10.days of Breach
+                on_breach => permission illegal_lockout:
+                    bearer landlord
+                    may LockoutTenant
+        }
+}
+"#;
+        let df_prog = check_program(&parse_source(deep_floor_src, "deep.law").unwrap()).unwrap();
+        let df_mc = verify_deontic_smt(&df_prog, "sneaky_lease").unwrap();
+        assert!(!df_mc.proved);
+        assert!(
+            df_mc
+                .findings
+                .iter()
+                .any(|f| f.kind == DeonticViolationKind::ReachableFloorViolation
+                    && !f.trace.is_empty()),
+            "should catch deep contrary-to-duty floor violation with trace: {:?}",
+            df_mc.findings
+        );
+
+        // 4. Parametric negative required payment caught by Z3!
+        let neg_fee_src = r#"
+authority Contract;
+party Tenant;
+deontic buggy_fee_lease(tenant: Party, rent: Money<USD>) {
+    obligation pay_adjusted_fee:
+        bearer tenant
+        must Pay(rent * 5% - $150.00) within 5.days of MonthStart
+}
+"#;
+        let nf_prog = check_program(&parse_source(neg_fee_src, "neg_fee.law").unwrap()).unwrap();
+        let nf_mc = verify_deontic_smt(&nf_prog, "buggy_fee_lease").unwrap();
+        assert!(!nf_mc.proved);
+        assert!(
+            nf_mc.findings.iter().any(|f| f.kind
+                == DeonticViolationKind::ImpossibleParameterBounds
+                && f.parameters.contains_key("rent")),
+            "should catch negative payment for small rent: {:?}",
+            nf_mc.findings
+        );
+    }
+
+    #[test]
+    fn z3_verifies_widened_smt_builtins_rounding_dates_and_presumed() {
+        let src = r#"
+rule rounded_tax(x: Money<USD>) -> Money<USD> {
+    round_half_up(x)
+}
+
+rule floor_vs_ceil(x: Money<USD>) -> Bool {
+    floor_dollars(x) <= round_half_up(x) && round_half_up(x) <= ceil_dollars(x)
+}
+
+rule presumption_flip(rebutted: Bool) -> Bool {
+    presumed(false, rebuttable_by Plaintiff at ClearAndConvincing, rebutted)
+}
+
+verify "Floor <= RoundHalfUp <= Ceil for all positive dollars" {
+    forall x: Money<USD> in $0.00..=$100_000.00 {
+        floor_vs_ceil(x)
+    }
+}
+
+verify "Rebutted presumption equals rebuttal boolean when default is false" {
+    forall r: Bool {
+        presumption_flip(r) == r
+    }
+}
+"#;
+        let prog = check_program(&parse_source(src, "widened.law").unwrap()).unwrap();
+        let rep = verify_program(&prog);
+        assert!(rep.all_passed(), "widened SMT properties failed: {rep:?}");
+        assert_eq!(rep.proved, 2);
     }
 }

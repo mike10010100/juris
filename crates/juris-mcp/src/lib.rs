@@ -39,7 +39,7 @@ use juris_core::{CheckedProgram, StatuteGraph, audit_program, check_program, loa
 use juris_eval::{
     EvalOptions, EvalVal, OracleMap, TimelineEvent, Value, eval_rule_from_json, simulate_deontic,
 };
-use juris_lean::export_lean4;
+use juris_lean::{export_lean4, verify_lean4};
 use juris_smt::{DiffOptions, abduce_rule, diff_programs, verify_program};
 use juris_syntax::parse_source;
 use serde_json::{Value as JsonValue, json};
@@ -224,13 +224,14 @@ fn tool_schemas() -> JsonValue {
         },
         {
             "name": "juris_export_lean",
-            "description": "Export a checked .law, .law.md, or juris.toml legal package to Lean 4 code with explicit discretionary axioms and theorem obligations.",
+            "description": "Export a checked .law, .law.md, or juris.toml legal package to Lean 4.36+ code with explicit discretionary axioms and synthesized zero-sorry theorem proofs; optionally kernel-verify via local `lean`.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "path": { "type": "string" },
                     "source": { "type": "string" },
-                    "filename": { "type": "string" }
+                    "filename": { "type": "string" },
+                    "verify": { "type": "boolean", "description": "If true, run the local Lean 4 kernel to certify 0 errors and 0 sorry warnings" }
                 }
             }
         },
@@ -475,7 +476,16 @@ fn handle_tool_call(params: &JsonValue) -> Result<JsonValue, (i32, String)> {
         })(),
         "juris_export_lean" => load_checked(&args).map(|checked| {
             let lean_code = export_lean4(&checked);
-            json!({ "lean4": lean_code })
+            let do_verify = args
+                .get("verify")
+                .and_then(JsonValue::as_bool)
+                .unwrap_or(false);
+            if do_verify {
+                let kernel = verify_lean4(&lean_code);
+                json!({ "lean4": lean_code, "verification": kernel })
+            } else {
+                json!({ "lean4": lean_code })
+            }
         }),
         "juris_graph" => load_checked(&args).and_then(|checked| {
             let graph = StatuteGraph::from_program(&checked);

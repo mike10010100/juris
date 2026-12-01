@@ -1,0 +1,47 @@
+// Deliberately flawed contract demonstrating Z3 Symbolic Deontic Model Checking:
+// 1. Reachable Catch-22 deadlock via contrary-to-duty prohibition (`freeze_key_return` blocks `return_keys`)
+// 2. Deep `on_breach => on_breach` statutory floor violation (`illegal_lockout` violates `state_floor.no_lockout`)
+// 3. Parametric negative payment bug (`rent * 5% - $150.00 < $0.00` for small rents)
+
+authority Statute(State) non_derogable;
+domain Housing;
+
+party Landlord, Tenant;
+
+deontic state_floor() {
+    prohibition no_lockout:
+        bearer Landlord
+        must_not LockoutTenant
+        on_breach => remedy Injunction + StatutoryDamages($5_000.00)
+}
+
+authority Contract;
+
+deontic flawed_lease(tenant: Party, landlord: Party, rent: Money<USD>) {
+    obligation pay_rent:
+        bearer tenant
+        beneficiary landlord
+        must Pay(rent) within 5.days of MonthStart
+        on_breach => {
+            prohibition freeze_key_return:
+                bearer tenant
+                must_not ReturnKeys
+
+            obligation pay_buggy_late_fee:
+                bearer tenant
+                beneficiary landlord
+                must Pay(rent * 5% - $150.00) within 10.days of Breach
+                on_breach => permission illegal_lockout:
+                    bearer landlord
+                    may LockoutTenant
+        }
+
+    obligation return_keys:
+        bearer tenant
+        beneficiary landlord
+        must ReturnKeys within 10.days of MoveOut
+}
+
+verify "Flawed lease fails symbolic deontic model checking" {
+    deontic_consistent flawed_lease
+}

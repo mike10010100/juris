@@ -402,6 +402,7 @@ pub fn simulate_deontic(
             ev.date,
             &env,
             &mut active_obligations,
+            &mut active_prohibitions,
             &mut active_permissions,
             &mut breaches,
             &mut remedies_triggered,
@@ -489,6 +490,7 @@ pub fn simulate_deontic(
                     &p.source_contract,
                     &env,
                     &mut active_obligations,
+                    &mut active_prohibitions,
                     &mut active_permissions,
                     &mut remedies_triggered,
                     &mut transitions,
@@ -547,6 +549,7 @@ pub fn simulate_deontic(
             horizon,
             &env,
             &mut active_obligations,
+            &mut active_prohibitions,
             &mut active_permissions,
             &mut breaches,
             &mut remedies_triggered,
@@ -641,10 +644,12 @@ fn load_deontic_clauses(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn expire_deadlines_up_to(
     current_date: DateValue,
     env: &BTreeMap<String, EvalVal>,
     active_obligations: &mut Vec<ActiveObligation>,
+    active_prohibitions: &mut Vec<ActiveProhibition>,
     active_permissions: &mut Vec<ActivePermission>,
     breaches: &mut Vec<String>,
     remedies_triggered: &mut Vec<String>,
@@ -683,6 +688,7 @@ fn expire_deadlines_up_to(
                 &ob.source_contract,
                 env,
                 active_obligations,
+                active_prohibitions,
                 active_permissions,
                 remedies_triggered,
                 transitions,
@@ -698,6 +704,7 @@ fn fire_breach_handler(
     source_contract: &str,
     env: &BTreeMap<String, EvalVal>,
     active_obligations: &mut Vec<ActiveObligation>,
+    active_prohibitions: &mut Vec<ActiveProhibition>,
     active_permissions: &mut Vec<ActivePermission>,
     remedies_triggered: &mut Vec<String>,
     transitions: &mut Vec<DeonticTransition>,
@@ -725,6 +732,7 @@ fn fire_breach_handler(
                 source_contract,
                 env,
                 active_obligations,
+                active_prohibitions,
                 active_permissions,
                 transitions,
             );
@@ -737,6 +745,7 @@ fn fire_breach_handler(
                     source_contract,
                     env,
                     active_obligations,
+                    active_prohibitions,
                     active_permissions,
                     transitions,
                 );
@@ -745,12 +754,14 @@ fn fire_breach_handler(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn activate_breach_clause(
     clause: &DeonticClause,
     breach_date: DateValue,
     source_contract: &str,
     env: &BTreeMap<String, EvalVal>,
     active_obligations: &mut Vec<ActiveObligation>,
+    active_prohibitions: &mut Vec<ActiveProhibition>,
     active_permissions: &mut Vec<ActivePermission>,
     transitions: &mut Vec<DeonticTransition>,
 ) {
@@ -808,7 +819,17 @@ fn activate_breach_clause(
                 source_contract: source_contract.to_string(),
             });
         }
-        NormKind::Prohibition => {}
+        NormKind::Prohibition => {
+            active_prohibitions.push(ActiveProhibition {
+                id: clause.id.clone(),
+                bearer,
+                action: clause.action.name.clone(),
+                authority: "Contract".to_string(),
+                non_derogable: false,
+                source_contract: source_contract.to_string(),
+                on_breach: clause.on_breach.as_deref().cloned(),
+            });
+        }
     }
 }
 
