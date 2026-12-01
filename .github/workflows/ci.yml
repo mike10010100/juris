@@ -60,10 +60,13 @@ jobs:
             examples/02_municipal_zoning/adu_permitting.law.md \
             examples/03_lease_contract/residential_lease.law \
             examples/04_evidentiary_law/civil_vs_criminal.law \
-            examples/05_federal_state_local_package; do
+            examples/05_federal_state_local_package \
+            examples/06_symbolic_deontic_and_lean/escrow_and_rounding.law.md; do
             ./target/release/juris check "$f"
             ./target/release/juris audit "$f"
             ./target/release/juris verify "$f"
+            ./target/release/juris export "$f" --target lean4 -o "/tmp/$(basename "$f").lean"
+            ! grep -q "sorry" "/tmp/$(basename "$f").lean"
           done
           ./target/release/juris graph examples/05_federal_state_local_package
           ./target/release/juris diff \
@@ -74,6 +77,7 @@ jobs:
           ./target/release/juris test examples/02_municipal_zoning/adu_permitting.law.md
           ./target/release/juris test examples/04_evidentiary_law/civil_vs_criminal.law
           ./target/release/juris test examples/05_federal_state_local_package
+          ./target/release/juris test examples/06_symbolic_deontic_and_lean/escrow_and_rounding.law.md
 
       - name: Generate Code Coverage (cargo-llvm-cov)
         run: cargo llvm-cov --all-features --workspace --lcov --output-path lcov.info

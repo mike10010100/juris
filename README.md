@@ -7,12 +7,12 @@
 - **Rust-`unsafe`-Style `discretionary` Boundaries:** Effect-tracked blocks (`! Discretionary<Adjudicator>`) with bounded return types, deterministic `safe_harbor` fast paths, structured `NeedsAdjudication` runtime escalation, `cargo-geiger`-style `juris audit` reporting, and worst-case symbolic verification in SMT.
 - **Kleene 3-Valued Partial Info & Abduction:** Native `Unknown` propagation with lazy relevance pruning, minimal missing-fact reporting, and SMT-backed `juris abduce` ("what-if") solving.
 - **Lattice-Indexed Evidentiary Types:** Statically checked burdens of proof (`Preponderance < ClearAndConvincing < BeyondReasonableDoubt < Stipulated`) and rebuttable presumptions (`presumed(...)`).
-- **Event-Driven Deontic State Machines:** First-class `must`, `may`, `must_not`, deadlines, and contrary-to-duty `on_breach` cascades with automatic `non_derogable` statutory floor enforcement (`juris simulate`).
+- **Event-Driven Deontic State Machines & Symbolic Model Checking:** First-class `must`, `may`, `must_not`, deadlines, and contrary-to-duty `on_breach` cascades with runtime simulation (`juris simulate`), automatic `non_derogable` statutory floor enforcement, and K-step Z3 symbolic model checking (`deontic_consistent`) detecting reachable Catch-22 deadlocks, nested breach-cascade floor violations, impossible parameter bounds, and liveness.
 - **Bitemporal Versioning:** First-class `effective` (event-time) and `enacted` (law-time) dates, `grandfather_if` clauses, temporal-gap detection, and *ex post facto* verification.
 - **Exact Numerics & Bounded `fixpoint`s:** Exact 6-decimal `Money<Currency>`, `Percent`, `Date`, `Duration`, and physical units (`Feet`, `SqFt`, `Mph`, `Acres`), plus bounded monotonic fixed-point iteration for cyclic corporate ownership attribution.
 - **Multi-File Statute Graphs & Packages (`juris.toml`):** First-class `import "..." [as alias];`, `juris.toml` manifests with `[dependencies]` and `[modules]`, diamond deduplication, cycle detection, per-file authority isolation, cross-file `non_derogable` floor enforcement, and `juris graph` (text, Mermaid, Graphviz DOT).
 - **Z3 Legislative Bill Impact Analysis (`juris diff`):** Compare current law against proposed bills (or diff two bitemporal snapshots on one codebase) to get transparency/discretion deltas, formal `verify` regression checks (`--fail-on-regression`), Z3 equivalence proofs, concrete winner/loser witnesses, and path-sensitive discretionary exposure shifts.
-- **Verification, Lean 4 Export & AI-Native MCP:** Built-in SMT-LIB2 verifier (`z3`/`cvc5` or `uv` `z3-solver`), Lean 4 exporter (`juris export --target lean4`), and a 9-tool stdio MCP server (`juris mcp`).
+- **Zero-`sorry` Lean 4 Export & AI-Native MCP:** Built-in SMT-LIB2 verifier (`z3`/`cvc5` or `uv` `z3-solver`), zero-`sorry` Lean 4.36+ proof synthesizer & kernel verifier (`juris export --target lean4 --verify`), and a 9-tool stdio MCP server (`juris mcp`).
 
 ## Quick Start
 
@@ -63,8 +63,9 @@ cargo build --release
   --before-event-date 2024-03-01 --before-as-of 2024-03-01 \
   --after-event-date 2024-03-01 --after-as-of 2024-09-01
 
-# Export to Lean 4
-./target/release/juris export examples/01_us_tax_code/irc_tax_showcase.law.md --target lean4
+# Export to Lean 4 with zero-sorry synthesized proofs and kernel-verify via `lean`
+./target/release/juris export examples/01_us_tax_code/irc_tax_showcase.law.md --target lean4 --verify
+./target/release/juris export examples/06_symbolic_deontic_and_lean/escrow_and_rounding.law.md --target lean4 --verify
 
 # Start the AI-native MCP server over stdio
 ./target/release/juris mcp

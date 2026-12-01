@@ -1,3 +1,4 @@
+use crate::deontic_smt::{format_finding_detail, verify_deontic_smt};
 use crate::emitter::{SmtEmitter, resolve_smt_type};
 use crate::solver::{SmtStatus, SolverEngine, run_smt2};
 use juris_core::bitemporal::{find_retroactive_items, find_static_rule_conflicts};
@@ -217,20 +218,46 @@ fn verify_single(program: &CheckedProgram, decl: &VerifyDecl) -> PropertyResult 
             }
         }
         VerifyKind::DeonticConsistent { target } => {
-            match check_deontic_consistency(program, target) {
-                Ok(issues) if issues.is_empty() => PropertyResult {
+            let static_res = check_deontic_consistency(program, target);
+            let smt_res = verify_deontic_smt(program, target);
+
+            match (static_res, smt_res) {
+                (Err(e), _) => PropertyResult {
                     name: decl.name.clone(),
-                    outcome: VerifyOutcome::Proved,
+                    outcome: VerifyOutcome::FailedStatic,
                     engine: "deontic normative verifier".to_string(),
-                    summary: format!(
-                        "deontic contract `{target}` has 0 normative contradictions, impossible deadlines, or statutory floor violations"
-                    ),
+                    summary: e.to_string(),
                     counterexample: None,
                     smt2_script: None,
                 },
-                Ok(issues) => {
+                (Ok(static_issues), Ok(smt_report)) if !smt_report.findings.is_empty() => {
                     let mut ce = BTreeMap::new();
-                    for i in &issues {
+                    for (idx, f) in smt_report.findings.iter().enumerate() {
+                        ce.insert(format!("{}_{}", f.kind, idx + 1), format_finding_detail(f));
+                    }
+                    for issue in &static_issues {
+                        ce.entry(issue.clause_a.clone())
+                            .or_insert_with(|| issue.message.clone());
+                    }
+                    PropertyResult {
+                        name: decl.name.clone(),
+                        outcome: VerifyOutcome::CounterexampleFound,
+                        engine: format!(
+                            "deontic symbolic SMT model checker ({}, K={} steps)",
+                            smt_report.engine, smt_report.horizon_steps
+                        ),
+                        summary: format!(
+                            "deontic contract `{target}` failed symbolic model checking ({} violation(s) found across {} modeled clauses)",
+                            smt_report.findings.len(),
+                            smt_report.clauses_modeled
+                        ),
+                        counterexample: Some(ce),
+                        smt2_script: smt_report.smt2_script,
+                    }
+                }
+                (Ok(static_issues), Ok(smt_report)) if !static_issues.is_empty() => {
+                    let mut ce = BTreeMap::new();
+                    for i in &static_issues {
                         ce.insert(i.clause_a.clone(), i.message.clone());
                     }
                     PropertyResult {
@@ -239,20 +266,67 @@ fn verify_single(program: &CheckedProgram, decl: &VerifyDecl) -> PropertyResult 
                         engine: "deontic normative verifier".to_string(),
                         summary: format!(
                             "deontic contract `{target}` has {} normative inconsistency/inconsistencies",
-                            issues.len()
+                            static_issues.len()
                         ),
                         counterexample: Some(ce),
-                        smt2_script: None,
+                        smt2_script: smt_report.smt2_script,
                     }
                 }
-                Err(e) => PropertyResult {
+                (Ok(_), Ok(smt_report)) if smt_report.proved => PropertyResult {
                     name: decl.name.clone(),
-                    outcome: VerifyOutcome::FailedStatic,
-                    engine: "deontic normative verifier".to_string(),
-                    summary: e.to_string(),
+                    outcome: VerifyOutcome::Proved,
+                    engine: format!(
+                        "deontic symbolic SMT model checker ({}, K={} steps)",
+                        smt_report.engine, smt_report.horizon_steps
+                    ),
+                    summary: format!(
+                        "deontic contract `{target}` proved consistent across {} clauses (0 reachable Catch-22 conflicts, 0 statutory floor violations across all event interleavings, valid parameter bounds, compliant execution trace proved)",
+                        smt_report.clauses_modeled
+                    ),
                     counterexample: None,
-                    smt2_script: None,
+                    smt2_script: smt_report.smt2_script,
                 },
+                (Ok(_), Ok(smt_report)) => PropertyResult {
+                    name: decl.name.clone(),
+                    outcome: VerifyOutcome::Proved,
+                    engine: format!(
+                        "deontic static verifier (symbolic SMT unavailable: {})",
+                        smt_report.engine
+                    ),
+                    summary: format!(
+                        "deontic contract `{target}` passed static consistency checks (install `z3` for K-step symbolic interleaving proofs)"
+                    ),
+                    counterexample: None,
+                    smt2_script: smt_report.smt2_script,
+                },
+                (Ok(static_issues), Err(smt_err)) => {
+                    if static_issues.is_empty() {
+                        PropertyResult {
+                            name: decl.name.clone(),
+                            outcome: VerifyOutcome::Inconclusive,
+                            engine: "deontic symbolic SMT model checker".to_string(),
+                            summary: format!("symbolic deontic check error: {smt_err}"),
+                            counterexample: None,
+                            smt2_script: None,
+                        }
+                    } else {
+                        let mut ce = BTreeMap::new();
+                        for i in &static_issues {
+                            ce.insert(i.clause_a.clone(), i.message.clone());
+                        }
+                        PropertyResult {
+                            name: decl.name.clone(),
+                            outcome: VerifyOutcome::FailedStatic,
+                            engine: "deontic normative verifier".to_string(),
+                            summary: format!(
+                                "deontic contract `{target}` has {} static inconsistency/inconsistencies",
+                                static_issues.len()
+                            ),
+                            counterexample: Some(ce),
+                            smt2_script: None,
+                        }
+                    }
+                }
             }
         }
         VerifyKind::Forall { vars, guard, body } => {

@@ -3,8 +3,8 @@ use juris_core::decimal::ExactDecimal;
 use juris_core::ir::{CheckedProgram, CheckedRule};
 use juris_core::types::Ty;
 use juris_syntax::ast::{
-    BinaryOp, Block, DateValue, Expr, ExprKind, MatchArm, Pattern, PhysicalUnit, Stmt, TypeExpr,
-    UnaryOp,
+    BinaryOp, Block, DateValue, DurationUnit, Expr, ExprKind, MatchArm, Pattern, PhysicalUnit,
+    Stmt, TypeExpr, UnaryOp,
 };
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
@@ -171,6 +171,27 @@ impl<'a> SmtEmitter<'a> {
                 } else {
                     days.to_string()
                 }))
+            }
+            ExprKind::DurationLit { amount, unit } => {
+                let days = match unit {
+                    DurationUnit::Days => *amount,
+                    DurationUnit::Months => amount.saturating_mul(30),
+                    DurationUnit::Years => amount.saturating_mul(365),
+                };
+                Ok(SmtVal::Atom(if days < 0 {
+                    format!("(- {})", -days)
+                } else {
+                    days.to_string()
+                }))
+            }
+            ExprKind::Presumed {
+                default_expr,
+                rebuttal,
+                ..
+            } => {
+                let d = self.emit_expr(default_expr, env)?.as_atom()?;
+                let r = self.emit_expr(rebuttal, env)?.as_atom()?;
+                Ok(SmtVal::Atom(format!("(ite {r} (not {d}) {d})")))
             }
             ExprKind::Ident(name) => env
                 .get(name)
@@ -353,6 +374,24 @@ impl<'a> SmtEmitter<'a> {
                         let x = self.emit_expr(&args[0], env)?.as_atom()?;
                         Ok(SmtVal::Atom(format!("(ite (< {x} 0.0) (- {x}) {x})")))
                     }
+                    "floor_dollars" if args.len() == 1 => {
+                        let x = self.emit_expr(&args[0], env)?.as_atom()?;
+                        Ok(SmtVal::Atom(format!("(to_real (to_int {x}))")))
+                    }
+                    "ceil_dollars" if args.len() == 1 => {
+                        let x = self.emit_expr(&args[0], env)?.as_atom()?;
+                        Ok(SmtVal::Atom(format!("(- (to_real (to_int (- {x}))))")))
+                    }
+                    "round_half_up" if args.len() == 1 => {
+                        let x = self.emit_expr(&args[0], env)?.as_atom()?;
+                        Ok(SmtVal::Atom(format!("(to_real (to_int (+ {x} 0.5)))")))
+                    }
+                    "days_between" if args.len() == 2 => {
+                        let a = self.emit_expr(&args[0], env)?.as_atom()?;
+                        let b = self.emit_expr(&args[1], env)?.as_atom()?;
+                        Ok(SmtVal::Atom(format!("(- {b} {a})")))
+                    }
+                    "evidence" if !args.is_empty() => self.emit_expr(&args[0], env),
                     _ => {
                         let rule = self
                             .resolve_called_rule(name)
@@ -547,7 +586,7 @@ impl SmtVal {
 pub fn ty_to_smt_sort(ty: &Ty) -> Result<&'static str, String> {
     match ty.base_type() {
         Ty::Bool => Ok("Bool"),
-        Ty::Int | Ty::Date | Ty::Enum(_) => Ok("Int"),
+        Ty::Int | Ty::Date | Ty::Duration | Ty::Enum(_) => Ok("Int"),
         Ty::Decimal | Ty::Percent | Ty::Money(_) | Ty::Physical(_) => Ok("Real"),
         other => Err(format!(
             "type `{other}` cannot be directly lowered to an SMT sort"

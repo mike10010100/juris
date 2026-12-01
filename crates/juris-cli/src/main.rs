@@ -22,7 +22,7 @@ use juris_core::{CheckedProgram, StatuteGraph, audit_program, load_and_check_pat
 use juris_eval::{
     EvalOptions, OracleMap, TimelineEvent, Value, eval_rule_from_json, run_tests, simulate_deontic,
 };
-use juris_lean::export_lean4;
+use juris_lean::{export_lean4, verify_lean4};
 use juris_smt::{DiffOptions, abduce_rule, diff_programs, verify_program};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -120,13 +120,16 @@ enum Commands {
         #[arg(long)]
         json: bool,
     },
-    /// Export checked statute to Lean 4
+    /// Export checked statute to Lean 4 (with synthesized zero-`sorry` tactic proofs)
     Export {
         file: PathBuf,
         #[arg(long, default_value = "lean4")]
         target: String,
         #[arg(short, long)]
         output: Option<PathBuf>,
+        /// Kernel-check the exported Lean 4 module via `lean` (fails on any error or `sorry`)
+        #[arg(long)]
+        verify: bool,
     },
     /// Display the multi-file statutory dependency and authority-supremacy graph
     Graph {
@@ -481,6 +484,7 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
             file,
             target,
             output,
+            verify,
         } => {
             let checked = load_program(&file)?;
             if target != "lean4" {
@@ -489,14 +493,31 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
                 ));
             }
             let lean = export_lean4(&checked);
-            if let Some(out_path) = output {
-                std::fs::write(&out_path, &lean)
+            if let Some(out_path) = &output {
+                std::fs::write(out_path, &lean)
                     .map_err(|e| format!("failed to write `{}`: {e}", out_path.display()))?;
                 println!("Exported Lean 4 formalization to {}", out_path.display());
-            } else {
+            } else if !verify {
                 print!("{lean}");
             }
-            Ok(ExitCode::SUCCESS)
+            if verify {
+                let report = verify_lean4(&lean);
+                if report.verified {
+                    println!(
+                        "OK [LEAN 4 KERNEL VERIFIED]: 0 errors, 0 `sorry`s ({})",
+                        report.lean_version.as_deref().unwrap_or("lean")
+                    );
+                    Ok(ExitCode::SUCCESS)
+                } else {
+                    eprintln!(
+                        "FAILED [LEAN 4 VERIFICATION]: lean_available={}, sorry_count={}, errors={:?}",
+                        report.lean_available, report.sorry_count, report.errors
+                    );
+                    Ok(ExitCode::from(2))
+                }
+            } else {
+                Ok(ExitCode::SUCCESS)
+            }
         }
 
         Commands::Graph {
