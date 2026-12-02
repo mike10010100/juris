@@ -366,4 +366,16 @@ rule broken(x: Bool) -> Bool { st::nonexistent_rule(x) }
 
         let _ = std::fs::remove_dir_all(&root);
     }
+
+    #[test]
+    fn checks_symmetric_percent_decimal_and_int_scaling() {
+        let src = r"
+pure rule overtime_equiv(reg: Decimal, ot: Decimal) -> Decimal {
+    reg + 150% * ot + ot * 200% + 150% * 2
+}
+";
+        let prog = parse_source(src, "pct_scale.law").unwrap();
+        let checked = check_program(&prog).expect("Percent * Decimal/Int must yield Decimal");
+        assert_eq!(checked.rules.len(), 1);
+    }
 }

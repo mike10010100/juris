@@ -103,18 +103,35 @@ fn uv_z3_available() -> bool {
         .is_ok_and(|s| s.success())
 }
 
+const DEFAULT_SMT_TIMEOUT_MS: u64 = 25_000;
+
+fn smt_timeout_ms() -> u64 {
+    std::env::var("JURIS_SMT_TIMEOUT_MS")
+        .ok()
+        .and_then(|s| s.parse::<u64>().ok())
+        .filter(|&ms| ms > 0)
+        .unwrap_or(DEFAULT_SMT_TIMEOUT_MS)
+}
+
 /// Run an SMT-LIB2 script on the detected solver backend.
 pub fn run_smt2(script: &str, tracked_vars: &[String]) -> SmtRunResult {
     let engine = detect_solver();
+    let timeout_ms = smt_timeout_ms();
     let status = match engine {
-        SolverEngine::NativeZ3 => run_native_cli("z3", &["-in"], script, tracked_vars),
-        SolverEngine::NativeCvc5 => run_native_cli(
-            "cvc5",
-            &["--lang", "smt2", "--produce-models"],
-            script,
-            tracked_vars,
-        ),
-        SolverEngine::UvPythonZ3 => run_uv_python_z3(script, tracked_vars),
+        SolverEngine::NativeZ3 => {
+            let t_arg = format!("-T:{}", timeout_ms.div_ceil(1000).max(1));
+            run_native_cli("z3", &["-in", &t_arg], script, tracked_vars)
+        }
+        SolverEngine::NativeCvc5 => {
+            let t_arg = format!("--tlimit={timeout_ms}");
+            run_native_cli(
+                "cvc5",
+                &["--lang", "smt2", "--produce-models", &t_arg],
+                script,
+                tracked_vars,
+            )
+        }
+        SolverEngine::UvPythonZ3 => run_uv_python_z3(script, tracked_vars, timeout_ms),
         SolverEngine::PureRustFallback => {
             SmtStatus::Unknown("no external SMT solver installed".to_string())
         }
@@ -132,8 +149,9 @@ pub fn run_smt2_batch(queries: &[(String, Vec<String>)]) -> Vec<SmtRunResult> {
         return Vec::new();
     }
     let engine = detect_solver();
+    let timeout_ms = smt_timeout_ms();
     match engine {
-        SolverEngine::UvPythonZ3 => run_uv_python_z3_batch(queries),
+        SolverEngine::UvPythonZ3 => run_uv_python_z3_batch(queries, timeout_ms),
         _ => queries
             .iter()
             .map(|(script, tracked)| run_smt2(script, tracked))
@@ -141,7 +159,7 @@ pub fn run_smt2_batch(queries: &[(String, Vec<String>)]) -> Vec<SmtRunResult> {
     }
 }
 
-fn run_uv_python_z3_batch(queries: &[(String, Vec<String>)]) -> Vec<SmtRunResult> {
+fn run_uv_python_z3_batch(queries: &[(String, Vec<String>)], timeout_ms: u64) -> Vec<SmtRunResult> {
     let Some(uv) = find_uv_bin() else {
         return queries
             .iter()
@@ -167,6 +185,7 @@ fn run_uv_python_z3_batch(queries: &[(String, Vec<String>)]) -> Vec<SmtRunResult
             serde_json::json!({
                 "smt2": filtered,
                 "tracked": tracked,
+                "timeout_ms": timeout_ms,
             })
         })
         .collect();
@@ -179,7 +198,9 @@ for item in items:
     try:
         smt2 = item["smt2"]
         tracked = set(item["tracked"])
+        timeout_ms = int(item.get("timeout_ms", 25000))
         s = z3.Solver()
+        s.set("timeout", timeout_ms)
         assertions = z3.parse_smt2_string(smt2)
         s.add(assertions)
         res = s.check()
@@ -198,7 +219,8 @@ for item in items:
                         out[name] = str(val)
             results.append({"status": "sat", "model": out})
         else:
-            results.append({"status": "unknown", "reason": str(res)})
+            reason = s.reason_unknown() or str(res)
+            results.append({"status": "unknown", "reason": f"{reason} (timeout={timeout_ms}ms)"})
     except Exception as exc:
         results.append({"status": "unknown", "reason": str(exc)})
 print(json.dumps(results))
@@ -340,7 +362,7 @@ fn run_native_cli(bin: &str, args: &[&str], script: &str, tracked_vars: &[String
     }
 }
 
-fn run_uv_python_z3(script: &str, tracked_vars: &[String]) -> SmtStatus {
+fn run_uv_python_z3(script: &str, tracked_vars: &[String], timeout_ms: u64) -> SmtStatus {
     let Some(uv) = find_uv_bin() else {
         return SmtStatus::Unknown("uv not found".to_string());
     };
@@ -359,7 +381,9 @@ import sys, json, z3
 payload = json.loads(sys.stdin.read())
 smt2 = payload["smt2"]
 tracked = set(payload["tracked"])
+timeout_ms = int(payload.get("timeout_ms", 25000))
 s = z3.Solver()
+s.set("timeout", timeout_ms)
 assertions = z3.parse_smt2_string(smt2)
 s.add(assertions)
 res = s.check()
@@ -378,12 +402,14 @@ elif res == z3.sat:
                 out[name] = str(val)
     print(json.dumps({"status": "sat", "model": out}))
 else:
-    print(json.dumps({"status": "unknown", "reason": str(res)}))
+    reason = s.reason_unknown() or str(res)
+    print(json.dumps({"status": "unknown", "reason": f"{reason} (timeout={timeout_ms}ms)"}))
 "#;
 
     let payload = serde_json::json!({
         "smt2": filtered_script,
         "tracked": tracked_vars,
+        "timeout_ms": timeout_ms,
     });
 
     let mut child = match Command::new(uv)

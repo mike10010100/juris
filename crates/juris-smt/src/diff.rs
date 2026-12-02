@@ -488,36 +488,52 @@ fn format_snapshot_label(
 }
 
 fn compute_structural_delta(before: &CheckedProgram, after: &CheckedProgram) -> StructuralDelta {
-    let b_mods: BTreeMap<&str, &str> = before
+    let b_canon: BTreeSet<&str> = before
         .modules
         .iter()
-        .map(|m| {
-            (
-                m.canonical_path.as_deref().unwrap_or(m.path.as_str()),
-                m.path.as_str(),
-            )
-        })
+        .filter_map(|m| m.canonical_path.as_deref())
         .collect();
-    let a_mods: BTreeMap<&str, &str> = after
+    let a_canon: BTreeSet<&str> = after
         .modules
         .iter()
-        .map(|m| {
-            (
-                m.canonical_path.as_deref().unwrap_or(m.path.as_str()),
-                m.path.as_str(),
-            )
-        })
+        .filter_map(|m| m.canonical_path.as_deref())
+        .collect();
+    let b_rel: BTreeSet<&str> = before
+        .modules
+        .iter()
+        .map(|m| m.path.trim_start_matches("./"))
+        .collect();
+    let a_rel: BTreeSet<&str> = after
+        .modules
+        .iter()
+        .map(|m| m.path.trim_start_matches("./"))
         .collect();
 
-    let added_modules: Vec<String> = a_mods
+    let added_modules: Vec<String> = after
+        .modules
         .iter()
-        .filter(|(k, _)| !b_mods.contains_key(*k))
-        .map(|(_, disp)| (*disp).to_string())
+        .filter(|m| {
+            let rel = m.path.trim_start_matches("./");
+            let same_canon = m
+                .canonical_path
+                .as_deref()
+                .is_some_and(|c| b_canon.contains(c));
+            !same_canon && !b_rel.contains(rel)
+        })
+        .map(|m| m.path.clone())
         .collect();
-    let removed_modules: Vec<String> = b_mods
+    let removed_modules: Vec<String> = before
+        .modules
         .iter()
-        .filter(|(k, _)| !a_mods.contains_key(*k))
-        .map(|(_, disp)| (*disp).to_string())
+        .filter(|m| {
+            let rel = m.path.trim_start_matches("./");
+            let same_canon = m
+                .canonical_path
+                .as_deref()
+                .is_some_and(|c| a_canon.contains(c));
+            !same_canon && !a_rel.contains(rel)
+        })
+        .map(|m| m.path.clone())
         .collect();
 
     let b_rules: BTreeSet<&str> = before.rules.iter().map(|r| r.name.as_str()).collect();

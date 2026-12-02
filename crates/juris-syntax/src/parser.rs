@@ -991,10 +991,18 @@ impl Parser {
                 } else {
                     None
                 };
-                self.expect(&TokenKind::LBrace, "'{'")?;
-                let body = self.parse_expr()?;
-                self.eat(&TokenKind::Semi);
-                self.expect(&TokenKind::RBrace, "'}'")?;
+                let block = self.parse_block()?;
+                let body = if block.stmts.is_empty()
+                    && let Some(tail) = block.tail
+                {
+                    *tail
+                } else {
+                    let span = block.span.clone();
+                    Expr {
+                        kind: ExprKind::Block(block),
+                        span,
+                    }
+                };
                 VerifyKind::Forall {
                     vars,
                     guard: guard.map(Box::new),

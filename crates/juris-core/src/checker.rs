@@ -1181,16 +1181,14 @@ impl<'a> Checker<'a> {
             },
             BinaryOp::Mul => match (l, r) {
                 (Ty::Int, Ty::Int) => Ty::Int.with_evidence(std),
-                (Ty::Decimal | Ty::Int, Ty::Decimal) | (Ty::Decimal, Ty::Int) => {
-                    Ty::Decimal.with_evidence(std)
-                }
+                (Ty::Decimal | Ty::Int, Ty::Decimal | Ty::Percent)
+                | (Ty::Decimal, Ty::Int)
+                | (Ty::Percent, Ty::Decimal | Ty::Int) => Ty::Decimal.with_evidence(std),
                 (Ty::Money(c), Ty::Percent | Ty::Decimal | Ty::Int)
                 | (Ty::Percent | Ty::Decimal | Ty::Int, Ty::Money(c)) => {
                     Ty::Money(c.clone()).with_evidence(std)
                 }
-                (Ty::Percent, Ty::Percent | Ty::Decimal) | (Ty::Decimal, Ty::Percent) => {
-                    Ty::Percent.with_evidence(std)
-                }
+                (Ty::Percent, Ty::Percent) => Ty::Percent.with_evidence(std),
                 (Ty::Physical(PhysicalUnit::Feet), Ty::Physical(PhysicalUnit::Feet)) => {
                     Ty::Physical(PhysicalUnit::SqFt).with_evidence(std)
                 }

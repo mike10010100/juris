@@ -1256,6 +1256,34 @@ impl<'a> Evaluator<'a> {
             "fold" | "sum" | "any" | "all" | "filter" => {
                 return self.eval_collection_combinator(name, args, env);
             }
+            "assert_pure" => {
+                if args.len() != 1 {
+                    return Err(EvalError::Runtime(
+                        "assert_pure expects 1 argument".to_string(),
+                    ));
+                }
+                // Isolate discretion tracking strictly to the evaluated sub-expression so earlier
+                // discretionary calls in the same `test` block (e.g. `assert_needs_adjudication`)
+                // cannot pollute subsequent `assert_pure(...)` assertions.
+                let prev_discretion = self.trace.used_discretion;
+                self.trace.used_discretion = false;
+                let res = self.eval_expr(&args[0], env);
+                let triggered_discretion = self.trace.used_discretion;
+                self.trace.used_discretion = prev_discretion || triggered_discretion;
+                let val = res?;
+                if triggered_discretion {
+                    return Err(EvalError::AssertionFailed(
+                        "assert_pure failed: evaluation invoked human discretion".to_string(),
+                    ));
+                }
+                if let EvalVal::NeedsAdjudication(req) = val {
+                    return Err(EvalError::AssertionFailed(format!(
+                        "assert_pure failed: result needs adjudication ({})",
+                        req.citation
+                    )));
+                }
+                return Ok(EvalVal::known(Value::Unit));
+            }
             _ => {}
         }
 
@@ -1423,20 +1451,6 @@ impl<'a> Evaluator<'a> {
                         )));
                     }
                 }
-            }
-            "assert_pure" => {
-                if self.trace.used_discretion {
-                    return Err(EvalError::AssertionFailed(
-                        "assert_pure failed: evaluation invoked human discretion".to_string(),
-                    ));
-                }
-                if let Some(EvalVal::NeedsAdjudication(req)) = eval_args.first() {
-                    return Err(EvalError::AssertionFailed(format!(
-                        "assert_pure failed: result needs adjudication ({})",
-                        req.citation
-                    )));
-                }
-                return Ok(EvalVal::known(Value::Unit));
             }
             "assert_needs_adjudication" => {
                 if matches!(eval_args.first(), Some(EvalVal::NeedsAdjudication(_))) {
@@ -1777,8 +1791,13 @@ fn apply_binary_values(op: BinaryOp, a: Value, b: Value) -> Result<Value, EvalEr
                 currency,
                 amount: amount * ExactDecimal::from_int(k),
             }),
-            (Value::Percent(x), Value::Percent(y) | Value::Decimal(y))
-            | (Value::Decimal(x), Value::Percent(y)) => Ok(Value::Percent(x * y)),
+            (Value::Percent(x), Value::Percent(y)) => Ok(Value::Percent(x * y)),
+            (Value::Percent(x), Value::Decimal(y)) | (Value::Decimal(y), Value::Percent(x)) => {
+                Ok(Value::Decimal(x * y))
+            }
+            (Value::Percent(x), Value::Int(k)) | (Value::Int(k), Value::Percent(x)) => {
+                Ok(Value::Decimal(x * ExactDecimal::from_int(k)))
+            }
             (
                 Value::Physical {
                     amount: a1,

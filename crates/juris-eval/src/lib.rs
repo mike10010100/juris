@@ -541,4 +541,38 @@ deontic broken_contract() {
         assert_eq!(issues.len(), 1);
         assert_eq!(issues[0].kind, "NormativeContradiction");
     }
+
+    #[test]
+    fn assert_pure_is_isolated_from_earlier_discretionary_calls_in_same_test() {
+        let src = r#"
+adjudicator Agency;
+
+rule disc_rule(x: Money<USD>) -> Bool ! Discretionary<Agency> {
+    require x >= $500.00 else return false;
+    discretionary("REG §1")
+        adjudicator Agency
+        returns Bool
+    {
+        ask("Exempt?")
+    }
+}
+
+rule stricter_rule(x: Money<USD>) -> Bool ! Discretionary<Agency> {
+    require x >= $1_000.00 else return false;
+    disc_rule(x)
+}
+
+test "assert_pure after assert_needs_adjudication stays isolated" {
+    assert_needs_adjudication(disc_rule($750.00));
+    assert_pure(stricter_rule($750.00));
+    assert_eq(stricter_rule($750.00), false);
+    assert_eq(150% * 4.0 + 150% * 2, 9.0);
+}
+"#;
+        let prog = parse_source(src, "pure_isolation.law").unwrap();
+        let checked = check_program(&prog).unwrap();
+        let reps = run_tests(&checked);
+        assert_eq!(reps.len(), 1);
+        assert!(reps[0].passed, "expected pass, got: {:?}", reps[0]);
+    }
 }

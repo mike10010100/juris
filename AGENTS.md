@@ -94,6 +94,8 @@ If adding async runtimes, network servers, or concurrent evaluators (e.g., LSP o
 4. `examples/04_evidentiary_law/civil_vs_criminal.law` — Evidentiary lattice (`Preponderance` vs `ClearAndConvincing` vs `BeyondReasonableDoubt`), rebuttable presumptions, criminal *ex post facto* check.
 5. `examples/05_federal_state_local_package/` — 4-tier `juris.toml` legal package (`Federal` → `State` → `Local` → `Contract`) with aliased & diamond imports, cross-file `non_derogable` floor checks, and Z3 legislative bill diffs (`proposed_bill_sb42/` & `proposed_bill_flawed_ab99.law.md`).
 6. `examples/06_symbolic_deontic_and_lean/` — Zero-`sorry` Lean 4.36+ statutory rounding/presumption verification + K-step Z3 symbolic deontic model checking (`escrow_and_rounding.law.md` & `buggy_catch22_lease.law`).
+7. `examples/07_flsa_california_overtime/` — Authentic multi-file Federal FLSA (29 U.S.C. §§ 206, 207, 213) vs California Labor Code §§ 510, 515 & 1182.12 (daily/double-time/7th-day/anti-pyramiding overtime dominance + DOL discretionary boundary, 7/7 Z3 + zero-`sorry` Lean 4.36 verified).
+8. `examples/08_us_tax_benefit_cliff_stack/` — Authentic 5-file US IRC Tax & Benefit Cliff Stack (26 U.S.C. §§ 1, 24, 32, 36B & 63, IRS Rev. Proc. 2024-40 / 2025-25 & bitemporal OBBBA P.L. 119-21), automated Z3 statutory anomaly hunting (`anomaly_hunt/real_us_tax_anomalies.law.md`), and smooth-phaseout cliff-elimination legislative diff (`proposed_cliff_fix/`).
 
 ---
 
@@ -139,7 +141,9 @@ for f in \
   examples/03_lease_contract/residential_lease.law \
   examples/04_evidentiary_law/civil_vs_criminal.law \
   examples/05_federal_state_local_package \
-  examples/06_symbolic_deontic_and_lean/escrow_and_rounding.law.md; do
+  examples/06_symbolic_deontic_and_lean/escrow_and_rounding.law.md \
+  examples/07_flsa_california_overtime \
+  examples/08_us_tax_benefit_cliff_stack; do
   ./target/release/juris check "$f"
   ./target/release/juris audit "$f"
   ./target/release/juris verify "$f"
@@ -150,11 +154,17 @@ done
   examples/05_federal_state_local_package \
   examples/05_federal_state_local_package/proposed_bill_sb42 \
   --fail-on-regression
+./target/release/juris diff \
+  examples/08_us_tax_benefit_cliff_stack \
+  examples/08_us_tax_benefit_cliff_stack/proposed_cliff_fix \
+  --rule irc_32_eitc
 ./target/release/juris test examples/01_us_tax_code/irc_tax_showcase.law.md
 ./target/release/juris test examples/02_municipal_zoning/adu_permitting.law.md
 ./target/release/juris test examples/04_evidentiary_law/civil_vs_criminal.law
 ./target/release/juris test examples/05_federal_state_local_package
 ./target/release/juris test examples/06_symbolic_deontic_and_lean/escrow_and_rounding.law.md
+./target/release/juris test examples/07_flsa_california_overtime
+./target/release/juris test examples/08_us_tax_benefit_cliff_stack
 
 # 8. Coverage & mutation smoke check (when modifying core logic)
 cargo llvm-cov --all-features --workspace --summary-only
