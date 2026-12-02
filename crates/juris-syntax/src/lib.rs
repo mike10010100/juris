@@ -309,4 +309,22 @@ repeals state::legacy_fee effective 2026-01-01..;
             other => panic!("expected Repeal, got {other:?}"),
         }
     }
+
+    #[test]
+    fn parses_let_bindings_inside_verify_forall_blocks() {
+        let src = r#"
+struct Pair { a: Money<USD>, b: Money<USD> }
+pure rule total(p: Pair) -> Money<USD> { p.a + p.b }
+
+verify "let bindings inside verify forall body" {
+    forall x: Money<USD> in $0.00..=$10_000.00 {
+        let p1 = Pair { a: x, b: $1.00 };
+        let p2 = Pair { a: x + $1.00, b: $1.00 };
+        total(p2) >= total(p1)
+    }
+}
+"#;
+        let prog = parse_source(src, "verify_let.law").expect("should parse let inside verify");
+        assert_eq!(prog.items.len(), 3);
+    }
 }

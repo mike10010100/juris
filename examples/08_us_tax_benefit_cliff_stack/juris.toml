@@ -1,0 +1,11 @@
+[package]
+name = "us-tax-benefit-cliff-stack"
+version = "0.4.0"
+jurisdiction = "United States Federal (IRC Title 26, Tax Years 2025-2026)"
+entry = "combined/household_net_income.law.md"
+
+[modules]
+irc1 = "federal/irc_001_063_brackets.law.md"
+irc24 = "federal/irc_024_ctc.law.md"
+irc32 = "federal/irc_032_eitc.law.md"
+irc36b = "federal/irc_036b_aca_ptc.law.md"

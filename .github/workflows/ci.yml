@@ -61,23 +61,32 @@ jobs:
             examples/03_lease_contract/residential_lease.law \
             examples/04_evidentiary_law/civil_vs_criminal.law \
             examples/05_federal_state_local_package \
-            examples/06_symbolic_deontic_and_lean/escrow_and_rounding.law.md; do
+            examples/06_symbolic_deontic_and_lean/escrow_and_rounding.law.md \
+            examples/07_flsa_california_overtime \
+            examples/08_us_tax_benefit_cliff_stack; do
             ./target/release/juris check "$f"
             ./target/release/juris audit "$f"
             ./target/release/juris verify "$f"
             ./target/release/juris export "$f" --target lean4 -o "/tmp/$(basename "$f").lean"
             ! grep -q "sorry" "/tmp/$(basename "$f").lean"
           done
+          ./target/release/juris verify examples/08_us_tax_benefit_cliff_stack/proposed_cliff_fix
           ./target/release/juris graph examples/05_federal_state_local_package
           ./target/release/juris diff \
             examples/05_federal_state_local_package \
             examples/05_federal_state_local_package/proposed_bill_sb42 \
             --fail-on-regression
+          ./target/release/juris diff \
+            examples/08_us_tax_benefit_cliff_stack \
+            examples/08_us_tax_benefit_cliff_stack/proposed_cliff_fix \
+            --rule irc_32_eitc
           ./target/release/juris test examples/01_us_tax_code/irc_tax_showcase.law.md
           ./target/release/juris test examples/02_municipal_zoning/adu_permitting.law.md
           ./target/release/juris test examples/04_evidentiary_law/civil_vs_criminal.law
           ./target/release/juris test examples/05_federal_state_local_package
           ./target/release/juris test examples/06_symbolic_deontic_and_lean/escrow_and_rounding.law.md
+          ./target/release/juris test examples/07_flsa_california_overtime
+          ./target/release/juris test examples/08_us_tax_benefit_cliff_stack
 
       - name: Generate Code Coverage (cargo-llvm-cov)
         run: cargo llvm-cov --all-features --workspace --lcov --output-path lcov.info

@@ -510,4 +510,39 @@ verify "Rebutted presumption equals rebuttal boolean when default is false" {
         assert!(rep.all_passed(), "widened SMT properties failed: {rep:?}");
         assert_eq!(rep.proved, 2);
     }
+
+    #[test]
+    fn ssa_let_emission_prevents_exponential_formula_blowup_and_supports_verify_lets() {
+        let src = r#"
+pure rule chained_brackets(x: Money<USD>) -> Money<USD> {
+    let a = max($0.00, min(x, $10_000.00)) * 10%;
+    let b = max($0.00, min(x, $50_000.00) - $10_000.00) * 20%;
+    let c = max($0.00, x - $50_000.00) * 30%;
+    let s1 = a + b;
+    let s2 = s1 + c;
+    max($0.00, min(s2, x))
+}
+
+verify "Chained brackets stays linear via SSA let bindings and supports verify-level lets" {
+    forall x: Money<USD> in $0.00..=$200_000.00 {
+        let t1 = chained_brackets(x);
+        let t2 = chained_brackets(x + $1.00);
+        t2 >= t1 && t2 - t1 <= $0.30
+    }
+}
+"#;
+        let prog = check_program(&parse_source(src, "ssa_let.law").unwrap()).unwrap();
+        let rep = verify_program(&prog);
+        assert!(rep.all_passed(), "SSA verify failed: {rep:?}");
+        let smt = rep.results[0].smt2_script.as_deref().unwrap_or("");
+        assert!(
+            smt.contains("(let ("),
+            "expected SSA (let ...) bindings in emitted SMT-LIB2:\n{smt}"
+        );
+        assert!(
+            smt.len() < 4096,
+            "emitted SMT-LIB2 should stay compact (<4KB), got {} bytes",
+            smt.len()
+        );
+    }
 }

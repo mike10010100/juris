@@ -79,6 +79,14 @@ struct DiscAxiomInfo {
     has_bounds_axiom: bool,
 }
 
+/// Program-wide integer-type context so Lean codegen accurately distinguishes unscaled `Int`
+/// expressions from `10^6`-scaled `ExactNum` quantities.
+#[derive(Debug, Clone)]
+struct LeanEmitCtx {
+    int_fields: BTreeSet<String>,
+    int_rules: BTreeSet<String>,
+}
+
 /// Export a checked `juris` program to a self-contained Lean 4.36+ source module
 /// with automatically synthesized zero-`sorry` theorem proofs.
 pub fn export_lean4(program: &CheckedProgram) -> String {
@@ -110,7 +118,9 @@ pub fn export_lean4(program: &CheckedProgram) -> String {
         }
     }
     out.push_str("-/\n");
-    out.push_str("set_option linter.unusedVariables false\n\n");
+    out.push_str("set_option linter.unusedVariables false\n");
+    out.push_str("set_option linter.unusedSimpArgs false\n");
+    out.push_str("set_option maxHeartbeats 800000\n\n");
     let _ = writeln!(out, "namespace Juris.{module_title}\n");
 
     // Standard prelude: exact scaled integers, evidentiary lattice, and statutory combinators
@@ -146,12 +156,18 @@ structure Proven (α : Type) (s : EvidenceStandard) where
 /-- Explicit unknown-fact axiom used when lowering Kleene 3-valued `unknown` literals. -/
 axiom jurisUnknown {α : Type} : α
 
-def jurisMin (a b : ExactNum) : ExactNum := if a ≤ b then a else b
-def jurisMax (a b : ExactNum) : ExactNum := if a ≥ b then a else b
+def jurisMin (a b : ExactNum) : ExactNum := min a b
+def jurisMax (a b : ExactNum) : ExactNum := max a b
 def jurisClamp (x lo hi : ExactNum) : ExactNum := jurisMin (jurisMax x lo) hi
 def jurisAbs (x : ExactNum) : ExactNum := if x < 0 then -x else x
 def jurisMulScaled (a b : ExactNum) : ExactNum := (a * b) / 1000000
 def jurisDivScaled (a b : ExactNum) : ExactNum := (a * 1000000) / b
+theorem jurisMulScaled_nonneg (a b : Int) (ha : 0 ≤ a) (hb : 0 ≤ b) :
+    0 ≤ jurisMulScaled a b := Int.ediv_nonneg (Int.mul_nonneg ha hb) (by decide)
+grind_pattern jurisMulScaled_nonneg => jurisMulScaled a b
+theorem jurisDivScaled_nonneg (a b : Int) (ha : 0 ≤ a) (hb : 0 ≤ b) :
+    0 ≤ jurisDivScaled a b := Int.ediv_nonneg (Int.mul_nonneg ha (by decide)) hb
+grind_pattern jurisDivScaled_nonneg => jurisDivScaled a b
 def jurisFloorDollars (x : ExactNum) : ExactNum := (x / 1000000) * 1000000
 def jurisCeilDollars (x : ExactNum) : ExactNum := ((x + 999999) / 1000000) * 1000000
 def jurisRoundHalfUp (x : ExactNum) : ExactNum := ((x + 500000) / 1000000) * 1000000
@@ -259,6 +275,26 @@ noncomputable def jurisIndex {α : Type} (xs : List α) (i : Int) : α :=
         .map(|r| r.name.clone())
         .collect();
 
+    // Collect unscaled integer-valued struct fields and rules so Lean codegen never divides
+    // unscaled `Int` quantities by 10^6 when multiplying by `ExactNum`.
+    let int_fields: BTreeSet<String> = program
+        .structs
+        .values()
+        .flat_map(|s| s.fields.iter())
+        .filter(|(_, fty)| matches!(fty.base_type(), Ty::Int | Ty::Date | Ty::Duration))
+        .map(|(fname, _)| fname.clone())
+        .collect();
+    let int_rules: BTreeSet<String> = program
+        .rules
+        .iter()
+        .filter(|r| matches!(r.return_type.base_type(), Ty::Int | Ty::Date | Ty::Duration))
+        .map(|r| r.name.clone())
+        .collect();
+    let lean_ctx = LeanEmitCtx {
+        int_fields,
+        int_rules,
+    };
+
     // Emit Rules
     let mut disc_cursor = 0usize;
     for rule in &program.rules {
@@ -271,6 +307,7 @@ noncomputable def jurisIndex {α : Type} (xs : List α) (i : Int) : α :=
             noncomputable_rules.contains(&rule.name),
             &disc_map,
             &mut disc_cursor,
+            &lean_ctx,
         );
     }
 
@@ -278,7 +315,9 @@ noncomputable def jurisIndex {α : Type} (xs : List α) (i : Int) : α :=
     let rule_map: BTreeMap<&str, &CheckedRule> =
         program.rules.iter().map(|r| (r.name.as_str(), r)).collect();
 
-    // Emit Verification Theorems with synthesized zero-`sorry` Lean 4 tactic proofs
+    // Emit Verification Theorems with synthesized zero-`sorry` Lean 4 tactic proofs,
+    // tracking earlier helper theorems so later composite theorems can chain them via `grind [...]`.
+    let mut prior_theorems: Vec<(String, BTreeSet<String>)> = Vec::new();
     for (idx, v) in program.verifies.iter().enumerate() {
         if let VerifyKind::Forall { vars, guard, body } = &v.kind {
             let thm_name = format!("verify_{}_{}", idx + 1, sanitize_lean_id(&v.name));
@@ -286,12 +325,18 @@ noncomputable def jurisIndex {α : Type} (xs : List α) (i : Int) : α :=
             let _ = write!(out, "theorem {thm_name}");
 
             let mut int_vars = BTreeSet::new();
+            let mut enum_vars = Vec::new();
             let mut bound_hyps = Vec::new();
             for qv in vars {
                 let vname = sanitize_lean_id(&qv.name);
                 let ltype = type_expr_to_lean(&qv.ty);
                 if ltype == "Int" {
                     int_vars.insert(qv.name.clone());
+                }
+                if let TypeExpr::Named(ename, _) = &qv.ty
+                    && program.enums.contains_key(ename)
+                {
+                    enum_vars.push(vname.clone());
                 }
                 let _ = write!(out, " ({vname} : {ltype})");
                 if let TypeExpr::Bounded {
@@ -301,8 +346,22 @@ noncomputable def jurisIndex {α : Type} (xs : List α) (i : Int) : α :=
                     ..
                 } = &qv.ty
                 {
-                    let lo = emit_expr_lean(min, &disc_map, &mut disc_cursor, false, &int_vars);
-                    let hi = emit_expr_lean(max, &disc_map, &mut disc_cursor, false, &int_vars);
+                    let lo = emit_expr_lean(
+                        min,
+                        &disc_map,
+                        &mut disc_cursor,
+                        false,
+                        &int_vars,
+                        &lean_ctx,
+                    );
+                    let hi = emit_expr_lean(
+                        max,
+                        &disc_map,
+                        &mut disc_cursor,
+                        false,
+                        &int_vars,
+                        &lean_ctx,
+                    );
                     let op = if *inclusive { "≤" } else { "<" };
                     bound_hyps.push(format!("({lo} ≤ {vname} ∧ {vname} {op} {hi})"));
                 }
@@ -314,9 +373,17 @@ noncomputable def jurisIndex {α : Type} (xs : List α) (i : Int) : α :=
                     &mut disc_cursor,
                     true,
                     &int_vars,
+                    &lean_ctx,
                 ));
             }
-            let body_prop = emit_expr_lean(body, &disc_map, &mut disc_cursor, true, &int_vars);
+            let body_prop = emit_expr_lean(
+                body,
+                &disc_map,
+                &mut disc_cursor,
+                true,
+                &int_vars,
+                &lean_ctx,
+            );
 
             // Compute transitively referenced non-fixpoint rules and discretionary bound axioms
             let mut direct_calls = BTreeSet::new();
@@ -325,6 +392,21 @@ noncomputable def jurisIndex {α : Type} (xs : List α) (i : Int) : α :=
             }
             collect_expr_calls(body, &mut direct_calls);
             let transitive_rules = collect_transitive_rules(&direct_calls, &rule_map);
+
+            // Identify earlier verified theorems that characterize strict inner helper rules
+            // (rules transitively called by this theorem but not directly invoked at top level).
+            let mut helper_lemmas: Vec<String> = Vec::new();
+            let mut abstracted_helpers: BTreeSet<String> = BTreeSet::new();
+            for (prior_name, prior_rules) in &prior_theorems {
+                if !prior_rules.is_empty()
+                    && prior_rules
+                        .iter()
+                        .all(|r| transitive_rules.contains(r) && !direct_calls.contains(r))
+                {
+                    helper_lemmas.push(prior_name.clone());
+                    abstracted_helpers.extend(prior_rules.iter().cloned());
+                }
+            }
 
             let bound_axioms: Vec<&str> = disc_map
                 .iter()
@@ -338,12 +420,35 @@ noncomputable def jurisIndex {α : Type} (xs : List α) (i : Int) : α :=
                 let hyps = bound_hyps.join(" → ");
                 let _ = writeln!(out, " :\n    {hyps} → {body_prop} := by");
             }
+            let body_is_conj = matches!(
+                &body.kind,
+                ExprKind::Binary {
+                    op: BinaryOp::And,
+                    ..
+                }
+            );
+            let needs_nonneg_first = transitive_rules.iter().any(|rname| {
+                rule_map
+                    .get(rname.as_str())
+                    .is_some_and(|r| block_has_nonlinear_scaled_op(&r.decl.body))
+            });
             emit_synthesized_proof(
                 &mut out,
                 !bound_hyps.is_empty(),
+                &enum_vars,
+                body_is_conj,
+                needs_nonneg_first,
                 &transitive_rules,
+                &abstracted_helpers,
+                &helper_lemmas,
                 &bound_axioms,
             );
+
+            let direct_rule_calls: BTreeSet<String> = direct_calls
+                .into_iter()
+                .filter(|c| rule_map.contains_key(c.as_str()))
+                .collect();
+            prior_theorems.push((thm_name, direct_rule_calls));
         }
     }
 
@@ -468,10 +573,16 @@ fn find_lean_binary() -> Option<String> {
     None
 }
 
+#[allow(clippy::too_many_arguments)]
 fn emit_synthesized_proof(
     out: &mut String,
     has_hyps: bool,
+    enum_vars: &[String],
+    body_is_conj: bool,
+    needs_nonneg_first: bool,
     transitive_rules: &BTreeSet<String>,
+    abstracted_helpers: &BTreeSet<String>,
+    helper_lemmas: &[String],
     bound_axioms: &[&str],
 ) {
     if has_hyps {
@@ -480,32 +591,187 @@ fn emit_synthesized_proof(
     for (i, ax) in bound_axioms.iter().enumerate() {
         let _ = writeln!(out, "  have h_disc_bound_{} := {ax}_bounds", i + 1);
     }
-    let mut unfold_targets: Vec<String> = transitive_rules
+    let linear_builtins = [
+        "jurisMin",
+        "jurisMax",
+        "jurisClamp",
+        "jurisAbs",
+        "jurisFloorDollars",
+        "jurisCeilDollars",
+        "jurisRoundHalfUp",
+        "jurisDaysBetween",
+        "jurisPresumed",
+        "ExactNum",
+    ];
+    let mut full_targets: Vec<String> = transitive_rules
         .iter()
         .map(|r| sanitize_lean_id(r))
         .collect();
-    unfold_targets.extend(
-        [
-            "jurisMin",
-            "jurisMax",
-            "jurisClamp",
-            "jurisAbs",
-            "jurisMulScaled",
-            "jurisDivScaled",
-            "jurisFloorDollars",
-            "jurisCeilDollars",
-            "jurisRoundHalfUp",
-            "jurisDaysBetween",
-            "jurisPresumed",
-        ]
-        .into_iter()
-        .map(String::from),
-    );
-    let _ = writeln!(out, "  dsimp only [{}]", unfold_targets.join(", "));
-    out.push_str("  first\n");
-    out.push_str("  | grind\n");
-    out.push_str("  | (simp_all [ExactNum]; omega)\n");
-    out.push_str("  | decide\n\n");
+    full_targets.extend(linear_builtins.iter().map(|s| (*s).to_string()));
+    full_targets.push("jurisMulScaled".to_string());
+    full_targets.push("jurisDivScaled".to_string());
+
+    let mut nonneg_targets: Vec<String> = transitive_rules
+        .iter()
+        .map(|r| sanitize_lean_id(r))
+        .collect();
+    nonneg_targets.extend(linear_builtins.iter().map(|s| (*s).to_string()));
+
+    let mut open_groups = 0usize;
+    for ev in enum_vars {
+        let _ = writeln!(out, "  cases {ev} <;> (");
+        open_groups += 1;
+    }
+    if body_is_conj {
+        let pad = "  ".repeat(open_groups + 1);
+        let _ = writeln!(out, "{pad}constructor <;> (");
+        open_groups += 1;
+    }
+    let indent = "  ".repeat(open_groups + 1);
+
+    if !helper_lemmas.is_empty() && !abstracted_helpers.is_empty() {
+        let mut modular_targets: Vec<String> = transitive_rules
+            .iter()
+            .filter(|r| !abstracted_helpers.contains(*r))
+            .map(|r| sanitize_lean_id(r))
+            .collect();
+        modular_targets.extend(linear_builtins.iter().map(|s| (*s).to_string()));
+        modular_targets.push("jurisMulScaled".to_string());
+        modular_targets.push("jurisDivScaled".to_string());
+        let _ = writeln!(out, "{indent}first");
+        let _ = writeln!(
+            out,
+            "{indent}| (dsimp only [{}] at *; grind [{}])",
+            modular_targets.join(", "),
+            helper_lemmas.join(", ")
+        );
+        let _ = writeln!(
+            out,
+            "{indent}| (dsimp only [{}] at *; grind)",
+            nonneg_targets.join(", ")
+        );
+        let _ = writeln!(
+            out,
+            "{indent}| (dsimp only [{}] at *; first | grind | (simp_all; omega) | decide)",
+            full_targets.join(", ")
+        );
+    } else if needs_nonneg_first {
+        let _ = writeln!(out, "{indent}first");
+        let _ = writeln!(
+            out,
+            "{indent}| (dsimp only [{}] at *; grind)",
+            nonneg_targets.join(", ")
+        );
+        let _ = writeln!(
+            out,
+            "{indent}| (dsimp only [{}] at *; grind)",
+            full_targets.join(", ")
+        );
+        let _ = writeln!(
+            out,
+            "{indent}| (dsimp only [{}] at *; simp_all; omega)",
+            full_targets.join(", ")
+        );
+        let _ = writeln!(
+            out,
+            "{indent}| (dsimp only [{}] at *; decide)",
+            full_targets.join(", ")
+        );
+    } else {
+        let _ = writeln!(out, "{indent}first");
+        let _ = writeln!(
+            out,
+            "{indent}| (dsimp only [{}] at *; grind)",
+            full_targets.join(", ")
+        );
+        let _ = writeln!(
+            out,
+            "{indent}| (dsimp only [{}] at *; grind)",
+            nonneg_targets.join(", ")
+        );
+        let _ = writeln!(
+            out,
+            "{indent}| (dsimp only [{}] at *; simp_all; omega)",
+            full_targets.join(", ")
+        );
+        let _ = writeln!(
+            out,
+            "{indent}| (dsimp only [{}] at *; decide)",
+            full_targets.join(", ")
+        );
+    }
+
+    for i in (0..open_groups).rev() {
+        let pad = "  ".repeat(i + 1);
+        let _ = writeln!(out, "{pad})");
+    }
+    out.push('\n');
+}
+
+fn block_has_nonlinear_scaled_op(block: &Block) -> bool {
+    for stmt in &block.stmts {
+        let hit = match stmt {
+            Stmt::Let { value, .. } | Stmt::Return { value, .. } => {
+                expr_has_nonlinear_scaled_op(value)
+            }
+            Stmt::Require {
+                cond, else_expr, ..
+            } => expr_has_nonlinear_scaled_op(cond) || expr_has_nonlinear_scaled_op(else_expr),
+            Stmt::Expr { expr, .. } => expr_has_nonlinear_scaled_op(expr),
+        };
+        if hit {
+            return true;
+        }
+    }
+    block
+        .tail
+        .as_deref()
+        .is_some_and(expr_has_nonlinear_scaled_op)
+}
+
+fn expr_has_nonlinear_scaled_op(expr: &Expr) -> bool {
+    match &expr.kind {
+        ExprKind::Binary {
+            op: BinaryOp::Div,
+            left,
+            right,
+        } => {
+            !is_const_scaled_lit(right)
+                || expr_has_nonlinear_scaled_op(left)
+                || expr_has_nonlinear_scaled_op(right)
+        }
+        ExprKind::Binary {
+            op: BinaryOp::Mul,
+            left,
+            right,
+        } => {
+            (!is_const_scaled_lit(left) && !is_const_scaled_lit(right))
+                || expr_has_nonlinear_scaled_op(left)
+                || expr_has_nonlinear_scaled_op(right)
+        }
+        ExprKind::Binary { left, right, .. } => {
+            expr_has_nonlinear_scaled_op(left) || expr_has_nonlinear_scaled_op(right)
+        }
+        ExprKind::If {
+            cond,
+            then_branch,
+            else_branch,
+        } => {
+            expr_has_nonlinear_scaled_op(cond)
+                || block_has_nonlinear_scaled_op(then_branch)
+                || else_branch
+                    .as_deref()
+                    .is_some_and(expr_has_nonlinear_scaled_op)
+        }
+        ExprKind::Match { scrutinee, arms } => {
+            expr_has_nonlinear_scaled_op(scrutinee)
+                || arms.iter().any(|a| expr_has_nonlinear_scaled_op(&a.body))
+        }
+        ExprKind::Block(b) => block_has_nonlinear_scaled_op(b),
+        ExprKind::Call { args, .. } => args.iter().any(expr_has_nonlinear_scaled_op),
+        ExprKind::Unary { expr: inner, .. } => expr_has_nonlinear_scaled_op(inner),
+        _ => false,
+    }
 }
 
 fn collect_transitive_rules(
@@ -717,6 +983,7 @@ fn emit_rule(
     is_noncomputable: bool,
     disc_map: &[DiscAxiomInfo],
     disc_cursor: &mut usize,
+    ctx: &LeanEmitCtx,
 ) {
     let mut doc = format!("Authority: {} | Domain: {}", rule.authority, rule.domain);
     if let Some(cite) = &rule.decl.cite {
@@ -735,13 +1002,20 @@ fn emit_rule(
     let _ = write!(out, "{kw} {}", sanitize_lean_id(&rule.name));
     let mut int_vars = BTreeSet::new();
     for (pname, pty) in &rule.param_types {
-        if matches!(pty.base_type(), Ty::Int | Ty::Date) {
+        if matches!(pty.base_type(), Ty::Int | Ty::Date | Ty::Duration) {
             int_vars.insert(pname.clone());
         }
         let _ = write!(out, " ({} : {})", sanitize_lean_id(pname), ty_to_lean(pty));
     }
     let _ = writeln!(out, " : {} :=", ty_to_lean(&rule.return_type));
-    let body_str = emit_block_lean(&rule.decl.body, disc_map, disc_cursor, &int_vars);
+    let body_str = emit_block_lean(
+        &rule.decl.body,
+        disc_map,
+        disc_cursor,
+        false,
+        &int_vars,
+        ctx,
+    );
     for line in body_str.lines() {
         let _ = writeln!(out, "  {line}");
     }
@@ -752,14 +1026,18 @@ fn emit_block_lean(
     block: &Block,
     disc_map: &[DiscAxiomInfo],
     disc_cursor: &mut usize,
+    as_prop: bool,
     int_vars: &BTreeSet<String>,
+    ctx: &LeanEmitCtx,
 ) -> String {
     emit_stmts_lean(
         &block.stmts,
         block.tail.as_deref(),
         disc_map,
         disc_cursor,
+        as_prop,
         int_vars,
+        ctx,
     )
 }
 
@@ -768,12 +1046,14 @@ fn emit_stmts_lean(
     tail: Option<&Expr>,
     disc_map: &[DiscAxiomInfo],
     disc_cursor: &mut usize,
+    as_prop: bool,
     int_vars: &BTreeSet<String>,
+    ctx: &LeanEmitCtx,
 ) -> String {
     if stmts.is_empty() {
         return tail.map_or_else(
-            || "()".to_string(),
-            |t| emit_expr_lean(t, disc_map, disc_cursor, false, int_vars),
+            || if as_prop { "True" } else { "()" }.to_string(),
+            |t| emit_expr_lean(t, disc_map, disc_cursor, as_prop, int_vars, ctx),
         );
     }
     let (first, rest) = (&stmts[0], &stmts[1..]);
@@ -781,51 +1061,106 @@ fn emit_stmts_lean(
         Stmt::Let {
             name, ty, value, ..
         } => {
-            let v = emit_expr_lean(value, disc_map, disc_cursor, false, int_vars);
+            let v = emit_expr_lean(value, disc_map, disc_cursor, false, int_vars, ctx);
             let mut next_ints = int_vars.clone();
-            if is_unscaled_int_expr(value, int_vars)
+            if is_unscaled_int_expr(value, int_vars, ctx)
                 || ty.as_ref().is_some_and(
                     |t| matches!(t, TypeExpr::Named(n, _) if n == "Int" || n == "Date"),
                 )
             {
                 next_ints.insert(name.clone());
             }
-            let cont = emit_stmts_lean(rest, tail, disc_map, disc_cursor, &next_ints);
+            let cont = emit_stmts_lean(rest, tail, disc_map, disc_cursor, as_prop, &next_ints, ctx);
             format!("let {} := {v}\n{cont}", sanitize_lean_id(name))
         }
         Stmt::Require {
             cond, else_expr, ..
         } => {
-            let c = emit_expr_lean(cond, disc_map, disc_cursor, false, int_vars);
-            let e = emit_expr_lean(else_expr, disc_map, disc_cursor, false, int_vars);
-            let cont = emit_stmts_lean(rest, tail, disc_map, disc_cursor, int_vars);
+            let c = emit_expr_lean(cond, disc_map, disc_cursor, false, int_vars, ctx);
+            let e = emit_expr_lean(else_expr, disc_map, disc_cursor, as_prop, int_vars, ctx);
+            let cont = emit_stmts_lean(rest, tail, disc_map, disc_cursor, as_prop, int_vars, ctx);
             format!("if !({c}) then {e} else\n{cont}")
         }
-        Stmt::Return { value, .. } => emit_expr_lean(value, disc_map, disc_cursor, false, int_vars),
+        Stmt::Return { value, .. } => {
+            emit_expr_lean(value, disc_map, disc_cursor, as_prop, int_vars, ctx)
+        }
         Stmt::Expr { expr, .. } => {
-            let v = emit_expr_lean(expr, disc_map, disc_cursor, false, int_vars);
+            let v = emit_expr_lean(
+                expr,
+                disc_map,
+                disc_cursor,
+                as_prop && rest.is_empty() && tail.is_none(),
+                int_vars,
+                ctx,
+            );
             if rest.is_empty() && tail.is_none() {
                 v
             } else {
-                let cont = emit_stmts_lean(rest, tail, disc_map, disc_cursor, int_vars);
+                let cont =
+                    emit_stmts_lean(rest, tail, disc_map, disc_cursor, as_prop, int_vars, ctx);
                 format!("let _ := {v}\n{cont}")
             }
         }
     }
 }
 
-fn is_unscaled_int_expr(expr: &Expr, int_vars: &BTreeSet<String>) -> bool {
+fn is_unscaled_int_expr(expr: &Expr, int_vars: &BTreeSet<String>, ctx: &LeanEmitCtx) -> bool {
     match &expr.kind {
         ExprKind::IntLit(_) | ExprKind::DateLit(_) | ExprKind::DurationLit { .. } => true,
         ExprKind::Ident(n) => int_vars.contains(n),
+        ExprKind::FieldAccess { field, .. } => ctx.int_fields.contains(field),
         ExprKind::Unary {
             op: UnaryOp::Neg,
             expr: inner,
-        } => is_unscaled_int_expr(inner, int_vars),
-        ExprKind::Call { callee, .. } => matches!(
-            &callee.kind,
-            ExprKind::Ident(n) if n == "days_between" || n == "len"
-        ),
+        } => is_unscaled_int_expr(inner, int_vars, ctx),
+        ExprKind::Binary {
+            op: BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul,
+            left,
+            right,
+        } => {
+            is_unscaled_int_expr(left, int_vars, ctx) && is_unscaled_int_expr(right, int_vars, ctx)
+        }
+        ExprKind::If {
+            then_branch,
+            else_branch,
+            ..
+        } => {
+            let then_int = then_branch
+                .tail
+                .as_deref()
+                .is_some_and(|t| is_unscaled_int_expr(t, int_vars, ctx));
+            let else_int = else_branch
+                .as_deref()
+                .is_some_and(|e| is_unscaled_int_expr(e, int_vars, ctx));
+            then_int && else_int
+        }
+        ExprKind::Call { callee, args } => match &callee.kind {
+            ExprKind::Ident(n) if n == "days_between" || n == "len" => true,
+            ExprKind::Ident(n) if matches!(n.as_str(), "min" | "max" | "clamp" | "abs") => {
+                !args.is_empty() && args.iter().all(|a| is_unscaled_int_expr(a, int_vars, ctx))
+            }
+            ExprKind::Ident(n) => ctx.int_rules.contains(n),
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+fn is_const_scaled_lit(expr: &Expr) -> bool {
+    match &expr.kind {
+        ExprKind::DecimalLit(_)
+        | ExprKind::MoneyLit { .. }
+        | ExprKind::PercentLit(_)
+        | ExprKind::PhysicalLit { .. } => true,
+        ExprKind::Unary {
+            op: UnaryOp::Neg,
+            expr: inner,
+        } => is_const_scaled_lit(inner),
+        ExprKind::Binary {
+            op: BinaryOp::Add | BinaryOp::Sub,
+            left,
+            right,
+        } => is_const_scaled_lit(left) && is_const_scaled_lit(right),
         _ => false,
     }
 }
@@ -839,6 +1174,7 @@ fn emit_expr_lean(
     disc_cursor: &mut usize,
     as_prop: bool,
     int_vars: &BTreeSet<String>,
+    ctx: &LeanEmitCtx,
 ) -> String {
     match &expr.kind {
         ExprKind::BoolLit(b) => {
@@ -875,7 +1211,7 @@ fn emit_expr_lean(
         ExprKind::ListLit(elems) => {
             let parts: Vec<String> = elems
                 .iter()
-                .map(|e| emit_expr_lean(e, disc_map, disc_cursor, false, int_vars))
+                .map(|e| emit_expr_lean(e, disc_map, disc_cursor, false, int_vars, ctx))
                 .collect();
             format!("[{}]", parts.join(", "))
         }
@@ -886,7 +1222,7 @@ fn emit_expr_lean(
                     format!(
                         "{} := {}",
                         sanitize_lean_id(k),
-                        emit_expr_lean(v, disc_map, disc_cursor, false, int_vars)
+                        emit_expr_lean(v, disc_map, disc_cursor, false, int_vars, ctx)
                     )
                 })
                 .collect();
@@ -895,7 +1231,7 @@ fn emit_expr_lean(
         ExprKind::FieldAccess { target, field } => {
             let access = format!(
                 "{}.{}",
-                emit_expr_lean(target, disc_map, disc_cursor, false, int_vars),
+                emit_expr_lean(target, disc_map, disc_cursor, false, int_vars, ctx),
                 sanitize_lean_id(field)
             );
             if as_prop {
@@ -905,8 +1241,8 @@ fn emit_expr_lean(
             }
         }
         ExprKind::Index { target, index } => {
-            let t = emit_expr_lean(target, disc_map, disc_cursor, false, int_vars);
-            let i = emit_expr_lean(index, disc_map, disc_cursor, false, int_vars);
+            let t = emit_expr_lean(target, disc_map, disc_cursor, false, int_vars, ctx);
+            let i = emit_expr_lean(index, disc_map, disc_cursor, false, int_vars, ctx);
             let idx_expr = format!("(jurisIndex ({t}) ({i}))");
             if as_prop {
                 format!("({idx_expr} = true)")
@@ -917,24 +1253,31 @@ fn emit_expr_lean(
         ExprKind::Unary { op, expr: inner } => match op {
             UnaryOp::Not => {
                 if as_prop {
-                    let v = emit_expr_lean(inner, disc_map, disc_cursor, true, int_vars);
+                    let v = emit_expr_lean(inner, disc_map, disc_cursor, true, int_vars, ctx);
                     format!("(¬ {v})")
                 } else {
-                    let v = emit_expr_lean(inner, disc_map, disc_cursor, false, int_vars);
+                    let v = emit_expr_lean(inner, disc_map, disc_cursor, false, int_vars, ctx);
                     format!("(!({v}))")
                 }
             }
             UnaryOp::Neg => {
-                let v = emit_expr_lean(inner, disc_map, disc_cursor, false, int_vars);
+                let v = emit_expr_lean(inner, disc_map, disc_cursor, false, int_vars, ctx);
                 format!("(-({v}))")
             }
         },
-        ExprKind::Binary { op, left, right } => {
-            emit_binary_lean(*op, left, right, disc_map, disc_cursor, as_prop, int_vars)
-        }
+        ExprKind::Binary { op, left, right } => emit_binary_lean(
+            *op,
+            left,
+            right,
+            disc_map,
+            disc_cursor,
+            as_prop,
+            int_vars,
+            ctx,
+        ),
         ExprKind::InList { item, list } => {
-            let i = emit_expr_lean(item, disc_map, disc_cursor, false, int_vars);
-            let l = emit_expr_lean(list, disc_map, disc_cursor, false, int_vars);
+            let i = emit_expr_lean(item, disc_map, disc_cursor, false, int_vars, ctx);
+            let l = emit_expr_lean(list, disc_map, disc_cursor, false, int_vars, ctx);
             let b = format!("({l}.contains {i})");
             if as_prop { format!("({b} = true)") } else { b }
         }
@@ -943,21 +1286,24 @@ fn emit_expr_lean(
             then_branch,
             else_branch,
         } => {
-            let c = emit_expr_lean(cond, disc_map, disc_cursor, false, int_vars);
-            let t = emit_block_lean(then_branch, disc_map, disc_cursor, int_vars);
+            let c = emit_expr_lean(cond, disc_map, disc_cursor, false, int_vars, ctx);
+            let t = emit_block_lean(then_branch, disc_map, disc_cursor, as_prop, int_vars, ctx);
             let e = else_branch.as_ref().map_or_else(
-                || "()".to_string(),
-                |eb| emit_expr_lean(eb, disc_map, disc_cursor, false, int_vars),
+                || if as_prop { "True" } else { "()" }.to_string(),
+                |eb| emit_expr_lean(eb, disc_map, disc_cursor, as_prop, int_vars, ctx),
             );
             format!("(if {c} then {t} else {e})")
         }
         ExprKind::Match { scrutinee, arms } => {
-            emit_match_lean(scrutinee, arms, disc_map, disc_cursor, int_vars)
+            emit_match_lean(scrutinee, arms, disc_map, disc_cursor, int_vars, ctx)
         }
-        ExprKind::Block(b) => format!("({})", emit_block_lean(b, disc_map, disc_cursor, int_vars)),
+        ExprKind::Block(b) => format!(
+            "({})",
+            emit_block_lean(b, disc_map, disc_cursor, as_prop, int_vars, ctx)
+        ),
         ExprKind::Lambda { params, body } => {
             let ps: Vec<String> = params.iter().map(|p| sanitize_lean_id(p)).collect();
-            let b = emit_expr_lean(body, disc_map, disc_cursor, false, int_vars);
+            let b = emit_expr_lean(body, disc_map, disc_cursor, false, int_vars, ctx);
             format!("(fun {} => {b})", ps.join(" "))
         }
         ExprKind::Presumed {
@@ -965,8 +1311,8 @@ fn emit_expr_lean(
             rebuttal,
             ..
         } => {
-            let d = emit_expr_lean(default_expr, disc_map, disc_cursor, false, int_vars);
-            let r = emit_expr_lean(rebuttal, disc_map, disc_cursor, false, int_vars);
+            let d = emit_expr_lean(default_expr, disc_map, disc_cursor, false, int_vars, ctx);
+            let r = emit_expr_lean(rebuttal, disc_map, disc_cursor, false, int_vars, ctx);
             let b = format!("(jurisPresumed {d} {r})");
             if as_prop { format!("({b} = true)") } else { b }
         }
@@ -979,8 +1325,8 @@ fn emit_expr_lean(
 
             let mut acc = ax;
             for sh in d.safe_harbors.iter().rev() {
-                let c = emit_expr_lean(&sh.condition, disc_map, disc_cursor, false, int_vars);
-                let r = emit_expr_lean(&sh.result, disc_map, disc_cursor, false, int_vars);
+                let c = emit_expr_lean(&sh.condition, disc_map, disc_cursor, false, int_vars, ctx);
+                let r = emit_expr_lean(&sh.result, disc_map, disc_cursor, false, int_vars, ctx);
                 acc = format!("(if {c} then {r} else {acc})");
             }
             if as_prop {
@@ -997,7 +1343,7 @@ fn emit_expr_lean(
             if raw_name == "evidence"
                 && let Some(first) = args.first()
             {
-                return emit_expr_lean(first, disc_map, disc_cursor, as_prop, int_vars);
+                return emit_expr_lean(first, disc_map, disc_cursor, as_prop, int_vars, ctx);
             }
             let mapped_name = match raw_name {
                 "min" => "jurisMin".to_string(),
@@ -1012,14 +1358,14 @@ fn emit_expr_lean(
                 "filter" => "jurisFilter".to_string(),
                 "any" => "jurisAny".to_string(),
                 "all" => "jurisAll".to_string(),
-                _ => emit_expr_lean(callee, disc_map, disc_cursor, false, int_vars),
+                _ => emit_expr_lean(callee, disc_map, disc_cursor, false, int_vars, ctx),
             };
             let a: Vec<String> = args
                 .iter()
                 .map(|x| {
                     format!(
                         "({})",
-                        emit_expr_lean(x, disc_map, disc_cursor, false, int_vars)
+                        emit_expr_lean(x, disc_map, disc_cursor, false, int_vars, ctx)
                     )
                 })
                 .collect();
@@ -1052,6 +1398,7 @@ fn emit_expr_lean(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn emit_binary_lean(
     op: BinaryOp,
     left: &Expr,
@@ -1060,11 +1407,12 @@ fn emit_binary_lean(
     disc_cursor: &mut usize,
     as_prop: bool,
     int_vars: &BTreeSet<String>,
+    ctx: &LeanEmitCtx,
 ) -> String {
     match op {
         BinaryOp::And => {
-            let l = emit_expr_lean(left, disc_map, disc_cursor, as_prop, int_vars);
-            let r = emit_expr_lean(right, disc_map, disc_cursor, as_prop, int_vars);
+            let l = emit_expr_lean(left, disc_map, disc_cursor, as_prop, int_vars, ctx);
+            let r = emit_expr_lean(right, disc_map, disc_cursor, as_prop, int_vars, ctx);
             if as_prop {
                 format!("({l} ∧ {r})")
             } else {
@@ -1072,8 +1420,8 @@ fn emit_binary_lean(
             }
         }
         BinaryOp::Or => {
-            let l = emit_expr_lean(left, disc_map, disc_cursor, as_prop, int_vars);
-            let r = emit_expr_lean(right, disc_map, disc_cursor, as_prop, int_vars);
+            let l = emit_expr_lean(left, disc_map, disc_cursor, as_prop, int_vars, ctx);
+            let r = emit_expr_lean(right, disc_map, disc_cursor, as_prop, int_vars, ctx);
             if as_prop {
                 format!("({l} ∨ {r})")
             } else {
@@ -1081,8 +1429,8 @@ fn emit_binary_lean(
             }
         }
         BinaryOp::Eq | BinaryOp::Ne | BinaryOp::Lt | BinaryOp::Le | BinaryOp::Gt | BinaryOp::Ge => {
-            let l = emit_expr_lean(left, disc_map, disc_cursor, false, int_vars);
-            let r = emit_expr_lean(right, disc_map, disc_cursor, false, int_vars);
+            let l = emit_expr_lean(left, disc_map, disc_cursor, false, int_vars, ctx);
+            let r = emit_expr_lean(right, disc_map, disc_cursor, false, int_vars, ctx);
             if as_prop {
                 let sym = match op {
                     BinaryOp::Ne => "≠",
@@ -1105,26 +1453,30 @@ fn emit_binary_lean(
             }
         }
         BinaryOp::Mul => {
-            let l = emit_expr_lean(left, disc_map, disc_cursor, false, int_vars);
-            let r = emit_expr_lean(right, disc_map, disc_cursor, false, int_vars);
-            if is_unscaled_int_expr(left, int_vars) || is_unscaled_int_expr(right, int_vars) {
+            let l = emit_expr_lean(left, disc_map, disc_cursor, false, int_vars, ctx);
+            let r = emit_expr_lean(right, disc_map, disc_cursor, false, int_vars, ctx);
+            if is_unscaled_int_expr(left, int_vars, ctx)
+                || is_unscaled_int_expr(right, int_vars, ctx)
+            {
                 format!("({l} * {r})")
+            } else if is_const_scaled_lit(left) || is_const_scaled_lit(right) {
+                format!("((({l}) * ({r})) / 1000000)")
             } else {
                 format!("(jurisMulScaled ({l}) ({r}))")
             }
         }
         BinaryOp::Div => {
-            let l = emit_expr_lean(left, disc_map, disc_cursor, false, int_vars);
-            let r = emit_expr_lean(right, disc_map, disc_cursor, false, int_vars);
-            if is_unscaled_int_expr(right, int_vars) {
+            let l = emit_expr_lean(left, disc_map, disc_cursor, false, int_vars, ctx);
+            let r = emit_expr_lean(right, disc_map, disc_cursor, false, int_vars, ctx);
+            if is_unscaled_int_expr(right, int_vars, ctx) {
                 format!("({l} / {r})")
             } else {
                 format!("(jurisDivScaled ({l}) ({r}))")
             }
         }
         BinaryOp::Add | BinaryOp::Sub => {
-            let l = emit_expr_lean(left, disc_map, disc_cursor, false, int_vars);
-            let r = emit_expr_lean(right, disc_map, disc_cursor, false, int_vars);
+            let l = emit_expr_lean(left, disc_map, disc_cursor, false, int_vars, ctx);
+            let r = emit_expr_lean(right, disc_map, disc_cursor, false, int_vars, ctx);
             let sym = match op {
                 BinaryOp::Sub => "-",
                 _ => "+",
@@ -1140,8 +1492,9 @@ fn emit_match_lean(
     disc_map: &[DiscAxiomInfo],
     disc_cursor: &mut usize,
     int_vars: &BTreeSet<String>,
+    ctx: &LeanEmitCtx,
 ) -> String {
-    let s = emit_expr_lean(scrutinee, disc_map, disc_cursor, false, int_vars);
+    let s = emit_expr_lean(scrutinee, disc_map, disc_cursor, false, int_vars, ctx);
     let mut out = format!("(match {s} with");
     for arm in arms {
         let pat = match &arm.pattern {
@@ -1156,7 +1509,7 @@ fn emit_match_lean(
             Pattern::IntLit(i) => i.to_string(),
             Pattern::StringLit(st) => format!("\"{st}\""),
         };
-        let body = emit_expr_lean(&arm.body, disc_map, disc_cursor, false, int_vars);
+        let body = emit_expr_lean(&arm.body, disc_map, disc_cursor, false, int_vars, ctx);
         let _ = write!(out, " | {pat} => {body}");
     }
     out.push(')');
@@ -1377,6 +1730,58 @@ verify "Bounded penalty" {
                 report.verified,
                 "Lean 4 kernel verification failed: errors={:?}, sorry_count={}",
                 report.errors, report.sorry_count
+            );
+            assert_eq!(report.sorry_count, 0);
+        }
+    }
+
+    #[test]
+    fn lean4_preserves_unscaled_int_arithmetic_and_verifies_enum_and_bilinear_nonneg() {
+        let src = r#"
+enum Tier { Basic, Plus }
+
+pure rule fpl_base(size: Int) -> Money<USD> {
+    let members = max(1, size);
+    $15_000.00 + $5_000.00 * (members - 1)
+}
+
+pure rule subsidy(t: Tier, income: Money<USD>, size: Int, premium: Money<USD>) -> Money<USD> {
+    let fpl = fpl_base(size);
+    let ratio = (income - fpl) / fpl;
+    let contrib = match t {
+        Tier::Basic => income * (0.02 + 0.05 * max(0.0, ratio)),
+        Tier::Plus => income * 5%,
+    };
+    if income < fpl { $0.00 } else { max($0.00, premium - contrib) }
+}
+
+verify "Subsidy is always between $0 and premium across all tiers" {
+    forall t: Tier,
+           income: Money<USD> in $0.00..=$200_000.00,
+           premium: Money<USD> in $0.00..=$30_000.00
+    {
+        subsidy(t, income, 4, premium) >= $0.00
+        && subsidy(t, income, 4, premium) <= premium
+    }
+}
+"#;
+        let prog = parse_source(src, "fpl_enum.law").unwrap();
+        let checked = check_program(&prog).unwrap();
+        let lean = export_lean4(&checked);
+        // Unscaled Int multiplication `(members - 1)` must NOT go through `jurisMulScaled`!
+        assert!(
+            lean.contains("(5000000000 * (members - 1))"),
+            "expected unscaled Int multiplication for `(members - 1)`, got:\n{lean}"
+        );
+        assert!(lean.contains("cases t <;>"));
+        assert!(lean.contains("grind_pattern jurisMulScaled_nonneg"));
+
+        let report = verify_lean4(&lean);
+        if report.lean_available {
+            assert!(
+                report.verified,
+                "Lean 4 verification failed: errors={:?}",
+                report.errors
             );
             assert_eq!(report.sorry_count, 0);
         }

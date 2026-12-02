@@ -1,6 +1,6 @@
 use crate::deontic_smt::{format_finding_detail, verify_deontic_smt};
 use crate::emitter::{SmtEmitter, resolve_smt_type};
-use crate::solver::{SmtStatus, SolverEngine, run_smt2};
+use crate::solver::{SmtRunResult, SmtStatus, SolverEngine, run_smt2_batch};
 use juris_core::bitemporal::{find_retroactive_items, find_static_rule_conflicts};
 use juris_core::ir::CheckedProgram;
 use juris_eval::check_deontic_consistency;
@@ -101,11 +101,43 @@ impl VerificationReport {
 }
 
 /// Verify all `verify "..." { ... }` blocks declared in a [`CheckedProgram`].
+///
+/// Batches all `forall` SMT-LIB2 queries through [`run_smt2_batch`] so solver startup
+/// is amortized across every universal property in the program.
 pub fn verify_program(program: &CheckedProgram) -> VerificationReport {
-    let mut results = Vec::new();
-    for v in &program.verifies {
-        results.push(verify_single(program, v));
+    let mut results: Vec<Option<PropertyResult>> = vec![None; program.verifies.len()];
+    let mut pending_smt: Vec<(usize, String, String, Vec<String>)> = Vec::new();
+
+    for (idx, v) in program.verifies.iter().enumerate() {
+        match &v.kind {
+            VerifyKind::Forall { vars, guard, body } => {
+                match prepare_forall_query(program, v, vars, guard.as_deref(), body) {
+                    Ok((script, tracked)) => {
+                        pending_smt.push((idx, v.name.clone(), script, tracked));
+                    }
+                    Err(err_res) => {
+                        results[idx] = Some(*err_res);
+                    }
+                }
+            }
+            _ => {
+                results[idx] = Some(verify_non_forall(program, v));
+            }
+        }
     }
+
+    if !pending_smt.is_empty() {
+        let batch_input: Vec<(String, Vec<String>)> = pending_smt
+            .iter()
+            .map(|(_, _, script, tracked)| (script.clone(), tracked.clone()))
+            .collect();
+        let batch_runs = run_smt2_batch(&batch_input);
+        for ((idx, name, _, _), run) in pending_smt.into_iter().zip(batch_runs) {
+            results[idx] = Some(smt_run_to_property_result(name, run));
+        }
+    }
+
+    let results: Vec<PropertyResult> = results.into_iter().flatten().collect();
     let proved = results
         .iter()
         .filter(|r| r.outcome == VerifyOutcome::Proved)
@@ -134,7 +166,124 @@ pub fn verify_program(program: &CheckedProgram) -> VerificationReport {
     }
 }
 
-fn verify_single(program: &CheckedProgram, decl: &VerifyDecl) -> PropertyResult {
+fn prepare_forall_query(
+    program: &CheckedProgram,
+    decl: &VerifyDecl,
+    vars: &[juris_syntax::ast::QuantVar],
+    guard: Option<&juris_syntax::ast::Expr>,
+    body: &juris_syntax::ast::Expr,
+) -> Result<(String, Vec<String>), Box<PropertyResult>> {
+    let mut emitter = SmtEmitter::new(program);
+    let mut env = BTreeMap::new();
+
+    for qv in vars {
+        let ty = resolve_smt_type(program, &qv.ty);
+        match emitter.declare_var(&qv.name, &ty) {
+            Ok(v) => {
+                env.insert(qv.name.clone(), v);
+            }
+            Err(e) => {
+                return Err(Box::new(PropertyResult {
+                    name: decl.name.clone(),
+                    outcome: VerifyOutcome::Inconclusive,
+                    engine: "smt-emitter".to_string(),
+                    summary: e,
+                    counterexample: None,
+                    smt2_script: None,
+                }));
+            }
+        }
+    }
+
+    let guard_smt = match guard {
+        Some(g) => match emitter.emit_expr(g, &env).and_then(|v| v.as_atom()) {
+            Ok(s) => Some(s),
+            Err(e) => {
+                return Err(Box::new(PropertyResult {
+                    name: decl.name.clone(),
+                    outcome: VerifyOutcome::Inconclusive,
+                    engine: "smt-emitter".to_string(),
+                    summary: e,
+                    counterexample: None,
+                    smt2_script: None,
+                }));
+            }
+        },
+        None => None,
+    };
+
+    let body_smt = match emitter.emit_expr(body, &env).and_then(|v| v.as_atom()) {
+        Ok(s) => s,
+        Err(e) => {
+            return Err(Box::new(PropertyResult {
+                name: decl.name.clone(),
+                outcome: VerifyOutcome::Inconclusive,
+                engine: "smt-emitter".to_string(),
+                summary: e,
+                counterexample: None,
+                smt2_script: None,
+            }));
+        }
+    };
+
+    let negated_goal = guard_smt.map_or_else(
+        || format!("(not {body_smt})"),
+        |g| format!("(and {g} (not {body_smt}))"),
+    );
+    let script = emitter.build_script(&negated_goal);
+    let tracked: Vec<String> = emitter
+        .tracked_vars
+        .iter()
+        .map(|(n, _)| n.clone())
+        .collect();
+    Ok((script, tracked))
+}
+
+fn smt_run_to_property_result(name: String, run: SmtRunResult) -> PropertyResult {
+    match run.status {
+        SmtStatus::Unsat => PropertyResult {
+            name,
+            outcome: VerifyOutcome::Proved,
+            engine: run.engine.to_string(),
+            summary: "universally proved (unsat on negated property across all valid inputs and bounded discretionary values)".to_string(),
+            counterexample: None,
+            smt2_script: Some(run.smt2_script),
+        },
+        SmtStatus::Sat(model) => PropertyResult {
+            name,
+            outcome: VerifyOutcome::CounterexampleFound,
+            engine: run.engine.to_string(),
+            summary: "property VIOLATED — solver found concrete counterexample!".to_string(),
+            counterexample: Some(model),
+            smt2_script: Some(run.smt2_script),
+        },
+        SmtStatus::Unknown(reason) => {
+            if run.engine == SolverEngine::PureRustFallback {
+                PropertyResult {
+                    name,
+                    outcome: VerifyOutcome::Inconclusive,
+                    engine: run.engine.to_string(),
+                    summary: format!(
+                        "SMT-LIB2 script emitted; install `z3` or `cvc5` for automated proof ({reason})"
+                    ),
+                    counterexample: None,
+                    smt2_script: Some(run.smt2_script),
+                }
+            } else {
+                PropertyResult {
+                    name,
+                    outcome: VerifyOutcome::Inconclusive,
+                    engine: run.engine.to_string(),
+                    summary: format!("solver returned unknown: {reason}"),
+                    counterexample: None,
+                    smt2_script: Some(run.smt2_script),
+                }
+            }
+        }
+    }
+}
+
+fn verify_non_forall(program: &CheckedProgram, decl: &VerifyDecl) -> PropertyResult {
     match &decl.kind {
         VerifyKind::ForbidRetroactive { domain } => {
             let (retro_rules, retro_repeals) = find_retroactive_items(program, domain.as_deref());
@@ -329,113 +478,13 @@ fn verify_single(program: &CheckedProgram, decl: &VerifyDecl) -> PropertyResult 
                 }
             }
         }
-        VerifyKind::Forall { vars, guard, body } => {
-            let mut emitter = SmtEmitter::new(program);
-            let mut env = BTreeMap::new();
-
-            for qv in vars {
-                let ty = resolve_smt_type(program, &qv.ty);
-                match emitter.declare_var(&qv.name, &ty) {
-                    Ok(v) => {
-                        env.insert(qv.name.clone(), v);
-                    }
-                    Err(e) => {
-                        return PropertyResult {
-                            name: decl.name.clone(),
-                            outcome: VerifyOutcome::Inconclusive,
-                            engine: "smt-emitter".to_string(),
-                            summary: e,
-                            counterexample: None,
-                            smt2_script: None,
-                        };
-                    }
-                }
-            }
-
-            let guard_smt = match guard {
-                Some(g) => match emitter.emit_expr(g, &env).and_then(|v| v.as_atom()) {
-                    Ok(s) => Some(s),
-                    Err(e) => {
-                        return PropertyResult {
-                            name: decl.name.clone(),
-                            outcome: VerifyOutcome::Inconclusive,
-                            engine: "smt-emitter".to_string(),
-                            summary: e,
-                            counterexample: None,
-                            smt2_script: None,
-                        };
-                    }
-                },
-                None => None,
-            };
-
-            let body_smt = match emitter.emit_expr(body, &env).and_then(|v| v.as_atom()) {
-                Ok(s) => s,
-                Err(e) => {
-                    return PropertyResult {
-                        name: decl.name.clone(),
-                        outcome: VerifyOutcome::Inconclusive,
-                        engine: "smt-emitter".to_string(),
-                        summary: e,
-                        counterexample: None,
-                        smt2_script: None,
-                    };
-                }
-            };
-
-            let negated_goal = guard_smt.map_or_else(
-                || format!("(not {body_smt})"),
-                |g| format!("(and {g} (not {body_smt}))"),
-            );
-            let script = emitter.build_script(&negated_goal);
-            let tracked: Vec<String> = emitter
-                .tracked_vars
-                .iter()
-                .map(|(n, _)| n.clone())
-                .collect();
-            let run = run_smt2(&script, &tracked);
-
-            match run.status {
-                SmtStatus::Unsat => PropertyResult {
-                    name: decl.name.clone(),
-                    outcome: VerifyOutcome::Proved,
-                    engine: run.engine.to_string(),
-                    summary: "universally proved (unsat on negated property across all valid inputs and bounded discretionary values)".to_string(),
-                    counterexample: None,
-                    smt2_script: Some(run.smt2_script),
-                },
-                SmtStatus::Sat(model) => PropertyResult {
-                    name: decl.name.clone(),
-                    outcome: VerifyOutcome::CounterexampleFound,
-                    engine: run.engine.to_string(),
-                    summary: "property VIOLATED — solver found concrete counterexample!".to_string(),
-                    counterexample: Some(model),
-                    smt2_script: Some(run.smt2_script),
-                },
-                SmtStatus::Unknown(reason) => {
-                    if run.engine == SolverEngine::PureRustFallback {
-                        PropertyResult {
-                            name: decl.name.clone(),
-                            outcome: VerifyOutcome::Inconclusive,
-                            engine: run.engine.to_string(),
-                            summary: format!(
-                                "SMT-LIB2 script emitted; install `z3` or `cvc5` for automated proof ({reason})"
-                            ),
-                            counterexample: None,
-                            smt2_script: Some(run.smt2_script),
-                        }
-                    } else {
-                        PropertyResult {
-                            name: decl.name.clone(),
-                            outcome: VerifyOutcome::Inconclusive,
-                            engine: run.engine.to_string(),
-                            summary: format!("solver returned unknown: {reason}"),
-                            counterexample: None,
-                            smt2_script: Some(run.smt2_script),
-                        }
-                    }
-                }
-            }
-        }
+        VerifyKind::Forall { .. } => PropertyResult {
+            name: decl.name.clone(),
+            outcome: VerifyOutcome::Inconclusive,
+            engine: "smt-emitter".to_string(),
+            summary: "internal: forall query routed via batch verifier".to_string(),
+            counterexample: None,
+            smt2_script: None,
+        },
     }
 }

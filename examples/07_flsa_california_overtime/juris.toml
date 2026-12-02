@@ -1,0 +1,9 @@
+[package]
+name = "flsa-california-overtime"
+version = "1.0.0"
+jurisdiction = "US-CA"
+description = "Real-world statutory formalization of Federal FLSA (29 U.S.C. §§ 206, 207, 213) and California Labor Code §§ 510 & 515 daily/7th-day overtime and exemption thresholds."
+entry = "state/ca_labor_code_510.law.md"
+
+[modules]
+flsa = "federal/flsa_29_usc_206_207_213.law.md"

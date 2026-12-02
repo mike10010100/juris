@@ -1,0 +1,11 @@
+[package]
+name = "us-tax-benefit-cliff-fix-bill"
+version = "0.4.0"
+jurisdiction = "United States Federal — Proposed Smooth-Phaseout Cliff Elimination Bill"
+entry = "combined/household_net_income.law.md"
+
+[modules]
+irc1 = "../federal/irc_001_063_brackets.law.md"
+irc24 = "../federal/irc_024_ctc.law.md"
+irc32 = "irc_032_eitc_smooth.law.md"
+irc36b = "irc_036b_aca_smooth.law.md"

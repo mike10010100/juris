@@ -63,9 +63,25 @@ cargo build --release
   --before-event-date 2024-03-01 --before-as-of 2024-03-01 \
   --after-event-date 2024-03-01 --after-as-of 2024-09-01
 
+# Real-law crucible Stage 1: Federal FLSA vs California Labor Code §§ 510/515/1182.12
+./target/release/juris verify examples/07_flsa_california_overtime
+./target/release/juris export examples/07_flsa_california_overtime --target lean4 --verify
+
+# Real-law crucible Stage 2: Authentic US IRC Tax & Benefit Cliff Stack (§§ 1, 24, 32, 36B, 63)
+./target/release/juris test examples/08_us_tax_benefit_cliff_stack
+./target/release/juris verify examples/08_us_tax_benefit_cliff_stack
+# Let Z3 automatically synthesize real US §32(i) & §36B cliffs, marriage penalty/bonus, and >45% EMTR!
+./target/release/juris verify examples/08_us_tax_benefit_cliff_stack/anomaly_hunt/real_us_tax_anomalies.law.md
+# Diff current US law vs smooth-phaseout cliff-elimination bill
+./target/release/juris diff \
+  examples/08_us_tax_benefit_cliff_stack \
+  examples/08_us_tax_benefit_cliff_stack/proposed_cliff_fix \
+  --rule irc_32_eitc
+
 # Export to Lean 4 with zero-sorry synthesized proofs and kernel-verify via `lean`
 ./target/release/juris export examples/01_us_tax_code/irc_tax_showcase.law.md --target lean4 --verify
 ./target/release/juris export examples/06_symbolic_deontic_and_lean/escrow_and_rounding.law.md --target lean4 --verify
+./target/release/juris export examples/08_us_tax_benefit_cliff_stack --target lean4 --verify
 
 # Start the AI-native MCP server over stdio
 ./target/release/juris mcp

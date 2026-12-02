@@ -26,6 +26,10 @@ pub struct SmtEmitter<'a> {
     /// Path-guarded SMT boolean formulas indicating when a `discretionary` block falls through past all safe harbors.
     pub discretionary_triggers: Vec<String>,
     path_cond: Vec<String>,
+    /// Active SMT `(let ...)` stack so top-level `discretionary_triggers` remain self-contained.
+    let_stack: Vec<(String, String)>,
+    /// Counter for unique SSA `(let ...)` symbol naming.
+    let_counter: usize,
     /// Counter for unique discretionary symbol naming.
     pub disc_counter: usize,
 }
@@ -42,6 +46,8 @@ impl<'a> SmtEmitter<'a> {
             shared_discretionary: BTreeMap::new(),
             discretionary_triggers: Vec::new(),
             path_cond: Vec::new(),
+            let_stack: Vec::new(),
+            let_counter: 0,
             disc_counter: 0,
         }
     }
@@ -63,8 +69,24 @@ impl<'a> SmtEmitter<'a> {
             shared_discretionary,
             discretionary_triggers: Vec::new(),
             path_cond: Vec::new(),
+            let_stack: Vec::new(),
+            let_counter: 0,
             disc_counter,
         }
+    }
+
+    fn fresh_let(&mut self, prefix: &str) -> String {
+        self.let_counter += 1;
+        format!("__{prefix}_{}", self.let_counter)
+    }
+
+    fn wrap_active_lets(&self, mut expr: String) -> String {
+        for (sym, rhs) in self.let_stack.iter().rev() {
+            if expr.contains(sym.as_str()) {
+                expr = format!("(let (({sym} {rhs})) {expr})");
+            }
+        }
+        expr
     }
 
     /// Return an SMT boolean formula that holds iff execution falls through into at least one
@@ -338,7 +360,8 @@ impl<'a> SmtEmitter<'a> {
                     1 => trigger_parts[0].clone(),
                     _ => format!("(and {})", trigger_parts.join(" ")),
                 };
-                self.discretionary_triggers.push(trigger);
+                let closed_trigger = self.wrap_active_lets(trigger);
+                self.discretionary_triggers.push(closed_trigger);
 
                 let mut acc = fallback;
                 for (cond, res) in sh_pairs.into_iter().rev() {
@@ -355,24 +378,29 @@ impl<'a> SmtEmitter<'a> {
                     "min" if args.len() == 2 => {
                         let a = self.emit_expr(&args[0], env)?.as_atom()?;
                         let b = self.emit_expr(&args[1], env)?.as_atom()?;
-                        Ok(SmtVal::Atom(format!("(ite (<= {a} {b}) {a} {b})")))
+                        Ok(SmtVal::Atom(self.emit_minmax_let("<=", a, b)))
                     }
                     "max" if args.len() == 2 => {
                         let a = self.emit_expr(&args[0], env)?.as_atom()?;
                         let b = self.emit_expr(&args[1], env)?.as_atom()?;
-                        Ok(SmtVal::Atom(format!("(ite (>= {a} {b}) {a} {b})")))
+                        Ok(SmtVal::Atom(self.emit_minmax_let(">=", a, b)))
                     }
                     "clamp" if args.len() == 3 => {
                         let x = self.emit_expr(&args[0], env)?.as_atom()?;
                         let lo = self.emit_expr(&args[1], env)?.as_atom()?;
                         let hi = self.emit_expr(&args[2], env)?.as_atom()?;
-                        Ok(SmtVal::Atom(format!(
-                            "(ite (< {x} {lo}) {lo} (ite (> {x} {hi}) {hi} {x}))"
-                        )))
+                        Ok(SmtVal::Atom(self.emit_clamp_let(x, lo, hi)))
                     }
                     "abs" if args.len() == 1 => {
                         let x = self.emit_expr(&args[0], env)?.as_atom()?;
-                        Ok(SmtVal::Atom(format!("(ite (< {x} 0.0) (- {x}) {x})")))
+                        if is_simple_atom(&x) {
+                            Ok(SmtVal::Atom(format!("(ite (< {x} 0.0) (- {x}) {x})")))
+                        } else {
+                            let sx = self.fresh_let("abs");
+                            Ok(SmtVal::Atom(format!(
+                                "(let (({sx} {x})) (ite (< {sx} 0.0) (- {sx}) {sx}))"
+                            )))
+                        }
                     }
                     "floor_dollars" if args.len() == 1 => {
                         let x = self.emit_expr(&args[0], env)?.as_atom()?;
@@ -407,7 +435,8 @@ impl<'a> SmtEmitter<'a> {
         }
     }
 
-    /// Inline a called rule's body into the current SMT formula.
+    /// Inline a called rule's body into the current SMT formula, binding non-trivial scalar
+    /// arguments via SSA `(let ...)` so repeated parameter uses never cause formula blowup.
     pub fn inline_rule(
         &mut self,
         rule: &CheckedRule,
@@ -415,11 +444,17 @@ impl<'a> SmtEmitter<'a> {
         caller_env: &BTreeMap<String, SmtVal>,
     ) -> Result<SmtVal, String> {
         let mut rule_env = BTreeMap::new();
+        let mut bindings: Vec<(String, String)> = Vec::new();
         for ((pname, _), arg) in rule.param_types.iter().zip(args.iter()) {
             let val = self.emit_expr(arg, caller_env)?;
-            rule_env.insert(pname.clone(), val);
+            let bound = self.bind_val_ssa("arg", val, &mut bindings);
+            rule_env.insert(pname.clone(), bound);
         }
-        self.emit_block(&rule.decl.body, &rule_env)
+        let stack_mark = self.let_stack.len();
+        self.let_stack.extend(bindings.iter().cloned());
+        let body = self.emit_block(&rule.decl.body, &rule_env);
+        self.let_stack.truncate(stack_mark);
+        Ok(wrap_val_with_lets(body?, &bindings))
     }
 
     /// Inline a rule's body with pre-bound symbolic argument values.
@@ -429,10 +464,89 @@ impl<'a> SmtEmitter<'a> {
         vals: Vec<(String, SmtVal)>,
     ) -> Result<SmtVal, String> {
         let mut rule_env = BTreeMap::new();
+        let mut bindings: Vec<(String, String)> = Vec::new();
         for (k, v) in vals {
-            rule_env.insert(k, v);
+            let bound = self.bind_val_ssa("arg", v, &mut bindings);
+            rule_env.insert(k, bound);
         }
-        self.emit_block(&rule.decl.body, &rule_env)
+        let stack_mark = self.let_stack.len();
+        self.let_stack.extend(bindings.iter().cloned());
+        let body = self.emit_block(&rule.decl.body, &rule_env);
+        self.let_stack.truncate(stack_mark);
+        Ok(wrap_val_with_lets(body?, &bindings))
+    }
+
+    fn bind_val_ssa(
+        &mut self,
+        prefix: &str,
+        val: SmtVal,
+        bindings: &mut Vec<(String, String)>,
+    ) -> SmtVal {
+        match val {
+            SmtVal::Atom(s) if !is_simple_atom(&s) => {
+                let sym = self.fresh_let(prefix);
+                bindings.push((sym.clone(), s));
+                SmtVal::Atom(sym)
+            }
+            SmtVal::Atom(s) => SmtVal::Atom(s),
+            SmtVal::Struct { name, fields } => {
+                let mut bound_fields = BTreeMap::new();
+                for (fname, fval) in fields {
+                    bound_fields.insert(fname, self.bind_val_ssa(prefix, fval, bindings));
+                }
+                SmtVal::Struct {
+                    name,
+                    fields: bound_fields,
+                }
+            }
+        }
+    }
+
+    fn emit_minmax_let(&mut self, cmp_op: &str, a: String, b: String) -> String {
+        let mut binds = Vec::new();
+        let sa = if is_simple_atom(&a) {
+            a
+        } else {
+            let sym = self.fresh_let("mm");
+            binds.push((sym.clone(), a));
+            sym
+        };
+        let sb = if is_simple_atom(&b) {
+            b
+        } else {
+            let sym = self.fresh_let("mm");
+            binds.push((sym.clone(), b));
+            sym
+        };
+        let body = format!("(ite ({cmp_op} {sa} {sb}) {sa} {sb})");
+        wrap_expr_with_lets(body, &binds)
+    }
+
+    fn emit_clamp_let(&mut self, x: String, lo: String, hi: String) -> String {
+        let mut binds = Vec::new();
+        let sx = if is_simple_atom(&x) {
+            x
+        } else {
+            let sym = self.fresh_let("cl");
+            binds.push((sym.clone(), x));
+            sym
+        };
+        let slo = if is_simple_atom(&lo) {
+            lo
+        } else {
+            let sym = self.fresh_let("cl");
+            binds.push((sym.clone(), lo));
+            sym
+        };
+        let shi = if is_simple_atom(&hi) {
+            hi
+        } else {
+            let sym = self.fresh_let("cl");
+            binds.push((sym.clone(), hi));
+            sym
+        };
+        let body = format!("(ite (< {sx} {slo}) {slo} (ite (> {sx} {shi}) {shi} {sx}))");
+        wrap_expr_with_lets(body, &binds)
     }
 
     /// Lower a statement [`Block`] to an [`SmtVal`].
@@ -461,9 +575,15 @@ impl<'a> SmtEmitter<'a> {
         match first {
             Stmt::Let { name, value, .. } => {
                 let v = self.emit_expr(value, env)?;
+                let mut bindings = Vec::new();
+                let bound = self.bind_val_ssa("l", v, &mut bindings);
                 let mut next_env = env.clone();
-                next_env.insert(name.clone(), v);
-                self.emit_stmts(rest, tail, &next_env)
+                next_env.insert(name.clone(), bound);
+                let stack_mark = self.let_stack.len();
+                self.let_stack.extend(bindings.iter().cloned());
+                let cont = self.emit_stmts(rest, tail, &next_env);
+                self.let_stack.truncate(stack_mark);
+                Ok(wrap_val_with_lets(cont?, &bindings))
             }
             Stmt::Require {
                 cond, else_expr, ..
@@ -674,6 +794,33 @@ pub fn resolve_smt_type(program: &CheckedProgram, te: &TypeExpr) -> Ty {
             inclusive: *inclusive,
         },
         _ => Ty::Decimal,
+    }
+}
+
+fn is_simple_atom(s: &str) -> bool {
+    !s.is_empty() && !s.contains('(') && !s.contains(' ')
+}
+
+fn wrap_expr_with_lets(mut body: String, bindings: &[(String, String)]) -> String {
+    for (sym, rhs) in bindings.iter().rev() {
+        body = format!("(let (({sym} {rhs})) {body})");
+    }
+    body
+}
+
+fn wrap_val_with_lets(val: SmtVal, bindings: &[(String, String)]) -> SmtVal {
+    if bindings.is_empty() {
+        return val;
+    }
+    match val {
+        SmtVal::Atom(s) => SmtVal::Atom(wrap_expr_with_lets(s, bindings)),
+        SmtVal::Struct { name, fields } => SmtVal::Struct {
+            name,
+            fields: fields
+                .into_iter()
+                .map(|(k, v)| (k, wrap_val_with_lets(v, bindings)))
+                .collect(),
+        },
     }
 }
 
