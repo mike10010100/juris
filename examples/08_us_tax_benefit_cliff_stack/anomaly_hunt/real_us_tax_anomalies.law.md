@@ -102,4 +102,56 @@ verify "EMTR <= 45% IN SMOOTH ZONE: Earning +$100 in $48k..$60k always leaves at
             - family_of_4_after_tax_and_aca(earned) >= $55.00
     }
 }
+
+// =========================================================================
+// Z3 MAXSMT WORST-CASE STATUTORY OPTIMIZATION (`juris optimize`)
+// Beyond merely finding *a* counterexample, solve for the EXACT GLOBAL
+// worst cliff drop, peak smooth-zone EMTR, max marriage penalty, and max bonus!
+// =========================================================================
+
+optimize "EXACT WORST § 32(i) INVESTMENT CLIFF DROP: max net loss from +$1 of investment income" {
+    maximize forall earned: Money<USD> in $10_000.00..=$30_000.00,
+                    inv: Money<USD> in $0.00..=$15_000.00
+    {
+        single_parent_2kids_after_tax(earned, inv)
+            - single_parent_2kids_after_tax(earned, inv + $1.00)
+    }
+}
+
+optimize "EXACT WORST § 36B 400% FPL ACA CLIFF DROP: max net loss from +$1 of wages" {
+    maximize forall earned: Money<USD> in $100_000.00..=$140_000.00 {
+        family_of_4_after_tax_and_aca(earned)
+            - family_of_4_after_tax_and_aca(earned + $1.00)
+    }
+}
+
+optimize "EXACT WORST § 36B 133% FPL CLIFF DROP: max net loss from +$1 of wages" {
+    maximize forall earned: Money<USD> in $35_000.00..=$50_000.00 {
+        family_of_4_after_tax_and_aca(earned)
+            - family_of_4_after_tax_and_aca(earned + $1.00)
+    }
+}
+
+optimize "EXACT PEAK SMOOTH-ZONE EMTR: max combined tax + benefit loss on +$100 wages in $48k..=$60k" {
+    maximize forall earned: Money<USD> in $48_000.00..=$60_000.00 {
+        $100.00 - (family_of_4_after_tax_and_aca(earned + $100.00)
+            - family_of_4_after_tax_and_aca(earned))
+    }
+}
+
+optimize "EXACT MAX § 1 MARRIAGE PENALTY: largest extra tax paid by MFJ vs two Singles (each <= $600k)" {
+    maximize forall a: Money<USD> in $0.00..=$600_000.00,
+                    b: Money<USD> in $0.00..=$600_000.00
+    {
+        couple_marriage_delta(a, b)
+    }
+}
+
+optimize "EXACT MAX § 1 MARRIAGE BONUS: largest tax savings from MFJ vs two Singles (each <= $600k)" {
+    minimize forall a: Money<USD> in $0.00..=$600_000.00,
+                    b: Money<USD> in $0.00..=$600_000.00
+    {
+        couple_marriage_delta(a, b)
+    }
+}
 ```

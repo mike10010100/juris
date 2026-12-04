@@ -205,6 +205,8 @@ pub enum Item {
     Deontic(DeonticDecl),
     /// Formal verification property block.
     Verify(VerifyDecl),
+    /// Statutory optimization objective block (`optimize "..." { maximize|minimize ... }`).
+    Optimize(OptimizeDecl),
     /// Executable in-file legal regression test block.
     Test(TestDecl),
 }
@@ -537,7 +539,44 @@ pub enum VerifyKind {
     },
 }
 
-/// Quantified variable in a `verify { forall ... }` property.
+/// Optimization goal direction for an `optimize` block or CLI query.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum OptimizeDirection {
+    /// Maximize the numeric objective expression (e.g., worst-case cliff drop or marriage penalty).
+    Maximize,
+    /// Minimize the numeric objective expression (e.g., minimum after-tax income or maximum bonus).
+    Minimize,
+}
+
+impl fmt::Display for OptimizeDirection {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Maximize => write!(f, "maximize"),
+            Self::Minimize => write!(f, "minimize"),
+        }
+    }
+}
+
+/// Declarative statutory optimization block (`optimize "..." { maximize|minimize forall ... { ... } }`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OptimizeDecl {
+    /// Human-readable objective description.
+    pub name: String,
+    /// Whether to maximize or minimize the objective.
+    pub direction: OptimizeDirection,
+    /// Decision variables and their (optionally bounded) types.
+    pub vars: Vec<QuantVar>,
+    /// Optional domain/feasibility precondition predicate.
+    pub guard: Option<Box<Expr>>,
+    /// Numeric objective expression (may be a block with `let` bindings).
+    pub objective: Box<Expr>,
+    /// Statutory citation.
+    pub cite: Option<String>,
+    /// Source span.
+    pub span: Span,
+}
+
+/// Quantified variable in a `verify { forall ... }` or `optimize` block.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct QuantVar {
     /// Variable identifier.

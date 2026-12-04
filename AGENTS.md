@@ -82,10 +82,10 @@ If adding async runtimes, network servers, or concurrent evaluators (e.g., LSP o
 | **`juris-syntax`** | `crates/juris-syntax` | Lexer, `.law.md` literate Markdown extractor (with span & heading-citation mapping), recursive-descent/Pratt parser, AST |
 | **`juris-core`** | `crates/juris-core` | Unified Core IR, `juris.toml` manifests & multi-file `import` graph loader/alias linker, `StatuteGraph` (text/Mermaid/DOT), exact 6-decimal `ExactDecimal`, Gregorian calendar math, evidentiary lattice & `discretionary` effect checker, cross-file `authority` / `non_derogable` supremacy, bitemporal resolution, `cargo-geiger`-style `audit` |
 | **`juris-eval`** | `crates/juris-eval` | Kleene 3-valued interpreter (`Unknown` + minimal missing facts), `safe_harbor` bypasses, bounded `OracleMap`, Jacobi bounded monotonic `fixpoint` engine, citation proof traces, event-driven `deontic` timeline simulator |
-| **`juris-smt`** | `crates/juris-smt` | SMT-LIB2 emitter (path-sensitive discretionary triggers, bitemporal snapshots, rounding/date/presumption lowering), `z3`/`cvc5`/`uv` batch solver bridge, K-step symbolic deontic SMT model checker (`deontic_smt`), universal `verify` runner, *ex post facto* / conflict checks, `abduce` what-if solver, and `juris diff` legislative bill impact analyzer |
-| **`juris-lean`** | `crates/juris-lean` | Zero-`sorry` Lean 4.36+ exporter & kernel verifier (`verify_lean4`) emitting inductive evidentiary types, topologically ordered structs, explicit `discretionary` axioms, `noncomputable def`s, and automatically synthesized tactic proofs (`grind`/`omega`/`decide`) |
-| **`juris-mcp`** | `crates/juris-mcp` | Stdio JSON-RPC 2.0 MCP server exposing 9 deterministic legal tools (including `juris_graph`, `juris_diff`, and kernel-verified `juris_export_lean`) to AI agents |
-| **`juris-cli`** | `crates/juris-cli` | `juris` binary (`check`, `audit`, `graph`, `diff`, `eval`, `verify`, `abduce`, `simulate`, `test`, `export --verify`, `mcp`) |
+| **`juris-smt`** | `crates/juris-smt` | SMT-LIB2 emitter (path-sensitive discretionary triggers, bitemporal snapshots, bounded symbolic `List<T>` combinators, rounding/date/presumption lowering, sound bilinear monotonicity decomposition), `z3`/`cvc5`/`uv` batch solver & `Optimize`/`nlsat` bisection bridge, K-step symbolic deontic SMT model checker (`deontic_smt`), universal `verify` runner, *ex post facto* / conflict checks, `abduce` what-if solver, `juris optimize` worst-case statutory optimizer, and `juris diff` legislative bill impact analyzer |
+| **`juris-lean`** | `crates/juris-lean` | Zero-`sorry` Lean 4.36+ exporter & kernel verifier (`verify_lean4`) emitting inductive evidentiary types, topologically ordered structs, explicit `discretionary` axioms, `noncomputable def`s, bilinear monotonicity & unbounded `List` induction prelude lemmas, and automatically synthesized tactic proofs (`grind`/`omega`/`decide`) |
+| **`juris-mcp`** | `crates/juris-mcp` | Stdio JSON-RPC 2.0 MCP server exposing 10 deterministic legal tools (including `juris_graph`, `juris_diff`, `juris_optimize`, and kernel-verified `juris_export_lean`) to AI agents |
+| **`juris-cli`** | `crates/juris-cli` | `juris` binary (`check`, `audit`, `graph`, `diff`, `optimize`, `eval`, `verify`, `abduce`, `simulate`, `test`, `export --verify`, `mcp`) |
 
 ### Real-World Validation Showcases (`examples/`)
 1. `examples/01_us_tax_code/irc_tax_showcase.law.md` — Literate IRC § 121, § 162(a) safe harbors, § 6662 bounded penalty, smooth credit phaseout, bitemporal retroactive amendment + grandfathering, cyclic § 318 ownership `fixpoint`.
@@ -94,8 +94,9 @@ If adding async runtimes, network servers, or concurrent evaluators (e.g., LSP o
 4. `examples/04_evidentiary_law/civil_vs_criminal.law` — Evidentiary lattice (`Preponderance` vs `ClearAndConvincing` vs `BeyondReasonableDoubt`), rebuttable presumptions, criminal *ex post facto* check.
 5. `examples/05_federal_state_local_package/` — 4-tier `juris.toml` legal package (`Federal` → `State` → `Local` → `Contract`) with aliased & diamond imports, cross-file `non_derogable` floor checks, and Z3 legislative bill diffs (`proposed_bill_sb42/` & `proposed_bill_flawed_ab99.law.md`).
 6. `examples/06_symbolic_deontic_and_lean/` — Zero-`sorry` Lean 4.36+ statutory rounding/presumption verification + K-step Z3 symbolic deontic model checking (`escrow_and_rounding.law.md` & `buggy_catch22_lease.law`).
-7. `examples/07_flsa_california_overtime/` — Authentic multi-file Federal FLSA (29 U.S.C. §§ 206, 207, 213) vs California Labor Code §§ 510, 515 & 1182.12 (daily/double-time/7th-day/anti-pyramiding overtime dominance + DOL discretionary boundary, 7/7 Z3 + zero-`sorry` Lean 4.36 verified).
-8. `examples/08_us_tax_benefit_cliff_stack/` — Authentic 5-file US IRC Tax & Benefit Cliff Stack (26 U.S.C. §§ 1, 24, 32, 36B & 63, IRS Rev. Proc. 2024-40 / 2025-25 & bitemporal OBBBA P.L. 119-21), automated Z3 statutory anomaly hunting (`anomaly_hunt/real_us_tax_anomalies.law.md`), and smooth-phaseout cliff-elimination legislative diff (`proposed_cliff_fix/`).
+7. `examples/07_flsa_california_overtime/` — Authentic multi-file Federal FLSA (29 U.S.C. §§ 206, 207, 213) vs California Labor Code §§ 510, 515 & 1182.12 (daily/double-time/7th-day/anti-pyramiding overtime dominance, unfactored bilinear weekly-pay dominance, and DOL discretionary boundary; 9/9 Z3 + zero-`sorry` Lean 4.36 verified).
+8. `examples/08_us_tax_benefit_cliff_stack/` — Authentic 5-file US IRC Tax & Benefit Cliff Stack (26 U.S.C. §§ 1, 24, 32, 36B & 63, IRS Rev. Proc. 2024-40 / 2025-25 & bitemporal OBBBA P.L. 119-21), automated Z3 statutory anomaly hunting & exact worst-case `juris optimize` extrema (`anomaly_hunt/real_us_tax_anomalies.law.md`), and smooth-phaseout cliff-elimination legislative diff (`proposed_cliff_fix/`).
+9. `examples/09_optimization_and_collections/cap_table_and_dependent_credits.law.md` — Venture liquidation preference waterfall (`List<PrefTranche>`) & multi-dependent IRC § 24 credit (`List<Dependent>`) verifying `sum`/`filter`/`len`/`any`/`all`/`fold` in Z3 (7/7), solving exact worst-case wipeout & phaseout thresholds via `juris optimize` (3/3), and certifying unbounded list induction proofs in Lean 4.36 (0 `sorry`s).
 
 ---
 
@@ -143,12 +144,15 @@ for f in \
   examples/05_federal_state_local_package \
   examples/06_symbolic_deontic_and_lean/escrow_and_rounding.law.md \
   examples/07_flsa_california_overtime \
-  examples/08_us_tax_benefit_cliff_stack; do
+  examples/08_us_tax_benefit_cliff_stack \
+  examples/09_optimization_and_collections/cap_table_and_dependent_credits.law.md; do
   ./target/release/juris check "$f"
   ./target/release/juris audit "$f"
   ./target/release/juris verify "$f"
   ./target/release/juris export "$f" --target lean4 --verify
 done
+./target/release/juris optimize examples/08_us_tax_benefit_cliff_stack/anomaly_hunt/real_us_tax_anomalies.law.md
+./target/release/juris optimize examples/09_optimization_and_collections/cap_table_and_dependent_credits.law.md
 ./target/release/juris graph examples/05_federal_state_local_package
 ./target/release/juris diff \
   examples/05_federal_state_local_package \
@@ -165,6 +169,7 @@ done
 ./target/release/juris test examples/06_symbolic_deontic_and_lean/escrow_and_rounding.law.md
 ./target/release/juris test examples/07_flsa_california_overtime
 ./target/release/juris test examples/08_us_tax_benefit_cliff_stack
+./target/release/juris test examples/09_optimization_and_collections/cap_table_and_dependent_credits.law.md
 
 # 8. Coverage & mutation smoke check (when modifying core logic)
 cargo llvm-cov --all-features --workspace --summary-only

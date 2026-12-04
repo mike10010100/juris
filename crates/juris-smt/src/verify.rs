@@ -4,7 +4,7 @@ use crate::solver::{SmtRunResult, SmtStatus, SolverEngine, run_smt2_batch};
 use juris_core::bitemporal::{find_retroactive_items, find_static_rule_conflicts};
 use juris_core::ir::CheckedProgram;
 use juris_eval::check_deontic_consistency;
-use juris_syntax::ast::{VerifyDecl, VerifyKind};
+use juris_syntax::ast::{BinaryOp, Expr, ExprKind, VerifyDecl, VerifyKind};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
@@ -100,21 +100,30 @@ impl VerificationReport {
     }
 }
 
+struct PreparedForall {
+    idx: usize,
+    name: String,
+    primary_script: String,
+    bilinear_script: Option<String>,
+    tracked: Vec<String>,
+    list_caveat: Option<String>,
+}
+
 /// Verify all `verify "..." { ... }` blocks declared in a [`CheckedProgram`].
 ///
 /// Batches all `forall` SMT-LIB2 queries through [`run_smt2_batch`] so solver startup
-/// is amortized across every universal property in the program.
+/// is amortized across every universal property in the program. For bilinear product
+/// inequalities (`a1 * b1 >= a2 * b2`), attempts sound pure-`QF_LRA` factorwise
+/// monotonicity first and falls back automatically to the exact nonlinear query if needed.
 pub fn verify_program(program: &CheckedProgram) -> VerificationReport {
     let mut results: Vec<Option<PropertyResult>> = vec![None; program.verifies.len()];
-    let mut pending_smt: Vec<(usize, String, String, Vec<String>)> = Vec::new();
+    let mut pending_smt: Vec<PreparedForall> = Vec::new();
 
     for (idx, v) in program.verifies.iter().enumerate() {
         match &v.kind {
             VerifyKind::Forall { vars, guard, body } => {
-                match prepare_forall_query(program, v, vars, guard.as_deref(), body) {
-                    Ok((script, tracked)) => {
-                        pending_smt.push((idx, v.name.clone(), script, tracked));
-                    }
+                match prepare_forall_query(program, idx, v, vars, guard.as_deref(), body) {
+                    Ok(prepared) => pending_smt.push(prepared),
                     Err(err_res) => {
                         results[idx] = Some(*err_res);
                     }
@@ -127,13 +136,57 @@ pub fn verify_program(program: &CheckedProgram) -> VerificationReport {
     }
 
     if !pending_smt.is_empty() {
-        let batch_input: Vec<(String, Vec<String>)> = pending_smt
+        let first_pass_input: Vec<(String, Vec<String>)> = pending_smt
             .iter()
-            .map(|(_, _, script, tracked)| (script.clone(), tracked.clone()))
+            .map(|p| {
+                let script = p
+                    .bilinear_script
+                    .as_ref()
+                    .unwrap_or(&p.primary_script)
+                    .clone();
+                (script, p.tracked.clone())
+            })
             .collect();
-        let batch_runs = run_smt2_batch(&batch_input);
-        for ((idx, name, _, _), run) in pending_smt.into_iter().zip(batch_runs) {
-            results[idx] = Some(smt_run_to_property_result(name, run));
+        let first_runs = run_smt2_batch(&first_pass_input);
+
+        let mut fallback_queries: Vec<PreparedForall> = Vec::new();
+        for (prep, run) in pending_smt.into_iter().zip(first_runs) {
+            if prep.bilinear_script.is_some() {
+                if matches!(run.status, SmtStatus::Unsat) {
+                    results[prep.idx] = Some(smt_run_to_property_result(
+                        prep.name,
+                        run,
+                        prep.list_caveat.as_deref(),
+                        true,
+                    ));
+                } else {
+                    // Bilinear sufficient check did not close the goal — fall back to the exact formula
+                    fallback_queries.push(prep);
+                }
+            } else {
+                results[prep.idx] = Some(smt_run_to_property_result(
+                    prep.name,
+                    run,
+                    prep.list_caveat.as_deref(),
+                    false,
+                ));
+            }
+        }
+
+        if !fallback_queries.is_empty() {
+            let fb_input: Vec<(String, Vec<String>)> = fallback_queries
+                .iter()
+                .map(|p| (p.primary_script.clone(), p.tracked.clone()))
+                .collect();
+            let fb_runs = run_smt2_batch(&fb_input);
+            for (prep, run) in fallback_queries.into_iter().zip(fb_runs) {
+                results[prep.idx] = Some(smt_run_to_property_result(
+                    prep.name,
+                    run,
+                    prep.list_caveat.as_deref(),
+                    false,
+                ));
+            }
         }
     }
 
@@ -168,12 +221,16 @@ pub fn verify_program(program: &CheckedProgram) -> VerificationReport {
 
 fn prepare_forall_query(
     program: &CheckedProgram,
+    idx: usize,
     decl: &VerifyDecl,
     vars: &[juris_syntax::ast::QuantVar],
-    guard: Option<&juris_syntax::ast::Expr>,
-    body: &juris_syntax::ast::Expr,
-) -> Result<(String, Vec<String>), Box<PropertyResult>> {
+    guard: Option<&Expr>,
+    body: &Expr,
+) -> Result<PreparedForall, Box<PropertyResult>> {
     let mut emitter = SmtEmitter::new(program);
+    if let Some(g) = guard {
+        emitter.infer_list_bounds_from_guard(g);
+    }
     let mut env = BTreeMap::new();
 
     for qv in vars {
@@ -212,6 +269,12 @@ fn prepare_forall_query(
         None => None,
     };
 
+    // Check if the body is a bilinear product comparison (`a1 * b1 >= a2 * b2` or `<=`)
+    // that admits a sound pure-QF_LRA factorwise monotonicity proof before emitting nonlinear products.
+    let bilinear_script = try_build_bilinear_script(program, vars, guard, body)
+        .ok()
+        .flatten();
+
     let body_smt = match emitter.emit_expr(body, &env).and_then(|v| v.as_atom()) {
         Ok(s) => s,
         Err(e) => {
@@ -230,30 +293,106 @@ fn prepare_forall_query(
         || format!("(not {body_smt})"),
         |g| format!("(and {g} (not {body_smt}))"),
     );
-    let script = emitter.build_script(&negated_goal);
+    let primary_script = emitter.build_script(&negated_goal);
     let tracked: Vec<String> = emitter
         .tracked_vars
         .iter()
         .map(|(n, _)| n.clone())
         .collect();
-    Ok((script, tracked))
+    let list_caveat = emitter.bounded_list_caveat();
+    Ok(PreparedForall {
+        idx,
+        name: decl.name.clone(),
+        primary_script,
+        bilinear_script,
+        tracked,
+        list_caveat,
+    })
 }
 
-fn smt_run_to_property_result(name: String, run: SmtRunResult) -> PropertyResult {
+fn try_build_bilinear_script(
+    program: &CheckedProgram,
+    vars: &[juris_syntax::ast::QuantVar],
+    guard: Option<&Expr>,
+    body: &Expr,
+) -> Result<Option<String>, String> {
+    let ExprKind::Binary { op, left, right } = &body.kind else {
+        return Ok(None);
+    };
+    let (hi_expr, lo_expr) = match op {
+        BinaryOp::Ge => (left.as_ref(), right.as_ref()),
+        BinaryOp::Le => (right.as_ref(), left.as_ref()),
+        _ => return Ok(None),
+    };
+
+    let mut emitter = SmtEmitter::new(program);
+    if let Some(g) = guard {
+        emitter.infer_list_bounds_from_guard(g);
+    }
+    let mut env = BTreeMap::new();
+    for qv in vars {
+        let ty = resolve_smt_type(program, &qv.ty);
+        let v = emitter.declare_var(&qv.name, &ty)?;
+        env.insert(qv.name.clone(), v);
+    }
+
+    let Some((a1, b1)) = emitter.emit_bilinear_factors(hi_expr, &env)? else {
+        return Ok(None);
+    };
+    let Some((a2, b2)) = emitter.emit_bilinear_factors(lo_expr, &env)? else {
+        return Ok(None);
+    };
+    let guard_smt = match guard {
+        Some(g) => Some(emitter.emit_expr(g, &env)?.as_atom()?),
+        None => None,
+    };
+
+    // Sound sufficient linear condition: (a2 >= 0) ∧ (b2 >= 0) ∧ (a1 >= a2) ∧ (b1 >= b2) => a1*b1 >= a2*b2
+    let sufficient = format!("(and (>= {a2} 0.0) (>= {b2} 0.0) (>= {a1} {a2}) (>= {b1} {b2}))");
+    let negated = guard_smt.map_or_else(
+        || format!("(not {sufficient})"),
+        |g| format!("(and {g} (not {sufficient}))"),
+    );
+    Ok(Some(emitter.build_script(&negated)))
+}
+
+fn smt_run_to_property_result(
+    name: String,
+    run: SmtRunResult,
+    list_caveat: Option<&str>,
+    via_bilinear: bool,
+) -> PropertyResult {
+    let caveat = list_caveat.map_or_else(String::new, |c| format!(" [{c}]"));
     match run.status {
-        SmtStatus::Unsat => PropertyResult {
-            name,
-            outcome: VerifyOutcome::Proved,
-            engine: run.engine.to_string(),
-            summary: "universally proved (unsat on negated property across all valid inputs and bounded discretionary values)".to_string(),
-            counterexample: None,
-            smt2_script: Some(run.smt2_script),
-        },
+        SmtStatus::Unsat => {
+            let engine = if via_bilinear {
+                format!("{} (bilinear factor decomposition)", run.engine)
+            } else {
+                run.engine.to_string()
+            };
+            let summary = if via_bilinear {
+                format!(
+                    "universally proved via sound factorwise product monotonicity (a1 >= a2 >= 0 ∧ b1 >= b2 >= 0 => a1*b1 >= a2*b2){caveat}"
+                )
+            } else {
+                format!(
+                    "universally proved (unsat on negated property across all valid inputs and bounded discretionary values){caveat}"
+                )
+            };
+            PropertyResult {
+                name,
+                outcome: VerifyOutcome::Proved,
+                engine,
+                summary,
+                counterexample: None,
+                smt2_script: Some(run.smt2_script),
+            }
+        }
         SmtStatus::Sat(model) => PropertyResult {
             name,
             outcome: VerifyOutcome::CounterexampleFound,
             engine: run.engine.to_string(),
-            summary: "property VIOLATED — solver found concrete counterexample!".to_string(),
+            summary: format!("property VIOLATED — solver found concrete counterexample!{caveat}"),
             counterexample: Some(model),
             smt2_script: Some(run.smt2_script),
         },

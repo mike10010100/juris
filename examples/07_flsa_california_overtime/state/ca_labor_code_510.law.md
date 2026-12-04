@@ -149,6 +149,21 @@ verify "California Lab. Code § 510 overtime-equivalent hours ALWAYS meet or exc
     }
 }
 
+verify "California weekly pay ALWAYS meets or exceeds FLSA weekly pay across all rates and 7-day schedules (unfactored bilinear)" {
+    forall w: fed::Workweek
+    where w.hourly_rate >= $0.00 && w.hourly_rate <= $500.00
+        && w.day1_hours >= 0.0 && w.day1_hours <= 24.0
+        && w.day2_hours >= 0.0 && w.day2_hours <= 24.0
+        && w.day3_hours >= 0.0 && w.day3_hours <= 24.0
+        && w.day4_hours >= 0.0 && w.day4_hours <= 24.0
+        && w.day5_hours >= 0.0 && w.day5_hours <= 24.0
+        && w.day6_hours >= 0.0 && w.day6_hours <= 24.0
+        && w.day7_hours >= 0.0 && w.day7_hours <= 24.0
+    {
+        ca_weekly_pay(w) >= fed::flsa_weekly_pay(w)
+    }
+}
+
 verify "California § 515 exemption is strictly narrower than FLSA § 213: no one under $1,320/wk is exempt" {
     forall r: fed::SalariedRole where r.weekly_salary < $1_320.00 {
         !ca_executive_exempt(r)

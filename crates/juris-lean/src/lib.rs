@@ -79,6 +79,20 @@ struct DiscAxiomInfo {
     has_bounds_axiom: bool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ArithProofStrategy {
+    Standard,
+    BilinearAndNonnegFirst,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct ProofShape {
+    has_hyps: bool,
+    body_is_conj: bool,
+    uses_list_ops: bool,
+    arith: ArithProofStrategy,
+}
+
 /// Program-wide integer-type context so Lean codegen accurately distinguishes unscaled `Int`
 /// expressions from `10^6`-scaled `ExactNum` quantities.
 #[derive(Debug, Clone)]
@@ -168,15 +182,137 @@ grind_pattern jurisMulScaled_nonneg => jurisMulScaled a b
 theorem jurisDivScaled_nonneg (a b : Int) (ha : 0 ≤ a) (hb : 0 ≤ b) :
     0 ≤ jurisDivScaled a b := Int.ediv_nonneg (Int.mul_nonneg ha (by decide)) hb
 grind_pattern jurisDivScaled_nonneg => jurisDivScaled a b
+theorem jurisScaledProd_mono {a₁ b₁ a₂ b₂ : Int}
+    (ha₂ : 0 ≤ a₂) (hb₂ : 0 ≤ b₂) (ha : a₂ ≤ a₁) (hb : b₂ ≤ b₁) :
+    (a₂ * b₂) / 1000000 ≤ (a₁ * b₁) / 1000000 :=
+  Int.ediv_le_ediv (by decide) (Int.mul_le_mul ha hb hb₂ (Int.le_trans ha₂ ha))
+theorem jurisScaledProd_mono_comm {a₁ b₁ a₂ b₂ : Int}
+    (ha₂ : 0 ≤ a₂) (hb₂ : 0 ≤ b₂) (ha : a₂ ≤ b₁) (hb : b₂ ≤ a₁) :
+    (a₂ * b₂) / 1000000 ≤ (a₁ * b₁) / 1000000 := by
+  rw [Int.mul_comm a₁ b₁]
+  exact jurisScaledProd_mono ha₂ hb₂ ha hb
+theorem jurisMulScaled_mono {a₁ b₁ a₂ b₂ : Int}
+    (ha₂ : 0 ≤ a₂) (hb₂ : 0 ≤ b₂) (ha : a₂ ≤ a₁) (hb : b₂ ≤ b₁) :
+    jurisMulScaled a₂ b₂ ≤ jurisMulScaled a₁ b₁ :=
+  jurisScaledProd_mono ha₂ hb₂ ha hb
 def jurisFloorDollars (x : ExactNum) : ExactNum := (x / 1000000) * 1000000
 def jurisCeilDollars (x : ExactNum) : ExactNum := ((x + 999999) / 1000000) * 1000000
 def jurisRoundHalfUp (x : ExactNum) : ExactNum := ((x + 500000) / 1000000) * 1000000
 def jurisDaysBetween (a b : Int) : Int := b - a
+def jurisLen {α : Type} (xs : List α) : Int := (xs.length : Int)
 def jurisSum {α : Type} (xs : List α) (f : α → ExactNum) : ExactNum :=
   xs.foldl (fun acc x => acc + f x) 0
 def jurisFilter {α : Type} (xs : List α) (p : α → Bool) : List α := xs.filter p
 def jurisAny {α : Type} (xs : List α) (p : α → Bool) : Bool := xs.any p
 def jurisAll {α : Type} (xs : List α) (p : α → Bool) : Bool := xs.all p
+def jurisFold {α β : Type} (xs : List α) (init : β) (f : β → α → β) : β :=
+  xs.foldl f init
+theorem jurisLen_nonneg {α : Type} (xs : List α) : 0 ≤ jurisLen xs :=
+  Int.natCast_nonneg xs.length
+grind_pattern jurisLen_nonneg => jurisLen xs
+theorem jurisLen_filter_le {α : Type} (xs : List α) (p : α → Bool) :
+    jurisLen (jurisFilter xs p) ≤ jurisLen xs := by
+  unfold jurisLen jurisFilter
+  exact Int.ofNat_le.mpr (List.length_filter_le p xs)
+grind_pattern jurisLen_filter_le => jurisLen (jurisFilter xs p)
+theorem jurisLen_filter_add_not {α : Type} (xs : List α) (p : α → Bool) :
+    jurisLen (jurisFilter xs p) + jurisLen (jurisFilter xs (fun x => !p x)) = jurisLen xs := by
+  induction xs with
+  | nil => rfl
+  | cons x xs ih =>
+    unfold jurisLen jurisFilter at *
+    cases hp : p x <;> simp only [List.filter_cons, hp, Bool.not_false, Bool.not_true, Bool.false_eq_true, ↓reduceIte, List.length_cons] <;> omega
+grind_pattern jurisLen_filter_add_not => jurisLen (jurisFilter xs p)
+private theorem jurisFoldl_add_shift {α : Type} (xs : List α) (f : α → ExactNum) (init : ExactNum) :
+    xs.foldl (fun acc x => acc + f x) init = init + xs.foldl (fun acc x => acc + f x) 0 := by
+  induction xs generalizing init with
+  | nil => simp
+  | cons x xs ih =>
+    simp only [List.foldl_cons, Int.zero_add]
+    rw [ih (init + f x), ih (f x), Int.add_assoc]
+theorem jurisSum_cons {α : Type} (x : α) (xs : List α) (f : α → ExactNum) :
+    jurisSum (x :: xs) f = f x + jurisSum xs f := by
+  unfold jurisSum
+  simp only [List.foldl_cons, Int.zero_add]
+  exact jurisFoldl_add_shift xs f (f x)
+theorem jurisSum_nonneg {α : Type} (xs : List α) (f : α → ExactNum)
+    (h : ∀ x ∈ xs, 0 ≤ f x) : 0 ≤ jurisSum xs f := by
+  induction xs with
+  | nil => exact Int.le_refl 0
+  | cons x xs ih =>
+    rw [jurisSum_cons]
+    exact Int.add_nonneg (h x (by simp)) (ih (fun y hy => h y (by simp [hy])))
+theorem jurisSum_nonneg_of_all {α : Type} (xs : List α) (f : α → ExactNum)
+    (h : jurisAll xs (fun x => decide (f x ≥ 0)) = true) : 0 ≤ jurisSum xs f :=
+  jurisSum_nonneg xs f (fun x hx => by
+    have h1 := List.all_eq_true.mp h x hx
+    simp only [decide_eq_true_eq] at h1
+    exact h1)
+grind_pattern jurisSum_nonneg_of_all => jurisSum xs f, jurisAll xs (fun x => decide (f x ≥ 0))
+theorem jurisSum_filter_nonneg_of_all {α : Type} (xs : List α) (p : α → Bool) (f : α → ExactNum)
+    (h : jurisAll xs (fun x => decide (f x ≥ 0)) = true) : 0 ≤ jurisSum (jurisFilter xs p) f :=
+  jurisSum_nonneg (jurisFilter xs p) f (fun x hx => by
+    unfold jurisFilter at hx
+    have hmem : x ∈ xs := (List.mem_filter.mp hx).1
+    have h1 := List.all_eq_true.mp h x hmem
+    simp only [decide_eq_true_eq] at h1
+    exact h1)
+grind_pattern jurisSum_filter_nonneg_of_all => jurisSum (jurisFilter xs p) f, jurisAll xs (fun x => decide (f x ≥ 0))
+theorem jurisSum_filter_le {α : Type} (xs : List α) (p : α → Bool) (f : α → ExactNum)
+    (h : ∀ x ∈ xs, 0 ≤ f x) : jurisSum (jurisFilter xs p) f ≤ jurisSum xs f := by
+  induction xs with
+  | nil => exact Int.le_refl 0
+  | cons x xs ih =>
+    unfold jurisFilter at *
+    have hx : 0 ≤ f x := h x (by simp)
+    have hxs := ih (fun y hy => h y (by simp [hy]))
+    cases hp : p x <;> simp only [List.filter_cons, hp, Bool.false_eq_true, ↓reduceIte, jurisSum_cons]
+    · dsimp only [ExactNum] at *; omega
+    · dsimp only [ExactNum] at *; omega
+theorem jurisSum_filter_le_of_all {α : Type} (xs : List α) (p : α → Bool) (f : α → ExactNum)
+    (h : jurisAll xs (fun x => decide (f x ≥ 0)) = true) :
+    jurisSum (jurisFilter xs p) f ≤ jurisSum xs f :=
+  jurisSum_filter_le xs p f (fun x hx => by
+    have h1 := List.all_eq_true.mp h x hx
+    simp only [decide_eq_true_eq] at h1
+    exact h1)
+grind_pattern jurisSum_filter_le_of_all => jurisSum (jurisFilter xs p) f, jurisAll xs (fun x => decide (f x ≥ 0))
+theorem jurisSum_mono {α : Type} (xs : List α) (f g : α → ExactNum)
+    (h : ∀ x ∈ xs, f x ≤ g x) : jurisSum xs f ≤ jurisSum xs g := by
+  induction xs with
+  | nil => exact Int.le_refl 0
+  | cons x xs ih =>
+    simp only [jurisSum_cons]
+    exact Int.add_le_add (h x (by simp)) (ih (fun y hy => h y (by simp [hy])))
+theorem jurisSum_le_mul_len {α : Type} (xs : List α) (f : α → ExactNum) (cap : ExactNum)
+    (h : ∀ x ∈ xs, f x ≤ cap) : jurisSum xs f ≤ jurisLen xs * cap := by
+  induction xs with
+  | nil =>
+    unfold jurisLen jurisSum
+    simp
+  | cons x xs ih =>
+    rw [jurisSum_cons]
+    have hx := h x (by simp)
+    have hxs := ih (fun y hy => h y (by simp [hy]))
+    have hlen : jurisLen (x :: xs) = jurisLen xs + 1 := by
+      unfold jurisLen
+      simp [Int.natCast_succ]
+    rw [hlen, Int.add_mul, Int.one_mul]
+    dsimp only [ExactNum] at *; omega
+theorem jurisSum_le_cap_mul_len {α : Type} (xs : List α) (f : α → ExactNum) (cap : ExactNum)
+    (h : ∀ x ∈ xs, f x ≤ cap) : jurisSum xs f ≤ cap * jurisLen xs := by
+  rw [Int.mul_comm]
+  exact jurisSum_le_mul_len xs f cap h
+theorem jurisSum_filter_add_not {α : Type} (xs : List α) (p : α → Bool) (f : α → ExactNum) :
+    jurisSum (jurisFilter xs p) f + jurisSum (jurisFilter xs (fun x => !p x)) f = jurisSum xs f := by
+  induction xs with
+  | nil => rfl
+  | cons x xs ih =>
+    unfold jurisFilter at *
+    cases hp : p x <;> simp only [List.filter_cons, hp, Bool.not_false, Bool.not_true, Bool.false_eq_true, ↓reduceIte, jurisSum_cons]
+    · dsimp only [ExactNum] at *; omega
+    · dsimp only [ExactNum] at *; omega
+grind_pattern jurisSum_filter_add_not => jurisSum (jurisFilter xs p) f
 def jurisPresumed (defaultVal rebuttal : Bool) : Bool :=
   if rebuttal then !defaultVal else defaultVal
 noncomputable def jurisIndex {α : Type} (xs : List α) (i : Int) : α :=
@@ -367,14 +503,16 @@ noncomputable def jurisIndex {α : Type} (xs : List α) (i : Int) : α :=
                 }
             }
             if let Some(g) = guard {
-                bound_hyps.push(emit_expr_lean(
-                    g,
-                    &disc_map,
-                    &mut disc_cursor,
-                    true,
-                    &int_vars,
-                    &lean_ctx,
-                ));
+                for conjunct in flatten_and_conjuncts(g) {
+                    bound_hyps.push(emit_expr_lean(
+                        conjunct,
+                        &disc_map,
+                        &mut disc_cursor,
+                        true,
+                        &int_vars,
+                        &lean_ctx,
+                    ));
+                }
             }
             let body_prop = emit_expr_lean(
                 body,
@@ -427,17 +565,45 @@ noncomputable def jurisIndex {α : Type} (xs : List α) (i : Int) : α :=
                     ..
                 }
             );
-            let needs_nonneg_first = transitive_rules.iter().any(|rname| {
-                rule_map
-                    .get(rname.as_str())
-                    .is_some_and(|r| block_has_nonlinear_scaled_op(&r.decl.body))
-            });
+            let needs_nonneg_first = expr_has_nonlinear_scaled_op(body)
+                || transitive_rules.iter().any(|rname| {
+                    rule_map
+                        .get(rname.as_str())
+                        .is_some_and(|r| block_has_nonlinear_scaled_op(&r.decl.body))
+                });
+            let uses_list_ops = vars.iter().any(|qv| matches!(qv.ty, TypeExpr::List(..)))
+                || direct_calls.iter().any(|c| {
+                    matches!(
+                        c.as_str(),
+                        "sum" | "filter" | "len" | "any" | "all" | "fold"
+                    )
+                })
+                || transitive_rules.iter().any(|rname| {
+                    rule_map.get(rname.as_str()).is_some_and(|r| {
+                        let mut inner = BTreeSet::new();
+                        collect_block_calls(&r.decl.body, &mut inner);
+                        inner.iter().any(|c| {
+                            matches!(
+                                c.as_str(),
+                                "sum" | "filter" | "len" | "any" | "all" | "fold"
+                            )
+                        })
+                    })
+                });
+            let shape = ProofShape {
+                has_hyps: !bound_hyps.is_empty(),
+                body_is_conj,
+                uses_list_ops,
+                arith: if needs_nonneg_first {
+                    ArithProofStrategy::BilinearAndNonnegFirst
+                } else {
+                    ArithProofStrategy::Standard
+                },
+            };
             emit_synthesized_proof(
                 &mut out,
-                !bound_hyps.is_empty(),
+                shape,
                 &enum_vars,
-                body_is_conj,
-                needs_nonneg_first,
                 &transitive_rules,
                 &abstracted_helpers,
                 &helper_lemmas,
@@ -448,6 +614,15 @@ noncomputable def jurisIndex {α : Type} (xs : List α) (i : Int) : α :=
                 .into_iter()
                 .filter(|c| rule_map.contains_key(c.as_str()))
                 .collect();
+
+            // If this theorem characterizes a rule applied directly to all quantified variables
+            // (e.g., `raw_dependent_credits(deps) <= ...`), register a `grind_pattern` so later
+            // composite theorems automatically instantiate this helper without unfolding it.
+            let qvar_names: BTreeSet<&str> = vars.iter().map(|qv| qv.name.as_str()).collect();
+            if let Some(pat) = find_grind_pattern_call(body, &qvar_names, &rule_map) {
+                let _ = writeln!(out, "grind_pattern {thm_name} => {pat}\n");
+            }
+
             prior_theorems.push((thm_name, direct_rule_calls));
         }
     }
@@ -573,19 +748,16 @@ fn find_lean_binary() -> Option<String> {
     None
 }
 
-#[allow(clippy::too_many_arguments)]
 fn emit_synthesized_proof(
     out: &mut String,
-    has_hyps: bool,
+    shape: ProofShape,
     enum_vars: &[String],
-    body_is_conj: bool,
-    needs_nonneg_first: bool,
     transitive_rules: &BTreeSet<String>,
     abstracted_helpers: &BTreeSet<String>,
     helper_lemmas: &[String],
     bound_axioms: &[&str],
 ) {
-    if has_hyps {
+    if shape.has_hyps {
         out.push_str("  intros\n");
     }
     for (i, ax) in bound_axioms.iter().enumerate() {
@@ -622,12 +794,41 @@ fn emit_synthesized_proof(
         let _ = writeln!(out, "  cases {ev} <;> (");
         open_groups += 1;
     }
-    if body_is_conj {
+    if shape.body_is_conj {
         let pad = "  ".repeat(open_groups + 1);
         let _ = writeln!(out, "{pad}constructor <;> (");
         open_groups += 1;
     }
     let indent = "  ".repeat(open_groups + 1);
+
+    let emit_list_arms = |out: &mut String, indent: &str, targets: &str| {
+        if shape.uses_list_ops {
+            let _ = writeln!(out, "{indent}| rfl");
+            let _ = writeln!(
+                out,
+                "{indent}| (dsimp only [{targets}] at *; apply jurisSum_nonneg; intro _x _hx; simp only [jurisAll, List.all_eq_true, Bool.and_eq_true, decide_eq_true_eq] at *; grind)"
+            );
+            let _ = writeln!(
+                out,
+                "{indent}| (dsimp only [{targets}] at *; apply jurisSum_filter_le; intro _x _hx; simp only [jurisAll, List.all_eq_true, Bool.and_eq_true, decide_eq_true_eq] at *; grind)"
+            );
+            let _ = writeln!(
+                out,
+                "{indent}| (dsimp only [{targets}] at *; apply jurisSum_mono; intro _x _hx; simp only [jurisAll, List.all_eq_true, Bool.and_eq_true, decide_eq_true_eq] at *; grind)"
+            );
+            let _ = writeln!(
+                out,
+                "{indent}| (dsimp only [{targets}] at *; apply jurisSum_le_mul_len; intro _x _hx; simp only [jurisAll, List.all_eq_true, Bool.and_eq_true, decide_eq_true_eq] at *; grind)"
+            );
+            let _ = writeln!(
+                out,
+                "{indent}| (dsimp only [{targets}] at *; apply jurisSum_le_cap_mul_len; intro _x _hx; simp only [jurisAll, List.all_eq_true, Bool.and_eq_true, decide_eq_true_eq] at *; grind)"
+            );
+        }
+    };
+
+    let full_joined = full_targets.join(", ");
+    let nonneg_joined = nonneg_targets.join(", ");
 
     if !helper_lemmas.is_empty() && !abstracted_helpers.is_empty() {
         let mut modular_targets: Vec<String> = transitive_rules
@@ -638,67 +839,74 @@ fn emit_synthesized_proof(
         modular_targets.extend(linear_builtins.iter().map(|s| (*s).to_string()));
         modular_targets.push("jurisMulScaled".to_string());
         modular_targets.push("jurisDivScaled".to_string());
+        let mod_joined = modular_targets.join(", ");
+        let helpers_joined = helper_lemmas.join(", ");
         let _ = writeln!(out, "{indent}first");
         let _ = writeln!(
             out,
-            "{indent}| (dsimp only [{}] at *; grind [{}])",
-            modular_targets.join(", "),
-            helper_lemmas.join(", ")
+            "{indent}| (dsimp only [{mod_joined}] at *; grind [{helpers_joined}])"
         );
+        if shape.arith == ArithProofStrategy::BilinearAndNonnegFirst {
+            let mut helper_apply_arms = String::new();
+            for h in helper_lemmas {
+                let _ = write!(helper_apply_arms, " | (apply {h} <;> grind)");
+            }
+            let subgoal_solver = format!(
+                "(first | grind [{helpers_joined}]{helper_apply_arms} | (try dsimp only [{full_joined}] at *; grind [{helpers_joined}]))"
+            );
+            let _ = writeln!(
+                out,
+                "{indent}| (dsimp only [{mod_joined}] at *; apply jurisScaledProd_mono <;> {subgoal_solver})"
+            );
+            let _ = writeln!(
+                out,
+                "{indent}| (dsimp only [{mod_joined}] at *; apply jurisScaledProd_mono_comm <;> {subgoal_solver})"
+            );
+        }
+        let _ = writeln!(out, "{indent}| (dsimp only [{nonneg_joined}] at *; grind)");
+        if shape.arith == ArithProofStrategy::BilinearAndNonnegFirst {
+            let _ = writeln!(
+                out,
+                "{indent}| (dsimp only [{full_joined}] at *; apply jurisScaledProd_mono <;> grind)"
+            );
+            let _ = writeln!(
+                out,
+                "{indent}| (dsimp only [{full_joined}] at *; apply jurisScaledProd_mono_comm <;> grind)"
+            );
+        }
+        emit_list_arms(out, &indent, &nonneg_joined);
         let _ = writeln!(
             out,
-            "{indent}| (dsimp only [{}] at *; grind)",
-            nonneg_targets.join(", ")
+            "{indent}| (dsimp only [{full_joined}] at *; first | grind | (simp_all; omega) | decide)"
         );
-        let _ = writeln!(
-            out,
-            "{indent}| (dsimp only [{}] at *; first | grind | (simp_all; omega) | decide)",
-            full_targets.join(", ")
-        );
-    } else if needs_nonneg_first {
+    } else if shape.arith == ArithProofStrategy::BilinearAndNonnegFirst {
         let _ = writeln!(out, "{indent}first");
+        let _ = writeln!(out, "{indent}| (dsimp only [{nonneg_joined}] at *; grind)");
         let _ = writeln!(
             out,
-            "{indent}| (dsimp only [{}] at *; grind)",
-            nonneg_targets.join(", ")
+            "{indent}| (dsimp only [{full_joined}] at *; apply jurisScaledProd_mono <;> grind)"
         );
         let _ = writeln!(
             out,
-            "{indent}| (dsimp only [{}] at *; grind)",
-            full_targets.join(", ")
+            "{indent}| (dsimp only [{full_joined}] at *; apply jurisScaledProd_mono_comm <;> grind)"
         );
+        let _ = writeln!(out, "{indent}| (dsimp only [{full_joined}] at *; grind)");
+        emit_list_arms(out, &indent, &nonneg_joined);
         let _ = writeln!(
             out,
-            "{indent}| (dsimp only [{}] at *; simp_all; omega)",
-            full_targets.join(", ")
+            "{indent}| (dsimp only [{full_joined}] at *; simp_all; omega)"
         );
-        let _ = writeln!(
-            out,
-            "{indent}| (dsimp only [{}] at *; decide)",
-            full_targets.join(", ")
-        );
+        let _ = writeln!(out, "{indent}| (dsimp only [{full_joined}] at *; decide)");
     } else {
         let _ = writeln!(out, "{indent}first");
+        let _ = writeln!(out, "{indent}| (dsimp only [{full_joined}] at *; grind)");
+        let _ = writeln!(out, "{indent}| (dsimp only [{nonneg_joined}] at *; grind)");
+        emit_list_arms(out, &indent, &nonneg_joined);
         let _ = writeln!(
             out,
-            "{indent}| (dsimp only [{}] at *; grind)",
-            full_targets.join(", ")
+            "{indent}| (dsimp only [{full_joined}] at *; simp_all; omega)"
         );
-        let _ = writeln!(
-            out,
-            "{indent}| (dsimp only [{}] at *; grind)",
-            nonneg_targets.join(", ")
-        );
-        let _ = writeln!(
-            out,
-            "{indent}| (dsimp only [{}] at *; simp_all; omega)",
-            full_targets.join(", ")
-        );
-        let _ = writeln!(
-            out,
-            "{indent}| (dsimp only [{}] at *; decide)",
-            full_targets.join(", ")
-        );
+        let _ = writeln!(out, "{indent}| (dsimp only [{full_joined}] at *; decide)");
     }
 
     for i in (0..open_groups).rev() {
@@ -706,6 +914,67 @@ fn emit_synthesized_proof(
         let _ = writeln!(out, "{pad})");
     }
     out.push('\n');
+}
+
+fn find_grind_pattern_call(
+    expr: &Expr,
+    qvars: &BTreeSet<&str>,
+    rule_map: &BTreeMap<&str, &CheckedRule>,
+) -> Option<String> {
+    if qvars.is_empty() {
+        return None;
+    }
+    match &expr.kind {
+        ExprKind::Call { callee, args } => {
+            if let ExprKind::Ident(fname) = &callee.kind
+                && rule_map.contains_key(fname.as_str())
+                && !args.is_empty()
+            {
+                let mut seen = BTreeSet::new();
+                let mut arg_ids = Vec::with_capacity(args.len());
+                let mut all_vars = true;
+                for a in args {
+                    if let ExprKind::Ident(v) = &a.kind
+                        && qvars.contains(v.as_str())
+                    {
+                        seen.insert(v.as_str());
+                        arg_ids.push(sanitize_lean_id(v));
+                    } else {
+                        all_vars = false;
+                        break;
+                    }
+                }
+                if all_vars && seen.len() == qvars.len() {
+                    return Some(format!("{} {}", sanitize_lean_id(fname), arg_ids.join(" ")));
+                }
+            }
+            args.iter()
+                .find_map(|a| find_grind_pattern_call(a, qvars, rule_map))
+        }
+        ExprKind::Binary { left, right, .. } => find_grind_pattern_call(left, qvars, rule_map)
+            .or_else(|| find_grind_pattern_call(right, qvars, rule_map)),
+        ExprKind::Unary { expr: inner, .. } => find_grind_pattern_call(inner, qvars, rule_map),
+        _ => None,
+    }
+}
+
+fn flatten_and_conjuncts(expr: &Expr) -> Vec<&Expr> {
+    fn go<'a>(e: &'a Expr, out: &mut Vec<&'a Expr>) {
+        if let ExprKind::Binary {
+            op: BinaryOp::And,
+            left,
+            right,
+        } = &e.kind
+        {
+            go(left, out);
+            go(right, out);
+        } else {
+            out.push(e);
+        }
+    }
+    let mut out = Vec::new();
+    go(expr, &mut out);
+    out
 }
 
 fn block_has_nonlinear_scaled_op(block: &Block) -> bool {
@@ -1354,10 +1623,12 @@ fn emit_expr_lean(
                 "ceil_dollars" => "jurisCeilDollars".to_string(),
                 "round_half_up" => "jurisRoundHalfUp".to_string(),
                 "days_between" => "jurisDaysBetween".to_string(),
+                "len" => "jurisLen".to_string(),
                 "sum" => "jurisSum".to_string(),
                 "filter" => "jurisFilter".to_string(),
                 "any" => "jurisAny".to_string(),
                 "all" => "jurisAll".to_string(),
+                "fold" => "jurisFold".to_string(),
                 _ => emit_expr_lean(callee, disc_map, disc_cursor, false, int_vars, ctx),
             };
             let a: Vec<String> = args
@@ -1781,6 +2052,66 @@ verify "Subsidy is always between $0 and premium across all tiers" {
             assert!(
                 report.verified,
                 "Lean 4 verification failed: errors={:?}",
+                report.errors
+            );
+            assert_eq!(report.sorry_count, 0);
+        }
+    }
+
+    #[test]
+    fn lean4_verifies_unfactored_bilinear_monotonicity_and_unbounded_list_theorems() {
+        let src = r#"
+struct Tranche {
+    amount: Money<USD>,
+    senior: Bool,
+}
+
+pure rule rate_hi(r: Money<USD>) -> Money<USD> { max(r, $16.50) }
+pure rule rate_lo(r: Money<USD>) -> Money<USD> { max(r, $7.25) }
+pure rule hrs_hi(h: Decimal) -> Decimal { if h > 8.0 { h + (h - 8.0) * 50% } else { h } }
+pure rule pay_hi(r: Money<USD>, h: Decimal) -> Money<USD> { rate_hi(r) * hrs_hi(h) }
+pure rule pay_lo(r: Money<USD>, h: Decimal) -> Money<USD> { rate_lo(r) * h }
+
+pure rule senior_sum(xs: List<Tranche>) -> Money<USD> {
+    sum(filter(xs, |t| t.senior), |t| t.amount)
+}
+pure rule total_sum(xs: List<Tranche>) -> Money<USD> {
+    sum(xs, |t| t.amount)
+}
+pure rule fold_sum(xs: List<Tranche>) -> Money<USD> {
+    fold(xs, $0.00, |acc, t| acc + t.amount)
+}
+
+verify "Unfactored bilinear pay dominance" {
+    forall r: Money<USD> in $0.00..=$500.00, h: Decimal in 0.0..=24.0 {
+        pay_hi(r, h) >= pay_lo(r, h)
+    }
+}
+
+verify "Unbounded senior sum never exceeds total sum" {
+    forall xs: List<Tranche> where all(xs, |t| t.amount >= $0.00) {
+        senior_sum(xs) <= total_sum(xs)
+    }
+}
+
+verify "Unbounded fold equals sum" {
+    forall xs: List<Tranche> {
+        fold_sum(xs) == total_sum(xs)
+    }
+}
+"#;
+        let prog = parse_source(src, "phase5_lean.law").unwrap();
+        let checked = check_program(&prog).unwrap();
+        let lean = export_lean4(&checked);
+        assert!(lean.contains("theorem jurisScaledProd_mono"));
+        assert!(lean.contains("theorem jurisSum_filter_le"));
+        assert!(!lean.contains("sorry"));
+
+        let report = verify_lean4(&lean);
+        if report.lean_available {
+            assert!(
+                report.verified,
+                "Lean 4 Phase 5 verification failed: errors={:?}",
                 report.errors
             );
             assert_eq!(report.sorry_count, 0);

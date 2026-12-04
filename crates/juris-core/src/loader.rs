@@ -714,6 +714,15 @@ impl AliasResolver<'_> {
                     }
                     VerifyKind::ForbidRetroactive { .. } | VerifyKind::NoConflicts => {}
                 },
+                Item::Optimize(o) => {
+                    for qv in &mut o.vars {
+                        self.rewrite_type(&mut qv.ty);
+                    }
+                    if let Some(g) = &mut o.guard {
+                        self.rewrite_expr(g);
+                    }
+                    self.rewrite_expr(&mut o.objective);
+                }
                 Item::Test(t) => {
                     self.rewrite_block(&mut t.body);
                 }

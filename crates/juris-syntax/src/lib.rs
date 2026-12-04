@@ -327,4 +327,46 @@ verify "let bindings inside verify forall body" {
         let prog = parse_source(src, "verify_let.law").expect("should parse let inside verify");
         assert_eq!(prog.items.len(), 3);
     }
+
+    #[test]
+    fn parses_optimize_maximize_and_minimize_blocks_with_lets_and_guards() {
+        let src = r#"
+pure rule fee(x: Money<USD>) -> Money<USD> { x * 10% }
+
+optimize "Max fee drop" {
+    maximize forall x: Money<USD> in $0.00..=$10_000.00
+    where x >= $100.00
+    {
+        let a = fee(x);
+        let b = fee(x + $1.00);
+        b - a
+    }
+}
+
+optimize "Min fee" {
+    minimize forall x: Money<USD> in $0.00..=$10_000.00 {
+        fee(x)
+    }
+}
+"#;
+        let prog = parse_source(src, "opt.law").expect("should parse optimize blocks");
+        assert_eq!(prog.items.len(), 3);
+        match &prog.items[1] {
+            Item::Optimize(opt) => {
+                assert_eq!(opt.name, "Max fee drop");
+                assert_eq!(opt.direction, OptimizeDirection::Maximize);
+                assert_eq!(opt.vars.len(), 1);
+                assert!(opt.guard.is_some());
+            }
+            other => panic!("expected Optimize, got {other:?}"),
+        }
+        match &prog.items[2] {
+            Item::Optimize(opt) => {
+                assert_eq!(opt.name, "Min fee");
+                assert_eq!(opt.direction, OptimizeDirection::Minimize);
+                assert!(opt.guard.is_none());
+            }
+            other => panic!("expected Optimize, got {other:?}"),
+        }
+    }
 }

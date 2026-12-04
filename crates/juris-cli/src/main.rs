@@ -23,7 +23,10 @@ use juris_eval::{
     EvalOptions, OracleMap, TimelineEvent, Value, eval_rule_from_json, run_tests, simulate_deontic,
 };
 use juris_lean::{export_lean4, verify_lean4};
-use juris_smt::{DiffOptions, abduce_rule, diff_programs, verify_program};
+use juris_smt::{
+    DiffOptions, OptimizeDirection, OptimizeOutcome, RuleOptimizeOptions, abduce_rule,
+    diff_programs, optimize_program, optimize_rule, verify_program,
+};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -171,6 +174,33 @@ enum Commands {
         #[arg(long)]
         json: bool,
     },
+    /// Find exact worst-case statutory cliffs, penalties, or extrema via Z3 `MaxSMT`
+    Optimize {
+        file: PathBuf,
+        /// Optional single rule name to optimize ad-hoc (omit to run all in-file `optimize` blocks)
+        #[arg(long)]
+        rule: Option<String>,
+        /// Direction for ad-hoc `--rule` optimization: `maximize` or `minimize`
+        #[arg(long, default_value = "maximize")]
+        objective: String,
+        /// Optional JSON object of partial fixed inputs (or @path/to/inputs.json) for `--rule`
+        #[arg(long, default_value = "{}")]
+        inputs: String,
+        /// Domain bound `var=lo..=hi` or `var=lo..hi` for `--rule` (repeatable)
+        #[arg(long = "bound")]
+        bounds: Vec<String>,
+        /// Event date YYYY-MM-DD (valid time) for bitemporal rule resolution
+        #[arg(long)]
+        event_date: Option<String>,
+        /// Governing law snapshot date YYYY-MM-DD (enactment time) for bitemporal rule resolution
+        #[arg(long)]
+        as_of: Option<String>,
+        /// Print generated SMT-LIB2 optimization scripts
+        #[arg(long)]
+        dump_smt: bool,
+        #[arg(long)]
+        json: bool,
+    },
     /// Start the AI-native MCP server over stdio (JSON-RPC 2.0)
     Mcp,
 }
@@ -216,6 +246,16 @@ fn parse_oracle_kv(raw: &str) -> Result<(String, Value), String> {
     Ok((k.trim().to_string(), val))
 }
 
+fn parse_optimize_direction(raw: &str) -> Result<OptimizeDirection, String> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "maximize" | "max" => Ok(OptimizeDirection::Maximize),
+        "minimize" | "min" => Ok(OptimizeDirection::Minimize),
+        other => Err(format!(
+            "--objective expects `maximize` or `minimize`, got `{other}`"
+        )),
+    }
+}
+
 fn main() -> ExitCode {
     let cli = Cli::parse();
     match run(cli) {
@@ -245,17 +285,19 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
                     "rules": checked.rules.len(),
                     "deontics": checked.deontics.len(),
                     "verifies": checked.verifies.len(),
+                    "optimizes": checked.optimizes.len(),
                     "tests": checked.tests.len()
                 }))?;
                 println!("{text}");
             } else {
                 println!(
-                    "OK: `{}` checked cleanly ({} module(s), {} rules, {} deontics, {} verify properties, {} tests)",
+                    "OK: `{}` checked cleanly ({} module(s), {} rules, {} deontics, {} verify properties, {} optimize objectives, {} tests)",
                     checked.source_name,
                     checked.modules.len(),
                     checked.rules.len(),
                     checked.deontics.len(),
                     checked.verifies.len(),
+                    checked.optimizes.len(),
                     checked.tests.len()
                 );
             }
@@ -610,6 +652,91 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
                     ExitCode::SUCCESS
                 },
             )
+        }
+
+        Commands::Optimize {
+            file,
+            rule,
+            objective,
+            inputs,
+            bounds,
+            event_date,
+            as_of,
+            dump_smt,
+            json,
+        } => {
+            let checked = load_program(&file)?;
+            if let Some(rule_name) = rule {
+                let direction = parse_optimize_direction(&objective)?;
+                let input_val = load_json_arg(&inputs)?;
+                let input_map = input_val
+                    .as_object()
+                    .ok_or("--inputs must be a JSON object")?
+                    .clone();
+                let mut bound_map = BTreeMap::new();
+                for raw in bounds {
+                    let (k, v) = raw.split_once('=').ok_or_else(|| {
+                        format!("--bound expects `var=lo..=hi` or `var=lo..hi`, got `{raw}`")
+                    })?;
+                    bound_map.insert(k.trim().to_string(), v.trim().to_string());
+                }
+                let opts = RuleOptimizeOptions {
+                    direction: Some(direction),
+                    known_inputs: input_map,
+                    bounds: bound_map,
+                    event_date: event_date.as_deref().map(parse_iso_date).transpose()?,
+                    as_of: as_of.as_deref().map(parse_iso_date).transpose()?,
+                };
+                let mut res = optimize_rule(&checked, &rule_name, &opts)?;
+                if !dump_smt && json {
+                    res.smt2_script = None;
+                }
+                if json {
+                    println!("{}", to_pretty_json(&res)?);
+                } else {
+                    print!("{}", res.render_pretty());
+                    if dump_smt && let Some(smt) = &res.smt2_script {
+                        println!("\n--- SMT-LIB2 Optimization Script ---\n{smt}");
+                    }
+                }
+                Ok(
+                    if matches!(
+                        res.outcome,
+                        OptimizeOutcome::Optimal | OptimizeOutcome::SupremumOrInfimum
+                    ) {
+                        ExitCode::SUCCESS
+                    } else {
+                        ExitCode::from(2)
+                    },
+                )
+            } else {
+                let mut report = optimize_program(&checked);
+                if !dump_smt && json {
+                    for r in &mut report.results {
+                        r.smt2_script = None;
+                    }
+                }
+                if json {
+                    println!("{}", to_pretty_json(&report)?);
+                } else {
+                    print!("{}", report.render_pretty());
+                    if dump_smt {
+                        for r in &report.results {
+                            if let Some(smt) = &r.smt2_script {
+                                println!(
+                                    "\n--- SMT-LIB2 Optimization Script for \"{}\" ---\n{smt}",
+                                    r.name
+                                );
+                            }
+                        }
+                    }
+                }
+                Ok(if report.all_solved() {
+                    ExitCode::SUCCESS
+                } else {
+                    ExitCode::from(2)
+                })
+            }
         }
 
         Commands::Mcp => {

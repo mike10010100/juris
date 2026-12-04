@@ -7,8 +7,8 @@ use crate::manifest::PackageSummary;
 use crate::types::Ty;
 use juris_syntax::ast::{
     AuthorityTier, BinaryOp, Block, EffectSpec, EnumDecl, EvidenceStandard, Expr, ExprKind, Item,
-    NormKind, Pattern, PhysicalUnit, Program, Stmt, StructDecl, TemporalSpec, TestDecl, TypeExpr,
-    UnaryOp, VerifyDecl, VerifyKind,
+    NormKind, OptimizeDecl, Pattern, PhysicalUnit, Program, Stmt, StructDecl, TemporalSpec,
+    TestDecl, TypeExpr, UnaryOp, VerifyDecl, VerifyKind,
 };
 use juris_syntax::span::Span;
 use serde::{Deserialize, Serialize};
@@ -103,6 +103,7 @@ struct Checker<'a> {
     repeals: Vec<CheckedRepeal>,
     deontics: Vec<CheckedDeontic>,
     verifies: Vec<VerifyDecl>,
+    optimizes: Vec<OptimizeDecl>,
     tests: Vec<TestDecl>,
 }
 
@@ -127,6 +128,7 @@ impl<'a> Checker<'a> {
             repeals: Vec::new(),
             deontics: Vec::new(),
             verifies: Vec::new(),
+            optimizes: Vec::new(),
             tests: Vec::new(),
         }
     }
@@ -342,6 +344,7 @@ impl<'a> Checker<'a> {
                         });
                     }
                     Item::Verify(v) => self.verifies.push(v.clone()),
+                    Item::Optimize(o) => self.optimizes.push(o.clone()),
                     Item::Test(t) => self.tests.push(t.clone()),
                     _ => {}
                 }
@@ -377,6 +380,7 @@ impl<'a> Checker<'a> {
                 repeals: self.repeals.clone(),
                 deontics: self.deontics.clone(),
                 verifies: self.verifies.clone(),
+                optimizes: self.optimizes.clone(),
                 tests: self.tests.clone(),
             })
         } else {
@@ -1507,6 +1511,48 @@ impl<'a> Checker<'a> {
                         v.name
                     ),
                     v.span.clone(),
+                );
+            }
+        }
+
+        let optimizes = self.optimizes.clone();
+        for o in &optimizes {
+            let mut env = BTreeMap::new();
+            for var in &o.vars {
+                let ty = self.resolve_type(&var.ty);
+                env.insert(var.name.clone(), ty);
+            }
+            let mut adjs = BTreeSet::new();
+            let mut sites = Vec::new();
+            if let Some(g) = &o.guard {
+                let gty = self.check_expr(g, &mut env, &o.name, &mut adjs, &mut sites);
+                if *gty.base_type() != Ty::Bool && !matches!(gty, Ty::Any) {
+                    self.err(
+                        "E0504",
+                        format!("optimize `{}` guard must be Bool, found `{gty}`", o.name),
+                        g.span.clone(),
+                    );
+                }
+            }
+            let oty = self.check_expr(&o.objective, &mut env, &o.name, &mut adjs, &mut sites);
+            let ordered_numeric = matches!(
+                oty.base_type(),
+                Ty::Int
+                    | Ty::Decimal
+                    | Ty::Money(_)
+                    | Ty::Percent
+                    | Ty::Physical(_)
+                    | Ty::Duration
+                    | Ty::Any
+            );
+            if !ordered_numeric {
+                self.err(
+                    "E0505",
+                    format!(
+                        "optimize `{}` objective must be an ordered numeric type (Money, Decimal, Percent, Int, Physical, Duration), found `{oty}`",
+                        o.name
+                    ),
+                    o.objective.span.clone(),
                 );
             }
         }
