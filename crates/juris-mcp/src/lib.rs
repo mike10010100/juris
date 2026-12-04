@@ -40,7 +40,10 @@ use juris_eval::{
     EvalOptions, EvalVal, OracleMap, TimelineEvent, Value, eval_rule_from_json, simulate_deontic,
 };
 use juris_lean::{export_lean4, verify_lean4};
-use juris_smt::{DiffOptions, abduce_rule, diff_programs, verify_program};
+use juris_smt::{
+    DiffOptions, OptimizeDirection, RuleOptimizeOptions, abduce_rule, diff_programs,
+    optimize_program, optimize_rule, verify_program,
+};
 use juris_syntax::parse_source;
 use serde_json::{Value as JsonValue, json};
 use std::collections::BTreeMap;
@@ -268,6 +271,25 @@ fn tool_schemas() -> JsonValue {
                     "include_smt": { "type": "boolean" }
                 }
             }
+        },
+        {
+            "name": "juris_optimize",
+            "description": "Find exact worst-case statutory cliffs, peak marginal tax rates, max marriage penalties, or optimal legal outcomes via Z3 MaxSMT (`optimize` blocks or ad-hoc single-rule optimization).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string", "description": "Path to .law, .law.md, juris.toml, or package directory" },
+                    "source": { "type": "string" },
+                    "filename": { "type": "string" },
+                    "rule": { "type": "string", "description": "Optional single rule name to optimize ad-hoc (omit to run all in-file `optimize` blocks)" },
+                    "objective": { "type": "string", "description": "Direction for ad-hoc rule mode: `maximize` (default) or `minimize`" },
+                    "inputs": { "type": "object", "description": "Optional partial concrete inputs for ad-hoc rule mode" },
+                    "bounds": { "type": "object", "description": "Optional map of variable/field name -> range string (e.g. \"$0.00..=$500_000.00\")" },
+                    "event_date": { "type": "string", "description": "ISO date YYYY-MM-DD for bitemporal rule resolution" },
+                    "as_of": { "type": "string", "description": "ISO date YYYY-MM-DD for bitemporal enactment snapshot" },
+                    "include_smt": { "type": "boolean" }
+                }
+            }
         }
     ])
 }
@@ -343,6 +365,7 @@ fn handle_tool_call(params: &JsonValue) -> Result<JsonValue, (i32, String)> {
                 "rules": checked.rules.len(),
                 "deontics": checked.deontics.len(),
                 "verifies": checked.verifies.len(),
+                "optimizes": checked.optimizes.len(),
                 "tests": checked.tests.len()
             })
         }),
@@ -542,6 +565,70 @@ fn handle_tool_call(params: &JsonValue) -> Result<JsonValue, (i32, String)> {
             let report = diff_programs(&before, &after, &opts);
             serde_json::to_value(report).map_err(|e| format!("serialization error: {e}"))
         })(),
+        "juris_optimize" => (|| {
+            let checked = load_checked(&args)?;
+            let include_smt = args
+                .get("include_smt")
+                .and_then(JsonValue::as_bool)
+                .unwrap_or(false);
+            if let Some(rule) = args.get("rule").and_then(JsonValue::as_str) {
+                let direction = match args
+                    .get("objective")
+                    .and_then(JsonValue::as_str)
+                    .unwrap_or("maximize")
+                {
+                    "maximize" | "max" => OptimizeDirection::Maximize,
+                    "minimize" | "min" => OptimizeDirection::Minimize,
+                    other => {
+                        return Err(format!(
+                            "unsupported objective `{other}` (expected `maximize` or `minimize`)"
+                        ));
+                    }
+                };
+                let known_inputs = args
+                    .get("inputs")
+                    .and_then(JsonValue::as_object)
+                    .cloned()
+                    .unwrap_or_default();
+                let mut bounds = BTreeMap::new();
+                if let Some(b_obj) = args.get("bounds").and_then(JsonValue::as_object) {
+                    for (k, v) in b_obj {
+                        let s = v.as_str().ok_or_else(|| {
+                            format!("bound for `{k}` must be a range string like `0..=100`")
+                        })?;
+                        bounds.insert(k.clone(), s.to_string());
+                    }
+                }
+                let opts = RuleOptimizeOptions {
+                    direction: Some(direction),
+                    known_inputs,
+                    bounds,
+                    event_date: args
+                        .get("event_date")
+                        .and_then(JsonValue::as_str)
+                        .map(parse_iso_date)
+                        .transpose()?,
+                    as_of: args
+                        .get("as_of")
+                        .and_then(JsonValue::as_str)
+                        .map(parse_iso_date)
+                        .transpose()?,
+                };
+                let mut res = optimize_rule(&checked, rule, &opts)?;
+                if !include_smt {
+                    res.smt2_script = None;
+                }
+                serde_json::to_value(res).map_err(|e| format!("serialization error: {e}"))
+            } else {
+                let mut report = optimize_program(&checked);
+                if !include_smt {
+                    for r in &mut report.results {
+                        r.smt2_script = None;
+                    }
+                }
+                serde_json::to_value(report).map_err(|e| format!("serialization error: {e}"))
+            }
+        })(),
         other => return Err((-32602, format!("Unknown tool: {other}"))),
     };
 
@@ -611,7 +698,7 @@ mod tests {
         assert_eq!(init["result"]["serverInfo"]["name"], "juris-mcp");
 
         let list = handle_request(&json!({"jsonrpc":"2.0","id":2,"method":"tools/list"})).unwrap();
-        assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 9);
+        assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 10);
 
         let src = r#"
 rule check_expense(amount: Money<USD>) -> Money<USD> ! Discretionary<TaxCourt> {
@@ -696,5 +783,47 @@ rule check_expense(amount: Money<USD>) -> Money<USD> ! Discretionary<TaxCourt> {
         assert_eq!(diff_resp["result"]["isError"], false);
         let diff_text = diff_resp["result"]["content"][0]["text"].as_str().unwrap();
         assert!(diff_text.contains("StrictlyNonDecreasing"));
+
+        // Test `juris_optimize` MCP tool (both declarative and ad-hoc rule mode)
+        let opt_src = r#"
+pure rule fee(x: Money<USD>) -> Money<USD> {
+    if x <= $1_000.00 { x * 10% } else { $100.00 + (x - $1_000.00) * 20% }
+}
+optimize "Max fee up to $2k" {
+    maximize forall x: Money<USD> in $0.00..=$2_000.00 { fee(x) }
+}
+"#;
+        let opt_decl = handle_request(&json!({
+            "jsonrpc": "2.0",
+            "id": 7,
+            "method": "tools/call",
+            "params": {
+                "name": "juris_optimize",
+                "arguments": { "source": opt_src }
+            }
+        }))
+        .unwrap();
+        assert_eq!(opt_decl["result"]["isError"], false);
+        let opt_text = opt_decl["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(opt_text.contains("\"optimal_value\": \"300\""));
+
+        let opt_rule = handle_request(&json!({
+            "jsonrpc": "2.0",
+            "id": 8,
+            "method": "tools/call",
+            "params": {
+                "name": "juris_optimize",
+                "arguments": {
+                    "source": opt_src,
+                    "rule": "fee",
+                    "objective": "maximize",
+                    "bounds": { "x": "$0.00..=$1_500.00" }
+                }
+            }
+        }))
+        .unwrap();
+        assert_eq!(opt_rule["result"]["isError"], false);
+        let opt_rule_text = opt_rule["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(opt_rule_text.contains("\"optimal_value\": \"200\""));
     }
 }

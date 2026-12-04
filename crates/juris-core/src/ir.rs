@@ -1,8 +1,8 @@
 use crate::manifest::PackageSummary;
 use crate::types::Ty;
 use juris_syntax::ast::{
-    AuthorityTier, DeonticDecl, EnumDecl, RepealDecl, RuleDecl, StructDecl, TemporalSpec, TestDecl,
-    VerifyDecl,
+    AuthorityTier, DeonticDecl, EnumDecl, OptimizeDecl, RepealDecl, RuleDecl, StructDecl,
+    TemporalSpec, TestDecl, VerifyDecl,
 };
 use juris_syntax::span::Span;
 use serde::{Deserialize, Serialize};
@@ -61,6 +61,9 @@ pub struct CheckedProgram {
     pub deontics: Vec<CheckedDeontic>,
     /// Checked formal verification blocks.
     pub verifies: Vec<VerifyDecl>,
+    /// Checked statutory optimization blocks (`optimize "..." { maximize|minimize ... }`).
+    #[serde(default)]
+    pub optimizes: Vec<OptimizeDecl>,
     /// Checked executable test blocks.
     pub tests: Vec<TestDecl>,
 }

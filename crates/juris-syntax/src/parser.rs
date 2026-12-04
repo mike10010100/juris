@@ -3,8 +3,9 @@ use crate::ast::{
     BreachHandler, BurdenSpec, DateValue, DeadlineSpec, DeonticClause, DeonticDecl,
     DiscretionaryExpr, DomainDecl, DurationUnit, EffectSpec, EnumDecl, EnumVariant,
     EvidenceStandard, Expr, ExprKind, FieldDef, FixpointSpec, ImportDecl, Item, MatchArm, NormKind,
-    Param, PartyDecl, Pattern, PhysicalUnit, QuantVar, RepealDecl, RuleDecl, SafeHarbor, Stmt,
-    StructDecl, TemporalSpec, TestDecl, TypeExpr, UnaryOp, VerifyDecl, VerifyKind,
+    OptimizeDecl, OptimizeDirection, Param, PartyDecl, Pattern, PhysicalUnit, QuantVar, RepealDecl,
+    RuleDecl, SafeHarbor, Stmt, StructDecl, TemporalSpec, TestDecl, TypeExpr, UnaryOp, VerifyDecl,
+    VerifyKind,
 };
 use crate::span::Span;
 use crate::token::{Token, TokenKind};
@@ -249,6 +250,7 @@ impl Parser {
             TokenKind::Repeals => self.parse_repeal_decl(attrs).map(Item::Repeal),
             TokenKind::Deontic => self.parse_deontic_decl(attrs).map(Item::Deontic),
             TokenKind::Verify => self.parse_verify_decl(attrs).map(Item::Verify),
+            TokenKind::Optimize => self.parse_optimize_decl(attrs).map(Item::Optimize),
             TokenKind::Test => self.parse_test_decl(attrs).map(Item::Test),
             other => Err(ParseError {
                 message: format!("unexpected token at top level: {other:?}"),
@@ -1047,6 +1049,73 @@ impl Parser {
         Ok(VerifyDecl {
             name,
             kind,
+            cite: self.resolve_cite(attrs),
+            span: start.merge(&end),
+        })
+    }
+
+    fn parse_optimize_decl(&mut self, attrs: &[Attribute]) -> Result<OptimizeDecl, ParseError> {
+        let start = self.expect(&TokenKind::Optimize, "'optimize'")?.span;
+        let (name, _) = self.expect_string("optimization objective name")?;
+        self.expect(&TokenKind::LBrace, "'{'")?;
+
+        let direction = match self.peek_kind() {
+            TokenKind::Maximize => {
+                self.bump();
+                OptimizeDirection::Maximize
+            }
+            TokenKind::Minimize => {
+                self.bump();
+                OptimizeDirection::Minimize
+            }
+            other => {
+                return Err(ParseError {
+                    message: format!("expected 'maximize' or 'minimize', found {other:?}"),
+                    span: self.peek().span.clone(),
+                });
+            }
+        };
+
+        self.expect(&TokenKind::Forall, "'forall'")?;
+        let mut vars = Vec::new();
+        loop {
+            let (vname, vstart) = self.expect_ident("decision variable")?;
+            self.expect(&TokenKind::Colon, "':'")?;
+            let ty = self.parse_type()?;
+            let vspan = vstart.merge(ty.span());
+            vars.push(QuantVar {
+                name: vname,
+                ty,
+                span: vspan,
+            });
+            if !self.eat(&TokenKind::Comma) {
+                break;
+            }
+        }
+        let guard = if self.eat(&TokenKind::Where) {
+            Some(self.parse_expr_no_struct()?)
+        } else {
+            None
+        };
+        let block = self.parse_block()?;
+        let objective = if block.stmts.is_empty()
+            && let Some(tail) = block.tail
+        {
+            *tail
+        } else {
+            let span = block.span.clone();
+            Expr {
+                kind: ExprKind::Block(block),
+                span,
+            }
+        };
+        let end = self.expect(&TokenKind::RBrace, "'}'")?.span;
+        Ok(OptimizeDecl {
+            name,
+            direction,
+            vars,
+            guard: guard.map(Box::new),
+            objective: Box::new(objective),
             cite: self.resolve_cite(attrs),
             span: start.merge(&end),
         })

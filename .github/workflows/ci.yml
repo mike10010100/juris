@@ -63,7 +63,8 @@ jobs:
             examples/05_federal_state_local_package \
             examples/06_symbolic_deontic_and_lean/escrow_and_rounding.law.md \
             examples/07_flsa_california_overtime \
-            examples/08_us_tax_benefit_cliff_stack; do
+            examples/08_us_tax_benefit_cliff_stack \
+            examples/09_optimization_and_collections/cap_table_and_dependent_credits.law.md; do
             ./target/release/juris check "$f"
             ./target/release/juris audit "$f"
             ./target/release/juris verify "$f"
@@ -71,6 +72,8 @@ jobs:
             ! grep -q "sorry" "/tmp/$(basename "$f").lean"
           done
           ./target/release/juris verify examples/08_us_tax_benefit_cliff_stack/proposed_cliff_fix
+          ./target/release/juris optimize examples/08_us_tax_benefit_cliff_stack/anomaly_hunt/real_us_tax_anomalies.law.md
+          ./target/release/juris optimize examples/09_optimization_and_collections/cap_table_and_dependent_credits.law.md
           ./target/release/juris graph examples/05_federal_state_local_package
           ./target/release/juris diff \
             examples/05_federal_state_local_package \
@@ -87,6 +90,7 @@ jobs:
           ./target/release/juris test examples/06_symbolic_deontic_and_lean/escrow_and_rounding.law.md
           ./target/release/juris test examples/07_flsa_california_overtime
           ./target/release/juris test examples/08_us_tax_benefit_cliff_stack
+          ./target/release/juris test examples/09_optimization_and_collections/cap_table_and_dependent_credits.law.md
 
       - name: Generate Code Coverage (cargo-llvm-cov)
         run: cargo llvm-cov --all-features --workspace --lcov --output-path lcov.info

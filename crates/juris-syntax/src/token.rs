@@ -140,6 +140,12 @@ pub enum TokenKind {
     Exists,
     /// Keyword `verify`.
     Verify,
+    /// Keyword `optimize`.
+    Optimize,
+    /// Keyword `maximize`.
+    Maximize,
+    /// Keyword `minimize`.
+    Minimize,
     /// Keyword `test`.
     Test,
     /// Keyword `forbid_retroactive`.
@@ -290,6 +296,9 @@ impl TokenKind {
             "forall" => Self::Forall,
             "exists" => Self::Exists,
             "verify" => Self::Verify,
+            "optimize" => Self::Optimize,
+            "maximize" => Self::Maximize,
+            "minimize" => Self::Minimize,
             "test" => Self::Test,
             "forbid_retroactive" => Self::ForbidRetroactive,
             "no_conflicts" => Self::NoConflicts,

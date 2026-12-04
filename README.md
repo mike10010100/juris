@@ -12,7 +12,9 @@
 - **Exact Numerics & Bounded `fixpoint`s:** Exact 6-decimal `Money<Currency>`, `Percent`, `Date`, `Duration`, and physical units (`Feet`, `SqFt`, `Mph`, `Acres`), plus bounded monotonic fixed-point iteration for cyclic corporate ownership attribution.
 - **Multi-File Statute Graphs & Packages (`juris.toml`):** First-class `import "..." [as alias];`, `juris.toml` manifests with `[dependencies]` and `[modules]`, diamond deduplication, cycle detection, per-file authority isolation, cross-file `non_derogable` floor enforcement, and `juris graph` (text, Mermaid, Graphviz DOT).
 - **Z3 Legislative Bill Impact Analysis (`juris diff`):** Compare current law against proposed bills (or diff two bitemporal snapshots on one codebase) to get transparency/discretion deltas, formal `verify` regression checks (`--fail-on-regression`), Z3 equivalence proofs, concrete winner/loser witnesses, and path-sensitive discretionary exposure shifts.
-- **Zero-`sorry` Lean 4 Export & AI-Native MCP:** Built-in SMT-LIB2 verifier (`z3`/`cvc5` or `uv` `z3-solver`), zero-`sorry` Lean 4.36+ proof synthesizer & kernel verifier (`juris export --target lean4 --verify`), and a 9-tool stdio MCP server (`juris mcp`).
+- **Z3 Worst-Case Statutory Optimization (`juris optimize`):** Declarative `optimize "..." { maximize|minimize forall ... [where ...] { ... } }` blocks and ad-hoc single-rule optimization (`--rule`, `--objective`, `--bound`) backed by Z3 `Optimize` + certified `nlsat` bisection—finding exact global worst benefit cliffs, peak smooth-zone EMTRs, maximum marriage penalties/bonuses, and liquidation wipeout thresholds.
+- **Symbolic Collections & Automatic Bilinear Monotonicity:** Bounded symbolic `List<T>` (`sum`, `filter`, `len`, `any`, `all`, `fold`, indexing, membership) in Z3 with transparent bounded-length reporting, unbounded `List` induction proofs in Lean 4.36+, and sound automatic bilinear product-monotonicity tactics (`a₁ ≥ a₂ ≥ 0 ∧ b₁ ≥ b₂ ≥ 0 ⇒ a₁·b₁ ≥ a₂·b₂`) in both `juris-smt` and `juris-lean`.
+- **Zero-`sorry` Lean 4 Export & AI-Native MCP:** Built-in SMT-LIB2 verifier (`z3`/`cvc5` or `uv` `z3-solver`), zero-`sorry` Lean 4.36+ proof synthesizer & kernel verifier (`juris export --target lean4 --verify`), and a 10-tool stdio MCP server (`juris mcp`).
 
 ## Quick Start
 
@@ -72,11 +74,18 @@ cargo build --release
 ./target/release/juris verify examples/08_us_tax_benefit_cliff_stack
 # Let Z3 automatically synthesize real US §32(i) & §36B cliffs, marriage penalty/bonus, and >45% EMTR!
 ./target/release/juris verify examples/08_us_tax_benefit_cliff_stack/anomaly_hunt/real_us_tax_anomalies.law.md
+# Solve for the EXACT GLOBAL worst US cliffs, peak EMTR, max marriage penalty, and max bonus via Z3 MaxSMT!
+./target/release/juris optimize examples/08_us_tax_benefit_cliff_stack/anomaly_hunt/real_us_tax_anomalies.law.md
 # Diff current US law vs smooth-phaseout cliff-elimination bill
 ./target/release/juris diff \
   examples/08_us_tax_benefit_cliff_stack \
   examples/08_us_tax_benefit_cliff_stack/proposed_cliff_fix \
   --rule irc_32_eitc
+
+# Showcase 9: Symbolic List<Struct> (sum/filter/len/any/all/fold) + Z3 optimization + unbounded Lean 4 proofs
+./target/release/juris verify examples/09_optimization_and_collections/cap_table_and_dependent_credits.law.md
+./target/release/juris optimize examples/09_optimization_and_collections/cap_table_and_dependent_credits.law.md
+./target/release/juris export examples/09_optimization_and_collections/cap_table_and_dependent_credits.law.md --target lean4 --verify
 
 # Export to Lean 4 with zero-sorry synthesized proofs and kernel-verify via `lean`
 ./target/release/juris export examples/01_us_tax_code/irc_tax_showcase.law.md --target lean4 --verify

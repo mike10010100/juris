@@ -48,6 +48,8 @@ pub mod deontic_smt;
 pub mod diff;
 /// SMT-LIB2 formula emitter for `juris` Core IR expressions and bounded discretionary blocks.
 pub mod emitter;
+/// Z3 `MaxSMT` statutory optimization (`juris optimize`) for worst-case cliffs, penalties, and bounds.
+pub mod optimize;
 /// Pluggable SMT-LIB2 solver discovery and execution (`z3`, `cvc5`, `uv` `z3-solver`, fallback).
 pub mod solver;
 /// Universal property, *ex post facto*, conflict, and deontic consistency verification runner.
@@ -63,7 +65,15 @@ pub use diff::{
     LegislativeDiffReport, RuleDiffResult, SemanticDiffStatus, StructuralDelta, VerifyDelta,
     VerifyRegression, diff_programs,
 };
-pub use solver::{SmtRunResult, SmtStatus, SolverEngine, detect_solver, run_smt2_batch};
+pub use juris_syntax::ast::OptimizeDirection;
+pub use optimize::{
+    OptimizationReport, OptimizeItemResult, OptimizeOutcome, RuleOptimizeOptions, optimize_program,
+    optimize_rule,
+};
+pub use solver::{
+    SmtOptimizeQuery, SmtOptimizeRunResult, SmtOptimizeStatus, SmtRunResult, SmtStatus,
+    SolverEngine, detect_solver, run_smt2_batch, run_smt2_optimize, run_smt2_optimize_batch,
+};
 pub use verify::{PropertyResult, VerificationReport, VerifyOutcome, verify_program};
 
 #[cfg(test)]
@@ -544,5 +554,230 @@ verify "Chained brackets stays linear via SSA let bindings and supports verify-l
             "emitted SMT-LIB2 should stay compact (<4KB), got {} bytes",
             smt.len()
         );
+    }
+
+    #[test]
+    fn parses_native_z3_optimize_output_variants() {
+        use crate::solver::parse_native_z3_optimize_output;
+
+        let exact_out = "sat\n(objectives\n (__juris_objective (/ 23.0 2.0))\n)\n(\n  (define-fun x () Real\n    11.5)\n)\n";
+        match parse_native_z3_optimize_output(
+            exact_out,
+            "",
+            "__juris_objective",
+            &["x".to_string()],
+        ) {
+            SmtOptimizeStatus::Optimal { value, model } => {
+                assert_eq!(value, "11.5");
+                assert_eq!(model.get("x").map(String::as_str), Some("11.5"));
+            }
+            other => panic!("expected Optimal, got {other:?}"),
+        }
+
+        let sup_out = "sat\n(objectives\n (__juris_objective (+ 5000.0 (* (- 1.0) epsilon)))\n)\n(\n  (define-fun gross () Real\n    50000.0)\n)\n";
+        match parse_native_z3_optimize_output(
+            sup_out,
+            "",
+            "__juris_objective",
+            &["gross".to_string()],
+        ) {
+            SmtOptimizeStatus::SupremumOrInfimum {
+                bound, raw_bound, ..
+            } => {
+                assert_eq!(bound, "5000");
+                assert!(raw_bound.contains("epsilon"));
+            }
+            other => panic!("expected SupremumOrInfimum, got {other:?}"),
+        }
+
+        let unb_out = "sat\n(objectives\n (__juris_objective oo)\n)\n";
+        assert!(matches!(
+            parse_native_z3_optimize_output(unb_out, "", "__juris_objective", &[]),
+            SmtOptimizeStatus::Unbounded { bound } if bound == "+oo"
+        ));
+
+        let neg_unb_out = "sat\n(objectives\n (__juris_objective (* (- 1) oo))\n)\n";
+        assert!(matches!(
+            parse_native_z3_optimize_output(neg_unb_out, "", "__juris_objective", &[]),
+            SmtOptimizeStatus::Unbounded { bound } if bound == "-oo"
+        ));
+
+        assert!(matches!(
+            parse_native_z3_optimize_output("unsat\n", "", "__juris_objective", &[]),
+            SmtOptimizeStatus::Unsat
+        ));
+    }
+
+    #[test]
+    fn z3_optimizes_cliff_supremum_exact_extrema_and_ad_hoc_rules() {
+        let src = r#"
+pure rule net_with_cliff(gross: Money<USD>) -> Money<USD> {
+    let benefit = if gross <= $50_000.00 { $5_000.00 } else { $0.00 };
+    gross + benefit
+}
+
+pure rule penalty_curve(income: Money<USD>, bonus: Money<USD>) -> Money<USD> {
+    if income <= $100_000.00 { income * 10% + bonus } else { $10_000.00 + (income - $100_000.00) * 20% + bonus }
+}
+
+optimize "Exact worst cliff drop from +$1" {
+    maximize forall g: Money<USD> in $40_000.00..=$60_000.00 {
+        net_with_cliff(g) - net_with_cliff(g + $1.00)
+    }
+}
+
+optimize "Minimum net income on range" {
+    minimize forall g: Money<USD> in $40_000.00..=$60_000.00 {
+        net_with_cliff(g)
+    }
+}
+
+optimize "Infeasible constraint" {
+    maximize forall g: Money<USD> in $0.00..=$100.00 where g > $200.00 { g }
+}
+
+optimize "Unbounded domain" {
+    maximize forall g: Money<USD> where g >= $0.00 { g }
+}
+"#;
+        let prog = check_program(&parse_source(src, "opt_test.law").unwrap()).unwrap();
+        let report = optimize_program(&prog);
+        assert_eq!(report.total_objectives, 4);
+        assert_eq!(report.solved, 2);
+        assert_eq!(report.infeasible, 1);
+        assert_eq!(report.unbounded, 1);
+
+        // Exact worst cliff drop is $4,999 ($5,000 benefit lost minus $1 extra gross)
+        assert_eq!(report.results[0].optimal_value.as_deref(), Some("4999"));
+        assert!(matches!(
+            report.results[0].outcome,
+            OptimizeOutcome::Optimal | OptimizeOutcome::SupremumOrInfimum
+        ));
+
+        // Minimum net income is at g = $40,000 -> $45,000
+        assert_eq!(report.results[1].outcome, OptimizeOutcome::Optimal);
+        assert_eq!(report.results[1].optimal_value.as_deref(), Some("45000"));
+        assert_eq!(report.results[2].outcome, OptimizeOutcome::Infeasible);
+        assert_eq!(report.results[3].outcome, OptimizeOutcome::Unbounded);
+
+        // Ad-hoc `optimize_rule` with fixed `bonus` and explicit bound on `income`
+        let mut known = serde_json::Map::new();
+        known.insert("bonus".to_string(), serde_json::json!("$500.00"));
+        let mut bounds = std::collections::BTreeMap::new();
+        bounds.insert("income".to_string(), "$0.00..=$150_000.00".to_string());
+        let opts = RuleOptimizeOptions {
+            direction: Some(OptimizeDirection::Maximize),
+            known_inputs: known,
+            bounds,
+            event_date: None,
+            as_of: None,
+        };
+        let adhoc = optimize_rule(&prog, "penalty_curve", &opts).expect("ad-hoc optimize");
+        assert_eq!(adhoc.outcome, OptimizeOutcome::Optimal);
+        // $10,000 + ($50,000 * 20%) + $500 = $20,500
+        assert_eq!(adhoc.optimal_value.as_deref(), Some("20500"));
+    }
+
+    #[test]
+    fn z3_verifies_bounded_symbolic_lists_combinators_and_reports_unguarded_caveat() {
+        let src = r#"
+struct Item {
+    price: Money<USD>,
+    taxable: Bool,
+}
+
+pure rule taxable_sum(xs: List<Item>) -> Money<USD> {
+    sum(filter(xs, |x| x.taxable), |x| x.price)
+}
+
+pure rule total_sum(xs: List<Item>) -> Money<USD> {
+    fold(xs, $0.00, |acc, x| acc + x.price)
+}
+
+verify "Guarded list: taxable sum never exceeds total sum" {
+    forall xs: List<Item>
+    where len(xs) <= 4 && all(xs, |x| x.price >= $0.00)
+    {
+        taxable_sum(xs) <= total_sum(xs)
+    }
+}
+
+verify "Unguarded list: must carry honest bounded-list caveat" {
+    forall xs: List<Item>
+    where all(xs, |x| x.price >= $0.00)
+    {
+        taxable_sum(xs) <= total_sum(xs)
+    }
+}
+
+verify "False list property: Z3 synthesizes concrete counterexample" {
+    forall xs: List<Item>
+    where len(xs) <= 3 && any(xs, |x| x.taxable && x.price > $100.00)
+    {
+        taxable_sum(xs) <= $50.00
+    }
+}
+"#;
+        let prog = check_program(&parse_source(src, "lists.law").unwrap()).unwrap();
+        let rep = verify_program(&prog);
+        assert_eq!(rep.proved, 2);
+        assert_eq!(rep.failed, 1);
+
+        // Guarded `len(xs) <= 4` matches exact domain -> no unguarded caveat
+        assert_eq!(rep.results[0].outcome, VerifyOutcome::Proved);
+        assert!(!rep.results[0].summary.contains("bounded list verification"));
+
+        // Unguarded `List<Item>` MUST honestly disclose bounded-length verification!
+        assert_eq!(rep.results[1].outcome, VerifyOutcome::Proved);
+        assert!(
+            rep.results[1].summary.contains("bounded list verification"),
+            "expected honest bounded-list caveat in summary, got: {}",
+            rep.results[1].summary
+        );
+
+        // False property catches concrete counterexample!
+        assert_eq!(rep.results[2].outcome, VerifyOutcome::CounterexampleFound);
+        assert!(rep.results[2].counterexample.is_some());
+    }
+
+    #[test]
+    fn z3_proves_bilinear_monotonicity_and_soundly_catches_false_bilinear_claim() {
+        let src = r#"
+pure rule eff_hours_a(h: Decimal) -> Decimal {
+    if h > 8.0 { h + (h - 8.0) * 50% } else { h }
+}
+
+pure rule eff_hours_b(h: Decimal) -> Decimal { h }
+
+pure rule pay_a(rate: Money<USD>, h: Decimal) -> Money<USD> {
+    max(rate, $16.50) * eff_hours_a(h)
+}
+
+pure rule pay_b(rate: Money<USD>, h: Decimal) -> Money<USD> {
+    max(rate, $7.25) * eff_hours_b(h)
+}
+
+verify "True unfactored bilinear inequality proves via factor decomposition" {
+    forall rate: Money<USD> in $0.00..=$500.00, h: Decimal in 0.0..=24.0 {
+        pay_a(rate, h) >= pay_b(rate, h)
+    }
+}
+
+verify "False bilinear inequality MUST NOT be falsely proved and must yield counterexample" {
+    forall rate: Money<USD> in $0.00..=$500.00, h: Decimal in 0.0..=24.0 {
+        pay_b(rate, h) >= pay_a(rate, h)
+    }
+}
+"#;
+        let prog = check_program(&parse_source(src, "bilinear.law").unwrap()).unwrap();
+        let rep = verify_program(&prog);
+        assert_eq!(rep.results[0].outcome, VerifyOutcome::Proved);
+        assert!(
+            rep.results[0].engine.contains("bilinear"),
+            "expected bilinear factor decomposition engine note, got: {}",
+            rep.results[0].engine
+        );
+        assert_eq!(rep.results[1].outcome, VerifyOutcome::CounterexampleFound);
+        assert!(rep.results[1].counterexample.is_some());
     }
 }

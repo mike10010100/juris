@@ -139,7 +139,7 @@ pub fn abduce_rule(
     }
 }
 
-fn constrain_from_json(
+pub(crate) fn constrain_from_json(
     program: &CheckedProgram,
     emitter: &mut SmtEmitter<'_>,
     val: &SmtVal,
@@ -175,6 +175,31 @@ fn constrain_from_json(
             }
             Ok(())
         }
+        (SmtVal::List { elem_ty, slots }, Ty::List(_)) => {
+            let arr = json
+                .as_array()
+                .ok_or_else(|| "expected JSON array for List".to_string())?;
+            if arr.len() > slots.len() {
+                return Err(format!(
+                    "JSON list length {} exceeds bounded SMT list capacity {}",
+                    arr.len(),
+                    slots.len()
+                ));
+            }
+            if let Some((first_guard, _)) = slots.first()
+                && let Some(len_sym) = first_guard
+                    .strip_prefix("(< 0 ")
+                    .and_then(|s| s.strip_suffix(')'))
+            {
+                emitter
+                    .extra_assertions
+                    .push(format!("(assert (= {len_sym} {}))", arr.len()));
+            }
+            for ((_, elem_val), jitem) in slots.iter().zip(arr.iter()) {
+                constrain_from_json(program, emitter, elem_val, elem_ty, jitem, unknown_vars)?;
+            }
+            Ok(())
+        }
         (SmtVal::Atom(sym), base) => {
             let smt_lit = json_to_smt_lit(program, json, base)?;
             emitter
@@ -186,11 +211,23 @@ fn constrain_from_json(
     }
 }
 
-fn collect_atoms(val: &SmtVal, out: &mut Vec<String>) {
+pub(crate) fn collect_atoms(val: &SmtVal, out: &mut Vec<String>) {
     match val {
         SmtVal::Atom(s) => out.push(s.clone()),
         SmtVal::Struct { fields, .. } => {
             for v in fields.values() {
+                collect_atoms(v, out);
+            }
+        }
+        SmtVal::List { slots, .. } => {
+            if let Some((first_guard, _)) = slots.first()
+                && let Some(len_sym) = first_guard
+                    .strip_prefix("(< 0 ")
+                    .and_then(|s| s.strip_suffix(')'))
+            {
+                out.push(len_sym.to_string());
+            }
+            for (_, v) in slots {
                 collect_atoms(v, out);
             }
         }

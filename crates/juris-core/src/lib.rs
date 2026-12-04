@@ -378,4 +378,35 @@ pure rule overtime_equiv(reg: Decimal, ot: Decimal) -> Decimal {
         let checked = check_program(&prog).expect("Percent * Decimal/Int must yield Decimal");
         assert_eq!(checked.rules.len(), 1);
     }
+
+    #[test]
+    fn type_checks_optimize_blocks_and_rejects_non_numeric_objectives() {
+        let ok_src = r#"
+pure rule fee(x: Money<USD>) -> Money<USD> { x * 5% }
+optimize "Max fee" {
+    maximize forall x: Money<USD> in $0.00..=$1_000.00 where x >= $10.00 { fee(x) }
+}
+"#;
+        let checked = check_program(&parse_source(ok_src, "ok_opt.law").unwrap())
+            .expect("numeric optimize block should typecheck");
+        assert_eq!(checked.optimizes.len(), 1);
+
+        let bad_obj = r#"
+optimize "Bool objective invalid" {
+    maximize forall x: Money<USD> in $0.00..=$1_000.00 { x > $10.00 }
+}
+"#;
+        let errs = check_program(&parse_source(bad_obj, "bad_obj.law").unwrap())
+            .expect_err("Bool optimize objective must fail with E0505");
+        assert!(errs.iter().any(|e| e.code == "E0505"));
+
+        let bad_guard = r#"
+optimize "Non-bool guard invalid" {
+    minimize forall x: Money<USD> in $0.00..=$1_000.00 where x + $1.00 { x }
+}
+"#;
+        let errs2 = check_program(&parse_source(bad_guard, "bad_guard.law").unwrap())
+            .expect_err("non-Bool optimize guard must fail with E0504");
+        assert!(errs2.iter().any(|e| e.code == "E0504"));
+    }
 }
