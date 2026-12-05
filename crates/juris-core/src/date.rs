@@ -57,11 +57,22 @@ pub const fn days_in_month(year: i32, month: u8) -> u8 {
     }
 }
 
-/// Add a signed calendar duration (`Days`, `Months`, or `Years`) to a [`DateValue`],
+/// Convert a [`DurationUnit`] quantity into canonical whole hours (`1.days == 24.hours`).
+pub const fn duration_to_hours(amount: i128, unit: DurationUnit) -> i128 {
+    match unit {
+        DurationUnit::Hours => amount,
+        DurationUnit::Days => amount.saturating_mul(24),
+        DurationUnit::Months => amount.saturating_mul(30 * 24),
+        DurationUnit::Years => amount.saturating_mul(365 * 24),
+    }
+}
+
+/// Add a signed calendar duration (`Hours`, `Days`, `Months`, or `Years`) to a [`DateValue`],
 /// clamping day-of-month to valid month ends (e.g., Jan 31 + 1 month -> Feb 28/29).
 #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
 pub fn add_duration(date: DateValue, amount: i64, unit: DurationUnit) -> DateValue {
     match unit {
+        DurationUnit::Hours => civil_from_days(days_from_civil(date).saturating_add(amount / 24)),
         DurationUnit::Days => civil_from_days(days_from_civil(date).saturating_add(amount)),
         DurationUnit::Months => {
             let total_months = i64::from(date.year) * 12 + i64::from(date.month - 1) + amount;

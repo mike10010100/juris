@@ -124,6 +124,8 @@ impl fmt::Display for DateValue {
 /// Calendar duration unit.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum DurationUnit {
+    /// Clock hours (`.hours`, `.hour`; 24 hours = 1 day).
+    Hours,
     /// Calendar days.
     Days,
     /// Calendar months.
@@ -771,6 +773,8 @@ pub enum ExprKind {
     Path(Vec<String>),
     /// List literal `[e1, e2, ...]`.
     ListLit(Vec<Expr>),
+    /// Map lookup-table literal `map { k1 => v1, k2 => v2, ... }`.
+    MapLit(Vec<(Expr, Expr)>),
     /// Struct construction literal `Name { field: expr, ... }`.
     StructLit {
         /// Struct type name.
@@ -910,8 +914,13 @@ pub enum Pattern {
     Wildcard,
     /// Variable binding pattern.
     Ident(String),
-    /// Qualified enum variant path (e.g., `Status::Married`).
-    Variant(Vec<String>),
+    /// Qualified enum variant path with optional payload binding (e.g., `Status::Married` or `Fine::Tier1(cap)`).
+    Variant {
+        /// Qualified enum and variant path segments (`[Enum, Variant]` or `[alias, Enum, Variant]`).
+        path: Vec<String>,
+        /// Optional payload destructuring binder (`Some("x")` or `Some("_")` when written `Enum::Var(x)`).
+        binding: Option<String>,
+    },
     /// Boolean literal pattern.
     BoolLit(bool),
     /// Integer literal pattern.

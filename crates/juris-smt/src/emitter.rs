@@ -1,21 +1,28 @@
 use juris_core::bitemporal::resolve_rule_family;
+use juris_core::date::duration_to_hours;
 use juris_core::decimal::ExactDecimal;
 use juris_core::ir::{CheckedProgram, CheckedRule};
 use juris_core::types::Ty;
 use juris_syntax::ast::{
-    BinaryOp, Block, DateValue, DurationUnit, Expr, ExprKind, MatchArm, Pattern, PhysicalUnit,
-    Stmt, TypeExpr, UnaryOp,
+    BinaryOp, Block, DateValue, Expr, ExprKind, MatchArm, Pattern, PhysicalUnit, Stmt, TypeExpr,
+    UnaryOp,
 };
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
-/// Default maximum length for quantified symbolic `List<T>` variables in SMT lowering.
+/// Default maximum length for quantified symbolic `List<T>` / `Map<K, V>` variables in SMT lowering.
 pub const DEFAULT_SMT_LIST_BOUND: usize = 4;
-/// Hard ceiling on bounded symbolic `List<T>` capacity in SMT lowering.
+/// Hard ceiling on bounded symbolic `List<T>` / `Map<K, V>` capacity in SMT lowering.
 pub const MAX_SMT_LIST_BOUND: usize = 16;
+/// Default unrolling depth for bounded monotonic `fixpoint` rules in SMT lowering.
+pub const DEFAULT_FIXPOINT_UNROLL: usize = 4;
+/// Hard ceiling on `fixpoint` recursion unrolling depth in SMT lowering.
+pub const MAX_FIXPOINT_UNROLL: usize = 6;
 
-/// Emits clean SMT-LIB2 formulas from `juris` Core IR expressions and rules,
-/// including bounded symbolic variables for `discretionary` blocks and `List<T>` collections.
+/// Emits clean SMT-LIB2 formulas from `juris` Core IR expressions and rules.
+///
+/// Supports bounded symbolic variables for `discretionary` blocks, `List<T>` / `Map<K, V>`,
+/// tagged enum payloads, and bounded-unrolled `fixpoint` rules.
 pub struct SmtEmitter<'a> {
     program: &'a CheckedProgram,
     /// Generated `(declare-const ...)` lines.
@@ -24,10 +31,12 @@ pub struct SmtEmitter<'a> {
     pub extra_assertions: Vec<String>,
     /// Symbolic variable names and their original `juris` types.
     pub tracked_vars: Vec<(String, Ty)>,
-    /// Optional per-variable maximum list lengths inferred from `where len(xs) <= K` guards.
+    /// Optional per-variable maximum list/map lengths inferred from `where len(xs) <= K` guards.
     pub list_bounds: BTreeMap<String, usize>,
-    /// Bounded list assumptions introduced during lowering: `(var_name, capacity, exact_from_guard)`.
+    /// Bounded list/map assumptions introduced during lowering: `(var_name, capacity, exact_from_guard)`.
     pub bounded_list_assumptions: Vec<(String, usize, bool)>,
+    /// Bounded fixpoint unrolling assumptions introduced during lowering: `(rule_name, max_depth)`.
+    pub bounded_fixpoint_assumptions: Vec<(String, usize)>,
     /// Optional bitemporal `(event_date, as_of)` snapshot used to resolve rule calls.
     pub temporal_snapshot: Option<(DateValue, DateValue)>,
     /// Shared symbolic discretionary variables keyed by `(citation|adjudicator|return_type)`.
@@ -37,6 +46,10 @@ pub struct SmtEmitter<'a> {
     path_cond: Vec<String>,
     /// Active SMT `(let ...)` stack so top-level `discretionary_triggers` remain self-contained.
     let_stack: Vec<(String, String)>,
+    /// Active recursion depth per `fixpoint` rule during bounded unrolling.
+    fixpoint_depth: BTreeMap<String, usize>,
+    /// Known local/declared variable types (used for `Date +/- Duration` scaling).
+    var_types: BTreeMap<String, Ty>,
     /// Counter for unique SSA `(let ...)` symbol naming.
     let_counter: usize,
     /// Counter for unique discretionary symbol naming.
@@ -53,11 +66,14 @@ impl<'a> SmtEmitter<'a> {
             tracked_vars: Vec::new(),
             list_bounds: BTreeMap::new(),
             bounded_list_assumptions: Vec::new(),
+            bounded_fixpoint_assumptions: Vec::new(),
             temporal_snapshot: None,
             shared_discretionary: BTreeMap::new(),
             discretionary_triggers: Vec::new(),
             path_cond: Vec::new(),
             let_stack: Vec::new(),
+            fixpoint_depth: BTreeMap::new(),
+            var_types: BTreeMap::new(),
             let_counter: 0,
             disc_counter: 0,
         }
@@ -78,11 +94,14 @@ impl<'a> SmtEmitter<'a> {
             tracked_vars: Vec::new(),
             list_bounds: BTreeMap::new(),
             bounded_list_assumptions: Vec::new(),
+            bounded_fixpoint_assumptions: Vec::new(),
             temporal_snapshot,
             shared_discretionary,
             discretionary_triggers: Vec::new(),
             path_cond: Vec::new(),
             let_stack: Vec::new(),
+            fixpoint_depth: BTreeMap::new(),
+            var_types: BTreeMap::new(),
             let_counter: 0,
             disc_counter,
         }
@@ -134,21 +153,33 @@ impl<'a> SmtEmitter<'a> {
         }
     }
 
-    /// Describe any unguarded bounded list assumptions used during SMT lowering.
+    /// Describe any unguarded bounded list/map or fixpoint unrolling assumptions used during SMT lowering.
     pub fn bounded_list_caveat(&self) -> Option<String> {
+        let mut parts = Vec::new();
         let unguarded: Vec<String> = self
             .bounded_list_assumptions
             .iter()
             .filter(|(_, _, exact)| !*exact)
             .map(|(name, cap, _)| format!("`{name}` <= {cap} items"))
             .collect();
-        if unguarded.is_empty() {
-            None
-        } else {
-            Some(format!(
+        if !unguarded.is_empty() {
+            parts.push(format!(
                 "bounded list verification ({})",
                 unguarded.join(", ")
-            ))
+            ));
+        }
+        if !self.bounded_fixpoint_assumptions.is_empty() {
+            let fps: Vec<String> = self
+                .bounded_fixpoint_assumptions
+                .iter()
+                .map(|(name, d)| format!("`{name}` depth {d}"))
+                .collect();
+            parts.push(format!("bounded fixpoint unrolling ({})", fps.join(", ")));
+        }
+        if parts.is_empty() {
+            None
+        } else {
+            Some(parts.join("; "))
         }
     }
 
@@ -176,9 +207,11 @@ impl<'a> SmtEmitter<'a> {
         }
     }
 
-    /// Declare a top-level symbolic variable (flattening structs to scalar SMT fields)
+    /// Declare a top-level symbolic variable (flattening structs, tagged enums, lists, and maps)
     /// and attach any `Bounded` constraints automatically.
     pub fn declare_var(&mut self, name: &str, ty: &Ty) -> Result<SmtVal, String> {
+        self.var_types
+            .insert(name.to_string(), ty.base_type().clone());
         match ty {
             Ty::Bounded {
                 inner,
@@ -242,19 +275,77 @@ impl<'a> SmtEmitter<'a> {
                     slots,
                 })
             }
-            Ty::Enum(ename) => {
-                let sym = sanitize_ident(name);
-                self.declarations.push(format!("(declare-const {sym} Int)"));
-                self.tracked_vars.push((sym.clone(), ty.clone()));
-                if let Some(einfo) = self.program.enums.get(ename)
-                    && !einfo.variants.is_empty()
-                {
-                    self.extra_assertions.push(format!(
-                        "(assert (and (>= {sym} 0) (< {sym} {})))",
-                        einfo.variants.len()
-                    ));
+            Ty::Map(key_ty, val_ty) => {
+                let (cap, exact_from_guard) = self
+                    .list_bounds
+                    .get(name)
+                    .map_or((DEFAULT_SMT_LIST_BOUND, false), |&k| {
+                        (k.min(MAX_SMT_LIST_BOUND), true)
+                    });
+                self.bounded_list_assumptions
+                    .push((name.to_string(), cap, exact_from_guard));
+                let len_sym = sanitize_ident(&format!("{name}__len"));
+                self.declarations
+                    .push(format!("(declare-const {len_sym} Int)"));
+                self.tracked_vars.push((len_sym.clone(), Ty::Int));
+                self.extra_assertions.push(format!(
+                    "(assert (and (>= {len_sym} 0) (<= {len_sym} {cap})))"
+                ));
+                let mut entries = Vec::with_capacity(cap);
+                for idx in 0..cap {
+                    let k_val = self.declare_var(&format!("{name}__k{idx}"), key_ty)?;
+                    let v_val = self.declare_var(&format!("{name}__v{idx}"), val_ty)?;
+                    entries.push((format!("(< {idx} {len_sym})"), k_val, v_val));
                 }
-                Ok(SmtVal::Atom(sym))
+                Ok(SmtVal::Map {
+                    key_ty: (**key_ty).clone(),
+                    val_ty: (**val_ty).clone(),
+                    entries,
+                })
+            }
+            Ty::Enum(ename) => {
+                if enum_has_payload(self.program, ename) {
+                    let einfo = self
+                        .program
+                        .enums
+                        .get(ename)
+                        .ok_or_else(|| format!("unknown enum `{ename}` in SMT emitter"))?;
+                    let tag_sym = sanitize_ident(&format!("{name}__tag"));
+                    self.declarations
+                        .push(format!("(declare-const {tag_sym} Int)"));
+                    self.tracked_vars.push((tag_sym.clone(), ty.clone()));
+                    if !einfo.variants.is_empty() {
+                        self.extra_assertions.push(format!(
+                            "(assert (and (>= {tag_sym} 0) (< {tag_sym} {})))",
+                            einfo.variants.len()
+                        ));
+                    }
+                    let mut payloads = BTreeMap::new();
+                    for (vname, pty_opt) in &einfo.variants {
+                        if let Some(pty) = pty_opt {
+                            let pv = self.declare_var(&format!("{name}__{vname}"), pty)?;
+                            payloads.insert(vname.clone(), pv);
+                        }
+                    }
+                    Ok(SmtVal::TaggedEnum {
+                        enum_name: ename.clone(),
+                        tag: tag_sym,
+                        payloads,
+                    })
+                } else {
+                    let sym = sanitize_ident(name);
+                    self.declarations.push(format!("(declare-const {sym} Int)"));
+                    self.tracked_vars.push((sym.clone(), ty.clone()));
+                    if let Some(einfo) = self.program.enums.get(ename)
+                        && !einfo.variants.is_empty()
+                    {
+                        self.extra_assertions.push(format!(
+                            "(assert (and (>= {sym} 0) (< {sym} {})))",
+                            einfo.variants.len()
+                        ));
+                    }
+                    Ok(SmtVal::Atom(sym))
+                }
             }
             _ => {
                 let sym = sanitize_ident(name);
@@ -299,17 +390,14 @@ impl<'a> SmtEmitter<'a> {
                 }))
             }
             ExprKind::DurationLit { amount, unit } => {
-                let days = match unit {
-                    DurationUnit::Days => *amount,
-                    DurationUnit::Months => amount.saturating_mul(30),
-                    DurationUnit::Years => amount.saturating_mul(365),
-                };
-                Ok(SmtVal::Atom(if days < 0 {
-                    format!("(- {})", -days)
+                let hours = duration_to_hours(*amount, *unit);
+                Ok(SmtVal::Atom(if hours < 0 {
+                    format!("(- {})", -hours)
                 } else {
-                    days.to_string()
+                    hours.to_string()
                 }))
             }
+            ExprKind::StringLit(s) => Ok(SmtVal::Atom(smt_string_lit(s))),
             ExprKind::Presumed {
                 default_expr,
                 rebuttal,
@@ -328,6 +416,19 @@ impl<'a> SmtEmitter<'a> {
                     && let Some(einfo) = self.program.enums.get(&segs[0])
                     && let Some(idx) = einfo.variants.iter().position(|(v, _)| v == &segs[1])
                 {
+                    if enum_has_payload(self.program, &segs[0]) {
+                        let mut payloads = BTreeMap::new();
+                        for (vname, pty_opt) in &einfo.variants {
+                            if let Some(pty) = pty_opt {
+                                payloads.insert(vname.clone(), self.default_smt_val(pty)?);
+                            }
+                        }
+                        return Ok(SmtVal::TaggedEnum {
+                            enum_name: segs[0].clone(),
+                            tag: idx.to_string(),
+                            payloads,
+                        });
+                    }
                     return Ok(SmtVal::Atom(idx.to_string()));
                 }
                 Err(format!("cannot lower path `{}` to SMT", segs.join("::")))
@@ -342,11 +443,25 @@ impl<'a> SmtEmitter<'a> {
                     slots,
                 })
             }
+            ExprKind::MapLit(entries) => {
+                let mut out = Vec::with_capacity(entries.len());
+                for (ke, ve) in entries {
+                    let kv = self.emit_expr(ke, env)?;
+                    let vv = self.emit_expr(ve, env)?;
+                    out.push(("true".to_string(), kv, vv));
+                }
+                Ok(SmtVal::Map {
+                    key_ty: Ty::Any,
+                    val_ty: Ty::Any,
+                    entries: out,
+                })
+            }
             ExprKind::Index { target, index } => {
                 let tv = self.emit_expr(target, env)?;
-                let idx = self.emit_expr(index, env)?.as_atom()?;
+                let idx_val = self.emit_expr(index, env)?;
                 match tv {
                     SmtVal::List { slots, .. } => {
+                        let idx = idx_val.as_atom()?;
                         if slots.is_empty() {
                             return Err("cannot index empty list in SMT".to_string());
                         }
@@ -359,7 +474,22 @@ impl<'a> SmtEmitter<'a> {
                         }
                         Ok(acc)
                     }
-                    _ => Err("cannot index non-list SMT value".to_string()),
+                    SmtVal::Map {
+                        val_ty, entries, ..
+                    } => {
+                        let mut acc = self.default_smt_val(&val_ty)?;
+                        for (present, ek, ev) in entries {
+                            let keq = smt_val_eq(self.program, &ek, &idx_val)?;
+                            let cond = if present == "true" {
+                                keq
+                            } else {
+                                format!("(and {present} {keq})")
+                            };
+                            acc = ite_smt_val(&cond, ev, acc)?;
+                        }
+                        Ok(acc)
+                    }
+                    _ => Err("cannot index non-list/non-map SMT value".to_string()),
                 }
             }
             ExprKind::StructLit { name, fields } => {
@@ -379,7 +509,10 @@ impl<'a> SmtEmitter<'a> {
                         .get(field)
                         .cloned()
                         .ok_or_else(|| format!("missing struct field `{field}` in SMT")),
-                    SmtVal::Atom(_) | SmtVal::List { .. } => Err(format!(
+                    SmtVal::Atom(_)
+                    | SmtVal::List { .. }
+                    | SmtVal::Map { .. }
+                    | SmtVal::TaggedEnum { .. } => Err(format!(
                         "cannot access field `{field}` on non-struct SMT value"
                     )),
                 }
@@ -392,8 +525,30 @@ impl<'a> SmtEmitter<'a> {
                 }
             }
             ExprKind::Binary { op, left, right } => {
-                let l = self.emit_expr(left, env)?.as_atom()?;
-                let r = self.emit_expr(right, env)?.as_atom()?;
+                let lv = self.emit_expr(left, env)?;
+                let rv = self.emit_expr(right, env)?;
+                if matches!(op, BinaryOp::Eq | BinaryOp::Ne) {
+                    let eq = smt_val_eq(self.program, &lv, &rv)?;
+                    return Ok(SmtVal::Atom(if *op == BinaryOp::Ne {
+                        format!("(not {eq})")
+                    } else {
+                        eq
+                    }));
+                }
+                let l = lv.as_atom()?;
+                let r = rv.as_atom()?;
+                if matches!(op, BinaryOp::Add | BinaryOp::Sub) {
+                    let l_date = self.expr_looks_date(left);
+                    let r_date = self.expr_looks_date(right);
+                    let r_dur = self.expr_looks_duration(right);
+                    if l_date && r_dur {
+                        let sym = if *op == BinaryOp::Add { "+" } else { "-" };
+                        return Ok(SmtVal::Atom(format!("({sym} {l} (div {r} 24))")));
+                    }
+                    if *op == BinaryOp::Sub && l_date && r_date {
+                        return Ok(SmtVal::Atom(format!("(* (- {l} {r}) 24)")));
+                    }
+                }
                 let sym = match op {
                     BinaryOp::Add => "+",
                     BinaryOp::Sub => "-",
@@ -411,30 +566,32 @@ impl<'a> SmtEmitter<'a> {
                 Ok(SmtVal::Atom(format!("({sym} {l} {r})")))
             }
             ExprKind::InList { item, list } => {
-                let iv = self.emit_expr(item, env)?.as_atom()?;
+                let iv = self.emit_expr(item, env)?;
                 let lv = self.emit_expr(list, env)?;
-                if let SmtVal::List { slots, .. } = lv {
-                    if slots.is_empty() {
-                        return Ok(SmtVal::Atom("false".to_string()));
-                    }
-                    let mut eqs = Vec::with_capacity(slots.len());
-                    for (present, el) in slots {
-                        let ev = el.as_atom()?;
-                        if present == "true" {
-                            eqs.push(format!("(= {iv} {ev})"));
+                match lv {
+                    SmtVal::List { slots, .. } => {
+                        if slots.is_empty() {
+                            return Ok(SmtVal::Atom("false".to_string()));
+                        }
+                        let mut eqs = Vec::with_capacity(slots.len());
+                        for (present, el) in slots {
+                            let eq = smt_val_eq(self.program, &iv, &el)?;
+                            if present == "true" {
+                                eqs.push(eq);
+                            } else {
+                                eqs.push(format!("(and {present} {eq})"));
+                            }
+                        }
+                        if eqs.len() == 1 {
+                            Ok(SmtVal::Atom(
+                                eqs.pop().unwrap_or_else(|| "false".to_string()),
+                            ))
                         } else {
-                            eqs.push(format!("(and {present} (= {iv} {ev}))"));
+                            Ok(SmtVal::Atom(format!("(or {})", eqs.join(" "))))
                         }
                     }
-                    if eqs.len() == 1 {
-                        Ok(SmtVal::Atom(
-                            eqs.pop().unwrap_or_else(|| "false".to_string()),
-                        ))
-                    } else {
-                        Ok(SmtVal::Atom(format!("(or {})", eqs.join(" "))))
-                    }
-                } else {
-                    Err("SMT lowering of `in` requires a List".to_string())
+                    SmtVal::Map { entries, .. } => self.emit_map_contains_entries(&entries, &iv),
+                    _ => Err("SMT lowering of `in` requires a List or Map".to_string()),
                 }
             }
             ExprKind::If {
@@ -458,7 +615,7 @@ impl<'a> SmtEmitter<'a> {
                 ite_smt_val(&c, t, e)
             }
             ExprKind::Match { scrutinee, arms } => {
-                let sv = self.emit_expr(scrutinee, env)?.as_atom()?;
+                let sv = self.emit_expr(scrutinee, env)?;
                 self.emit_match_arms(&sv, arms, env)
             }
             ExprKind::Block(b) => self.emit_block(b, env),
@@ -509,6 +666,35 @@ impl<'a> SmtEmitter<'a> {
                 Ok(SmtVal::Atom(acc))
             }
             ExprKind::Call { callee, args } => {
+                // Tagged enum payload constructor: `EnumName::Variant(payload_expr)`
+                if let ExprKind::Path(segs) = &callee.kind
+                    && segs.len() == 2
+                    && let Some(einfo) = self.program.enums.get(&segs[0])
+                    && let Some(idx) = einfo.variants.iter().position(|(v, _)| v == &segs[1])
+                {
+                    if args.len() != 1 {
+                        return Err(format!(
+                            "enum constructor `{}::{}` expects 1 payload argument in SMT",
+                            segs[0], segs[1]
+                        ));
+                    }
+                    let arg_val = self.emit_expr(&args[0], env)?;
+                    let mut payloads = BTreeMap::new();
+                    for (vname, pty_opt) in &einfo.variants {
+                        if let Some(pty) = pty_opt {
+                            if vname == &segs[1] {
+                                payloads.insert(vname.clone(), arg_val.clone());
+                            } else {
+                                payloads.insert(vname.clone(), self.default_smt_val(pty)?);
+                            }
+                        }
+                    }
+                    return Ok(SmtVal::TaggedEnum {
+                        enum_name: segs[0].clone(),
+                        tag: idx.to_string(),
+                        payloads,
+                    });
+                }
                 let name = match &callee.kind {
                     ExprKind::Ident(n) => n.as_str(),
                     _ => return Err("unsupported complex callee in SMT".to_string()),
@@ -582,8 +768,77 @@ impl<'a> SmtEmitter<'a> {
                                     Ok(SmtVal::Atom(format!("(+ {})", terms.join(" "))))
                                 }
                             }
-                            _ => Err("`len` requires a List in SMT lowering".to_string()),
+                            SmtVal::Map { entries, .. } => {
+                                if entries.is_empty() {
+                                    return Ok(SmtVal::Atom("0".to_string()));
+                                }
+                                if entries.iter().all(|(p, _, _)| p == "true") {
+                                    return Ok(SmtVal::Atom(entries.len().to_string()));
+                                }
+                                let mut terms = Vec::with_capacity(entries.len());
+                                for (present, _, _) in entries {
+                                    if present == "true" {
+                                        terms.push("1".to_string());
+                                    } else {
+                                        terms.push(format!("(ite {present} 1 0)"));
+                                    }
+                                }
+                                if terms.len() == 1 {
+                                    Ok(SmtVal::Atom(terms.pop().unwrap_or_else(|| "0".to_string())))
+                                } else {
+                                    Ok(SmtVal::Atom(format!("(+ {})", terms.join(" "))))
+                                }
+                            }
+                            _ => Err("`len` requires a List or Map in SMT lowering".to_string()),
                         }
+                    }
+                    "get_or" if args.len() == 3 => {
+                        let mv = self.emit_expr(&args[0], env)?;
+                        let kv = self.emit_expr(&args[1], env)?;
+                        let dv = self.emit_expr(&args[2], env)?;
+                        let SmtVal::Map { entries, .. } = mv else {
+                            return Err("`get_or` requires a Map first argument in SMT".to_string());
+                        };
+                        let mut acc = dv;
+                        for (present, ek, ev) in entries {
+                            let keq = smt_val_eq(self.program, &ek, &kv)?;
+                            let cond = if present == "true" {
+                                keq
+                            } else {
+                                format!("(and {present} {keq})")
+                            };
+                            acc = ite_smt_val(&cond, ev, acc)?;
+                        }
+                        Ok(acc)
+                    }
+                    "contains_key" if args.len() == 2 => {
+                        let mv = self.emit_expr(&args[0], env)?;
+                        let kv = self.emit_expr(&args[1], env)?;
+                        let SmtVal::Map { entries, .. } = mv else {
+                            return Err(
+                                "`contains_key` requires a Map first argument in SMT".to_string()
+                            );
+                        };
+                        self.emit_map_contains_entries(&entries, &kv)
+                    }
+                    "insert" if args.len() == 3 => {
+                        let mv = self.emit_expr(&args[0], env)?;
+                        let kv = self.emit_expr(&args[1], env)?;
+                        let vv = self.emit_expr(&args[2], env)?;
+                        let SmtVal::Map {
+                            key_ty,
+                            val_ty,
+                            mut entries,
+                        } = mv
+                        else {
+                            return Err("`insert` requires a Map first argument in SMT".to_string());
+                        };
+                        entries.push(("true".to_string(), kv, vv));
+                        Ok(SmtVal::Map {
+                            key_ty,
+                            val_ty,
+                            entries,
+                        })
                     }
                     "filter" if args.len() == 2 => self.emit_list_filter(&args[0], &args[1], env),
                     "sum" if args.len() == 2 => self.emit_list_sum(&args[0], &args[1], env),
@@ -614,7 +869,47 @@ impl<'a> SmtEmitter<'a> {
 
     /// Inline a called rule's body into the current SMT formula, binding non-trivial scalar
     /// arguments via SSA `(let ...)` so repeated parameter uses never cause formula blowup.
+    /// Bounded `fixpoint` rules are unrolled up to `min(max_iters, MAX_FIXPOINT_UNROLL)` steps
+    /// from their bottom element, recording an explicit bounded-fixpoint caveat.
     pub fn inline_rule(
+        &mut self,
+        rule: &CheckedRule,
+        args: &[Expr],
+        caller_env: &BTreeMap<String, SmtVal>,
+    ) -> Result<SmtVal, String> {
+        if rule.decl.is_fixpoint {
+            let max_d = rule
+                .decl
+                .fixpoint
+                .as_ref()
+                .map_or(DEFAULT_FIXPOINT_UNROLL, |fp| {
+                    fp.max_iters.clamp(1, MAX_FIXPOINT_UNROLL)
+                });
+            let cur_d = *self.fixpoint_depth.get(&rule.name).unwrap_or(&0);
+            if cur_d >= max_d {
+                if !self
+                    .bounded_fixpoint_assumptions
+                    .iter()
+                    .any(|(n, _)| n == &rule.name)
+                {
+                    self.bounded_fixpoint_assumptions
+                        .push((rule.name.clone(), max_d));
+                }
+                return self.default_smt_val(&rule.return_type);
+            }
+            self.fixpoint_depth.insert(rule.name.clone(), cur_d + 1);
+            let res = self.inline_rule_inner(rule, args, caller_env);
+            if cur_d == 0 {
+                self.fixpoint_depth.remove(&rule.name);
+            } else {
+                self.fixpoint_depth.insert(rule.name.clone(), cur_d);
+            }
+            return res;
+        }
+        self.inline_rule_inner(rule, args, caller_env)
+    }
+
+    fn inline_rule_inner(
         &mut self,
         rule: &CheckedRule,
         args: &[Expr],
@@ -622,15 +917,27 @@ impl<'a> SmtEmitter<'a> {
     ) -> Result<SmtVal, String> {
         let mut rule_env = BTreeMap::new();
         let mut bindings: Vec<(String, String)> = Vec::new();
-        for ((pname, _), arg) in rule.param_types.iter().zip(args.iter()) {
+        let mut prev_types = Vec::new();
+        for ((pname, pty), arg) in rule.param_types.iter().zip(args.iter()) {
             let val = self.emit_expr(arg, caller_env)?;
             let bound = self.bind_val_ssa("arg", val, &mut bindings);
             rule_env.insert(pname.clone(), bound);
+            let old = self
+                .var_types
+                .insert(pname.clone(), pty.base_type().clone());
+            prev_types.push((pname.clone(), old));
         }
         let stack_mark = self.let_stack.len();
         self.let_stack.extend(bindings.iter().cloned());
         let body = self.emit_block(&rule.decl.body, &rule_env);
         self.let_stack.truncate(stack_mark);
+        for (pname, old) in prev_types {
+            if let Some(t) = old {
+                self.var_types.insert(pname, t);
+            } else {
+                self.var_types.remove(&pname);
+            }
+        }
         Ok(wrap_val_with_lets(body?, &bindings))
     }
 
@@ -642,14 +949,30 @@ impl<'a> SmtEmitter<'a> {
     ) -> Result<SmtVal, String> {
         let mut rule_env = BTreeMap::new();
         let mut bindings: Vec<(String, String)> = Vec::new();
-        for (k, v) in vals {
+        let mut prev_types = Vec::new();
+        for ((k, v), (_, pty)) in vals.into_iter().zip(rule.param_types.iter()) {
             let bound = self.bind_val_ssa("arg", v, &mut bindings);
+            let old = self.var_types.insert(k.clone(), pty.base_type().clone());
+            prev_types.push((k.clone(), old));
             rule_env.insert(k, bound);
+        }
+        if rule.decl.is_fixpoint {
+            self.fixpoint_depth.insert(rule.name.clone(), 1);
         }
         let stack_mark = self.let_stack.len();
         self.let_stack.extend(bindings.iter().cloned());
         let body = self.emit_block(&rule.decl.body, &rule_env);
         self.let_stack.truncate(stack_mark);
+        if rule.decl.is_fixpoint {
+            self.fixpoint_depth.remove(&rule.name);
+        }
+        for (pname, old) in prev_types {
+            if let Some(t) = old {
+                self.var_types.insert(pname, t);
+            } else {
+                self.var_types.remove(&pname);
+            }
+        }
         Ok(wrap_val_with_lets(body?, &bindings))
     }
 
@@ -694,6 +1017,199 @@ impl<'a> SmtEmitter<'a> {
                     slots: bound_slots,
                 }
             }
+            SmtVal::Map {
+                key_ty,
+                val_ty,
+                entries,
+            } => {
+                let mut bound_entries = Vec::with_capacity(entries.len());
+                for (present, k, v) in entries {
+                    let bp = if is_simple_atom(&present) {
+                        present
+                    } else {
+                        let sym = self.fresh_let("mp");
+                        bindings.push((sym.clone(), present));
+                        sym
+                    };
+                    let bk = self.bind_val_ssa(prefix, k, bindings);
+                    let bv = self.bind_val_ssa(prefix, v, bindings);
+                    bound_entries.push((bp, bk, bv));
+                }
+                SmtVal::Map {
+                    key_ty,
+                    val_ty,
+                    entries: bound_entries,
+                }
+            }
+            SmtVal::TaggedEnum {
+                enum_name,
+                tag,
+                payloads,
+            } => {
+                let bt = if is_simple_atom(&tag) {
+                    tag
+                } else {
+                    let sym = self.fresh_let("tag");
+                    bindings.push((sym.clone(), tag));
+                    sym
+                };
+                let mut bound_payloads = BTreeMap::new();
+                for (vname, pv) in payloads {
+                    bound_payloads.insert(vname, self.bind_val_ssa(prefix, pv, bindings));
+                }
+                SmtVal::TaggedEnum {
+                    enum_name,
+                    tag: bt,
+                    payloads: bound_payloads,
+                }
+            }
+        }
+    }
+
+    fn emit_map_contains_entries(
+        &self,
+        entries: &[(String, SmtVal, SmtVal)],
+        needle: &SmtVal,
+    ) -> Result<SmtVal, String> {
+        if entries.is_empty() {
+            return Ok(SmtVal::Atom("false".to_string()));
+        }
+        let mut eqs = Vec::with_capacity(entries.len());
+        for (present, ek, _) in entries {
+            let eq = smt_val_eq(self.program, ek, needle)?;
+            if present == "true" {
+                eqs.push(eq);
+            } else {
+                eqs.push(format!("(and {present} {eq})"));
+            }
+        }
+        if eqs.len() == 1 {
+            Ok(SmtVal::Atom(
+                eqs.pop().unwrap_or_else(|| "false".to_string()),
+            ))
+        } else {
+            Ok(SmtVal::Atom(format!("(or {})", eqs.join(" "))))
+        }
+    }
+
+    fn default_smt_val(&self, ty: &Ty) -> Result<SmtVal, String> {
+        match ty.base_type() {
+            Ty::Bool => Ok(SmtVal::Atom("false".to_string())),
+            Ty::Int | Ty::Date | Ty::Duration => Ok(SmtVal::Atom("0".to_string())),
+            Ty::Decimal | Ty::Percent | Ty::Money(_) | Ty::Physical(_) => {
+                Ok(SmtVal::Atom("0.0".to_string()))
+            }
+            Ty::String | Ty::Party => Ok(SmtVal::Atom("\"\"".to_string())),
+            Ty::Enum(ename) => {
+                if enum_has_payload(self.program, ename)
+                    && let Some(einfo) = self.program.enums.get(ename)
+                {
+                    let mut payloads = BTreeMap::new();
+                    for (vname, pty_opt) in &einfo.variants {
+                        if let Some(pty) = pty_opt {
+                            payloads.insert(vname.clone(), self.default_smt_val(pty)?);
+                        }
+                    }
+                    Ok(SmtVal::TaggedEnum {
+                        enum_name: ename.clone(),
+                        tag: "0".to_string(),
+                        payloads,
+                    })
+                } else {
+                    Ok(SmtVal::Atom("0".to_string()))
+                }
+            }
+            Ty::Struct(sname) => {
+                let sinfo = self
+                    .program
+                    .structs
+                    .get(sname)
+                    .ok_or_else(|| format!("unknown struct `{sname}` in SMT default"))?;
+                let mut fields = BTreeMap::new();
+                for (fname, fty) in &sinfo.fields {
+                    fields.insert(fname.clone(), self.default_smt_val(fty)?);
+                }
+                Ok(SmtVal::Struct {
+                    name: sname.clone(),
+                    fields,
+                })
+            }
+            Ty::List(el) => Ok(SmtVal::List {
+                elem_ty: (**el).clone(),
+                slots: Vec::new(),
+            }),
+            Ty::Map(k, v) => Ok(SmtVal::Map {
+                key_ty: (**k).clone(),
+                val_ty: (**v).clone(),
+                entries: Vec::new(),
+            }),
+            _ => Ok(SmtVal::Atom("0.0".to_string())),
+        }
+    }
+
+    fn expr_looks_date(&self, expr: &Expr) -> bool {
+        match &expr.kind {
+            ExprKind::DateLit(_) => true,
+            ExprKind::Ident(n) => matches!(self.var_types.get(n), Some(Ty::Date)),
+            ExprKind::FieldAccess { field, .. } => self.program.structs.values().any(|s| {
+                s.fields
+                    .iter()
+                    .any(|(f, t)| f == field && *t.base_type() == Ty::Date)
+            }),
+            ExprKind::Binary {
+                op: BinaryOp::Add | BinaryOp::Sub,
+                left,
+                right,
+            } => self.expr_looks_date(left) && self.expr_looks_duration(right),
+            ExprKind::Call { callee, .. } => match &callee.kind {
+                ExprKind::Ident(n) => self
+                    .program
+                    .rules
+                    .iter()
+                    .find(|r| r.name == *n)
+                    .is_some_and(|r| *r.return_type.base_type() == Ty::Date),
+                _ => false,
+            },
+            _ => false,
+        }
+    }
+
+    fn expr_looks_duration(&self, expr: &Expr) -> bool {
+        match &expr.kind {
+            ExprKind::DurationLit { .. } => true,
+            ExprKind::Ident(n) => matches!(self.var_types.get(n), Some(Ty::Duration)),
+            ExprKind::FieldAccess { field, .. } => self.program.structs.values().any(|s| {
+                s.fields
+                    .iter()
+                    .any(|(f, t)| f == field && *t.base_type() == Ty::Duration)
+            }),
+            ExprKind::Unary {
+                op: UnaryOp::Neg,
+                expr: inner,
+            } => self.expr_looks_duration(inner),
+            ExprKind::Binary {
+                op: BinaryOp::Sub,
+                left,
+                right,
+            } => {
+                (self.expr_looks_date(left) && self.expr_looks_date(right))
+                    || (self.expr_looks_duration(left) && self.expr_looks_duration(right))
+            }
+            ExprKind::Binary {
+                op: BinaryOp::Add,
+                left,
+                right,
+            } => self.expr_looks_duration(left) && self.expr_looks_duration(right),
+            ExprKind::Call { callee, .. } => match &callee.kind {
+                ExprKind::Ident(n) => self
+                    .program
+                    .rules
+                    .iter()
+                    .find(|r| r.name == *n)
+                    .is_some_and(|r| *r.return_type.base_type() == Ty::Duration),
+                _ => false,
+            },
+            _ => false,
         }
     }
 
@@ -990,40 +1506,86 @@ impl<'a> SmtEmitter<'a> {
 
     fn emit_match_arms(
         &mut self,
-        scrutinee: &str,
+        scrutinee: &SmtVal,
         arms: &[MatchArm],
         env: &BTreeMap<String, SmtVal>,
     ) -> Result<SmtVal, String> {
         if arms.is_empty() {
             return Err("empty match in SMT".to_string());
         }
-        let mut acc: Option<String> = None;
+        let tag_expr = match scrutinee {
+            SmtVal::Atom(s) => s.clone(),
+            SmtVal::TaggedEnum { tag, .. } => tag.clone(),
+            _ => return Err("match scrutinee must be scalar or enum in SMT".to_string()),
+        };
+
+        let mut acc: Option<SmtVal> = None;
         for arm in arms.iter().rev() {
-            let body = self.emit_expr(&arm.body, env)?.as_atom()?;
+            let mut arm_env = env.clone();
+            let mut prev_var_ty: Option<(String, Option<Ty>)> = None;
+            if let Pattern::Variant { path, binding } = &arm.pattern
+                && let Some(bvar) = binding
+                && bvar != "_"
+                && let SmtVal::TaggedEnum { payloads, .. } = scrutinee
+                && path.len() == 2
+                && let Some(pval) = payloads.get(&path[1])
+            {
+                arm_env.insert(bvar.clone(), pval.clone());
+                if let Some(pty) = self
+                    .program
+                    .enums
+                    .get(&path[0])
+                    .and_then(|e| e.variants.iter().find(|(v, _)| v == &path[1]))
+                    .and_then(|(_, pt)| pt.as_ref())
+                {
+                    let old = self.var_types.insert(bvar.clone(), pty.base_type().clone());
+                    prev_var_ty = Some((bvar.clone(), old));
+                }
+            } else if let Pattern::Ident(var) = &arm.pattern {
+                arm_env.insert(var.clone(), scrutinee.clone());
+            }
+
+            let body = self.emit_expr(&arm.body, &arm_env)?;
+            if let Some((bvar, old)) = prev_var_ty {
+                if let Some(t) = old {
+                    self.var_types.insert(bvar, t);
+                } else {
+                    self.var_types.remove(&bvar);
+                }
+            }
+
             acc = Some(match (&arm.pattern, acc) {
-                (Pattern::Variant(segs), Some(else_e)) => {
-                    let tag = if segs.len() == 2 {
+                (Pattern::Variant { path, .. }, Some(else_e)) => {
+                    let tag = if path.len() == 2 {
                         self.program
                             .enums
-                            .get(&segs[0])
-                            .and_then(|e| e.variants.iter().position(|(v, _)| v == &segs[1]))
+                            .get(&path[0])
+                            .and_then(|e| e.variants.iter().position(|(v, _)| v == &path[1]))
                             .unwrap_or(0)
                     } else {
                         0
                     };
-                    format!("(ite (= {scrutinee} {tag}) {body} {else_e})")
+                    ite_smt_val(&format!("(= {tag_expr} {tag})"), body, else_e)?
                 }
                 (Pattern::IntLit(i), Some(else_e)) => {
-                    format!("(ite (= {scrutinee} {i}) {body} {else_e})")
+                    let lit = if *i < 0 {
+                        format!("(- {})", -i)
+                    } else {
+                        i.to_string()
+                    };
+                    ite_smt_val(&format!("(= {tag_expr} {lit})"), body, else_e)?
                 }
                 (Pattern::BoolLit(b), Some(else_e)) => {
-                    format!("(ite (= {scrutinee} {b}) {body} {else_e})")
+                    ite_smt_val(&format!("(= {tag_expr} {b})"), body, else_e)?
+                }
+                (Pattern::StringLit(s), Some(else_e)) => {
+                    let lit = smt_string_lit(s);
+                    ite_smt_val(&format!("(= {tag_expr} {lit})"), body, else_e)?
                 }
                 _ => body,
             });
         }
-        acc.map(SmtVal::Atom)
-            .ok_or_else(|| "empty match in SMT".to_string())
+        acc.ok_or_else(|| "empty match in SMT".to_string())
     }
 
     /// Attempt to extract two scalar multiplicative factors `(a, b)` when `expr` is directly `a * b`
@@ -1131,7 +1693,7 @@ impl<'a> SmtEmitter<'a> {
     }
 }
 
-/// Lowered SMT-LIB2 representation of a scalar formula, flattened struct, or bounded list.
+/// Lowered SMT-LIB2 representation of a scalar formula, struct, tagged enum, list, or map.
 #[derive(Debug, Clone)]
 pub enum SmtVal {
     /// Scalar SMT-LIB2 term string.
@@ -1150,6 +1712,24 @@ pub enum SmtVal {
         /// Per-slot `(presence_guard_bool_smt, element_value)` pairs.
         slots: Vec<(String, Self)>,
     },
+    /// Bounded map lookup table lowered to `(present_cond_smt, key_val, val_val)` entries.
+    Map {
+        /// Key `juris` type (when known).
+        key_ty: Ty,
+        /// Value `juris` type (when known).
+        val_ty: Ty,
+        /// Ordered `(presence_guard_bool_smt, key_smt, value_smt)` entries (later entries shadow earlier ones).
+        entries: Vec<(String, Self, Self)>,
+    },
+    /// Payload-carrying enum lowered to an `Int` discriminant tag plus per-variant payload slots.
+    TaggedEnum {
+        /// Enum type name.
+        enum_name: String,
+        /// Discriminant `Int` SMT expression (`0..num_variants - 1`).
+        tag: String,
+        /// Per-variant lowered payload values keyed by variant name.
+        payloads: BTreeMap<String, Self>,
+    },
 }
 
 impl SmtVal {
@@ -1161,7 +1741,73 @@ impl SmtVal {
                 Err(format!("expected scalar SMT value, found struct `{name}`"))
             }
             Self::List { .. } => Err("expected scalar SMT value, found List".to_string()),
+            Self::Map { .. } => Err("expected scalar SMT value, found Map".to_string()),
+            Self::TaggedEnum { enum_name, .. } => Err(format!(
+                "expected scalar SMT value, found tagged enum `{enum_name}`"
+            )),
         }
+    }
+}
+
+/// Return `true` iff enum `ename` has at least one variant carrying a typed payload.
+pub fn enum_has_payload(program: &CheckedProgram, ename: &str) -> bool {
+    program
+        .enums
+        .get(ename)
+        .is_some_and(|e| e.variants.iter().any(|(_, p)| p.is_some()))
+}
+
+fn smt_string_lit(s: &str) -> String {
+    format!("\"{}\"", s.replace('"', "\"\""))
+}
+
+fn smt_val_eq(program: &CheckedProgram, a: &SmtVal, b: &SmtVal) -> Result<String, String> {
+    match (a, b) {
+        (SmtVal::Atom(x), SmtVal::Atom(y)) => Ok(format!("(= {x} {y})")),
+        (SmtVal::Struct { fields: fa, .. }, SmtVal::Struct { fields: fb, .. }) => {
+            let mut parts = Vec::with_capacity(fa.len());
+            for (k, va) in fa {
+                let vb = fb
+                    .get(k)
+                    .ok_or_else(|| format!("mismatched struct field `{k}` in SMT equality"))?;
+                parts.push(smt_val_eq(program, va, vb)?);
+            }
+            match parts.len() {
+                0 => Ok("true".to_string()),
+                1 => Ok(parts.pop().unwrap_or_else(|| "true".to_string())),
+                _ => Ok(format!("(and {})", parts.join(" "))),
+            }
+        }
+        (
+            SmtVal::TaggedEnum {
+                enum_name,
+                tag: ta,
+                payloads: pa,
+            },
+            SmtVal::TaggedEnum {
+                tag: tb,
+                payloads: pb,
+                ..
+            },
+        ) => {
+            let mut parts = vec![format!("(= {ta} {tb})")];
+            if let Some(einfo) = program.enums.get(enum_name) {
+                for (idx, (vname, pty_opt)) in einfo.variants.iter().enumerate() {
+                    if pty_opt.is_some()
+                        && let (Some(va), Some(vb)) = (pa.get(vname), pb.get(vname))
+                    {
+                        let peq = smt_val_eq(program, va, vb)?;
+                        parts.push(format!("(=> (= {ta} {idx}) {peq})"));
+                    }
+                }
+            }
+            if parts.len() == 1 {
+                Ok(parts.pop().unwrap_or_else(|| "true".to_string()))
+            } else {
+                Ok(format!("(and {})", parts.join(" ")))
+            }
+        }
+        _ => Err("incompatible SMT value shapes in equality comparison".to_string()),
     }
 }
 
@@ -1211,6 +1857,69 @@ fn ite_smt_val(cond: &str, then_v: SmtVal, else_v: SmtVal) -> Result<SmtVal, Str
                 slots: merged,
             })
         }
+        (
+            SmtVal::Map {
+                key_ty,
+                val_ty,
+                entries: t_entries,
+            },
+            SmtVal::Map {
+                entries: e_entries, ..
+            },
+        ) => {
+            let mut merged = Vec::with_capacity(t_entries.len() + e_entries.len());
+            for (tp, tk, tv) in t_entries {
+                let gp = if tp == "true" {
+                    cond.to_string()
+                } else {
+                    format!("(and {cond} {tp})")
+                };
+                merged.push((gp, tk, tv));
+            }
+            for (ep, ek, ev) in e_entries {
+                let gp = if ep == "true" {
+                    format!("(not {cond})")
+                } else {
+                    format!("(and (not {cond}) {ep})")
+                };
+                merged.push((gp, ek, ev));
+            }
+            Ok(SmtVal::Map {
+                key_ty,
+                val_ty,
+                entries: merged,
+            })
+        }
+        (
+            SmtVal::TaggedEnum {
+                enum_name,
+                tag: t_tag,
+                payloads: t_pay,
+            },
+            SmtVal::TaggedEnum {
+                tag: e_tag,
+                payloads: mut e_pay,
+                ..
+            },
+        ) => {
+            let tag = if t_tag == e_tag {
+                t_tag
+            } else {
+                format!("(ite {cond} {t_tag} {e_tag})")
+            };
+            let mut payloads = BTreeMap::new();
+            for (vname, tv) in t_pay {
+                let ev = e_pay
+                    .remove(&vname)
+                    .ok_or_else(|| format!("mismatched enum payload `{vname}` in SMT ite"))?;
+                payloads.insert(vname, ite_smt_val(cond, tv, ev)?);
+            }
+            Ok(SmtVal::TaggedEnum {
+                enum_name,
+                tag,
+                payloads,
+            })
+        }
         _ => Err("mismatched SMT value shapes across conditional branches".to_string()),
     }
 }
@@ -1241,6 +1950,7 @@ pub fn ty_to_smt_sort(ty: &Ty) -> Result<&'static str, String> {
         Ty::Bool => Ok("Bool"),
         Ty::Int | Ty::Date | Ty::Duration | Ty::Enum(_) => Ok("Int"),
         Ty::Decimal | Ty::Percent | Ty::Money(_) | Ty::Physical(_) => Ok("Real"),
+        Ty::String | Ty::Party => Ok("String"),
         other => Err(format!(
             "type `{other}` cannot be directly lowered to an SMT sort"
         )),
@@ -1296,6 +2006,9 @@ pub fn resolve_smt_type(program: &CheckedProgram, te: &TypeExpr) -> Ty {
             "Decimal" => Ty::Decimal,
             "Percent" => Ty::Percent,
             "Date" => Ty::Date,
+            "Duration" => Ty::Duration,
+            "String" => Ty::String,
+            "Party" => Ty::Party,
             "Feet" => Ty::Physical(PhysicalUnit::Feet),
             "SqFt" => Ty::Physical(PhysicalUnit::SqFt),
             "Mph" => Ty::Physical(PhysicalUnit::Mph),
@@ -1312,6 +2025,10 @@ pub fn resolve_smt_type(program: &CheckedProgram, te: &TypeExpr) -> Ty {
         },
         TypeExpr::Money { currency, .. } => Ty::Money(currency.clone()),
         TypeExpr::List(inner, _) => Ty::List(Box::new(resolve_smt_type(program, inner))),
+        TypeExpr::Map(k, v, _) => Ty::Map(
+            Box::new(resolve_smt_type(program, k)),
+            Box::new(resolve_smt_type(program, v)),
+        ),
         TypeExpr::Proven {
             inner, standard, ..
         } => Ty::Proven(Box::new(resolve_smt_type(program, inner)), *standard),
@@ -1327,7 +2044,7 @@ pub fn resolve_smt_type(program: &CheckedProgram, te: &TypeExpr) -> Ty {
             max: bound_expr_str(max),
             inclusive: *inclusive,
         },
-        _ => Ty::Decimal,
+        TypeExpr::Presumed { inner, .. } => resolve_smt_type(program, inner),
     }
 }
 
@@ -1365,6 +2082,36 @@ fn wrap_val_with_lets(val: SmtVal, bindings: &[(String, String)]) -> SmtVal {
                         wrap_val_with_lets(v, bindings),
                     )
                 })
+                .collect(),
+        },
+        SmtVal::Map {
+            key_ty,
+            val_ty,
+            entries,
+        } => SmtVal::Map {
+            key_ty,
+            val_ty,
+            entries: entries
+                .into_iter()
+                .map(|(p, k, v)| {
+                    (
+                        wrap_expr_with_lets(p, bindings),
+                        wrap_val_with_lets(k, bindings),
+                        wrap_val_with_lets(v, bindings),
+                    )
+                })
+                .collect(),
+        },
+        SmtVal::TaggedEnum {
+            enum_name,
+            tag,
+            payloads,
+        } => SmtVal::TaggedEnum {
+            enum_name,
+            tag: wrap_expr_with_lets(tag, bindings),
+            payloads: payloads
+                .into_iter()
+                .map(|(k, v)| (k, wrap_val_with_lets(v, bindings)))
                 .collect(),
         },
     }

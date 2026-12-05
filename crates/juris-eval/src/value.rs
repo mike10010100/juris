@@ -43,12 +43,14 @@ pub enum Value {
     String(String),
     /// Legal party identifier.
     Party(String),
-    /// Tagged enum variant value.
+    /// Tagged enum variant value with optional payload.
     Enum {
         /// Enum type name.
         enum_name: String,
         /// Selected variant name.
         variant: String,
+        /// Optional variant payload value.
+        payload: Option<Box<EvalVal>>,
     },
     /// Struct record value with 3-valued field entries.
     Struct {
@@ -59,6 +61,8 @@ pub enum Value {
     },
     /// List of 3-valued elements.
     List(Vec<EvalVal>),
+    /// Ordered key-value lookup table (`Map<K, V>`).
+    Map(Vec<(Self, EvalVal)>),
     /// Unit value `()`.
     Unit,
 }
@@ -88,6 +92,11 @@ impl Value {
                 amount: ExactDecimal::ZERO,
                 unit: *u,
             },
+            Ty::Duration => Self::Duration {
+                amount: 0,
+                unit: DurationUnit::Hours,
+            },
+            Ty::Map(_, _) => Self::Map(Vec::new()),
             _ => Self::Int(0),
         }
     }
@@ -191,6 +200,7 @@ impl Value {
                     .ok_or_else(|| format!("expected ISO date string at '{fact_path}'"))?;
                 Self::Date(juris_core::date::parse_iso_date(s)?)
             }
+            Ty::Duration => parse_json_duration(json, fact_path)?,
             Ty::Physical(unit) => {
                 if let Some(s) = json.as_str() {
                     let num_part = s
@@ -233,6 +243,7 @@ impl Value {
                 Self::Enum {
                     enum_name: ename.clone(),
                     variant,
+                    payload: None,
                 }
             }
             Ty::List(el_ty) => {
@@ -335,8 +346,135 @@ impl Value {
                 evidence: expected_ty.evidence_standard(),
             });
         }
+        if let Ty::Enum(ename) = expected_ty.base_type()
+            && let Some(obj) = json.as_object()
+            && !obj.contains_key("unknown")
+            && !obj.contains_key("evidence")
+            && obj.len() == 1
+            && let Some((raw_var, payload_json)) = obj.iter().next()
+        {
+            let variant = raw_var
+                .rsplit_once("::")
+                .map_or(raw_var.as_str(), |(_, v)| v)
+                .to_string();
+            let payload_ty = program
+                .enums
+                .get(ename)
+                .and_then(|ei| ei.variants.iter().find(|(v, _)| v == &variant))
+                .and_then(|(_, pt)| pt.as_ref())
+                .ok_or_else(|| {
+                    format!("enum `{ename}` has no payload-carrying variant `{variant}` at '{fact_path}'")
+                })?;
+            let payload_val = Self::from_json_with_program(
+                program,
+                payload_json,
+                payload_ty,
+                &format!("{fact_path}.{variant}"),
+            )?;
+            return Ok(EvalVal::Known {
+                value: Self::Enum {
+                    enum_name: ename.clone(),
+                    variant,
+                    payload: Some(Box::new(payload_val)),
+                },
+                evidence: expected_ty.evidence_standard(),
+            });
+        }
+        if let Ty::Map(k_ty, v_ty) = expected_ty.base_type() {
+            if json.is_null()
+                || json
+                    .as_str()
+                    .is_some_and(|s| s.eq_ignore_ascii_case("unknown"))
+            {
+                let mut deps = BTreeSet::new();
+                deps.insert(fact_path.to_string());
+                return Ok(EvalVal::Unknown {
+                    missing_facts: deps,
+                });
+            }
+            if let Some(obj) = json.as_object() {
+                let mut entries = Vec::with_capacity(obj.len());
+                for (k_str, v_json) in obj {
+                    let k_json = if *k_ty.base_type() == Ty::Int {
+                        serde_json::Value::Number(
+                            k_str
+                                .parse::<i64>()
+                                .map_err(|_| {
+                                    format!("expected Int map key at '{fact_path}.{k_str}'")
+                                })?
+                                .into(),
+                        )
+                    } else {
+                        serde_json::Value::String(k_str.clone())
+                    };
+                    let EvalVal::Known { value: k_val, .. } = Self::from_json_with_program(
+                        program,
+                        &k_json,
+                        k_ty,
+                        &format!("{fact_path}.{k_str}"),
+                    )?
+                    else {
+                        return Err(format!("map key must be known at '{fact_path}.{k_str}'"));
+                    };
+                    let v_val = Self::from_json_with_program(
+                        program,
+                        v_json,
+                        v_ty,
+                        &format!("{fact_path}[{k_str}]"),
+                    )?;
+                    entries.push((k_val, v_val));
+                }
+                return Ok(EvalVal::Known {
+                    value: Self::Map(entries),
+                    evidence: expected_ty.evidence_standard(),
+                });
+            }
+        }
         Self::from_json(json, expected_ty, fact_path)
     }
+}
+
+fn parse_json_duration(json: &serde_json::Value, fact_path: &str) -> Result<Value, String> {
+    if let Some(i) = json.as_i64() {
+        return Ok(Value::Duration {
+            amount: i128::from(i),
+            unit: DurationUnit::Days,
+        });
+    }
+    let s = json
+        .as_str()
+        .ok_or_else(|| format!("expected Duration string or integer days at '{fact_path}'"))?
+        .trim();
+    for (suffix, unit) in [
+        (".hours", DurationUnit::Hours),
+        (".hour", DurationUnit::Hours),
+        ("hours", DurationUnit::Hours),
+        ("hour", DurationUnit::Hours),
+        (".days", DurationUnit::Days),
+        (".day", DurationUnit::Days),
+        ("days", DurationUnit::Days),
+        ("day", DurationUnit::Days),
+        (".months", DurationUnit::Months),
+        (".month", DurationUnit::Months),
+        ("months", DurationUnit::Months),
+        ("month", DurationUnit::Months),
+        (".years", DurationUnit::Years),
+        (".year", DurationUnit::Years),
+        ("years", DurationUnit::Years),
+        ("year", DurationUnit::Years),
+    ] {
+        if let Some(num) = s.strip_suffix(suffix) {
+            let amount: i128 = num
+                .trim()
+                .replace('_', "")
+                .parse()
+                .map_err(|_| format!("invalid Duration `{s}` at '{fact_path}'"))?;
+            return Ok(Value::Duration { amount, unit });
+        }
+    }
+    Err(format!(
+        "invalid Duration `{s}` at '{fact_path}' (expected e.g. `72.hours`, `30.days`, `6.months`, `1.years`)"
+    ))
 }
 
 fn parse_json_decimal(json: &serde_json::Value, fact_path: &str) -> Result<ExactDecimal, String> {
@@ -367,6 +505,7 @@ impl fmt::Display for Value {
             Self::Date(d) => write!(f, "{d}"),
             Self::Duration { amount, unit } => {
                 let u = match unit {
+                    DurationUnit::Hours => "hours",
                     DurationUnit::Days => "days",
                     DurationUnit::Months => "months",
                     DurationUnit::Years => "years",
@@ -376,7 +515,17 @@ impl fmt::Display for Value {
             Self::Physical { amount, unit } => write!(f, "{amount}.{unit}"),
             Self::String(s) => write!(f, "\"{s}\""),
             Self::Party(p) => write!(f, "{p}"),
-            Self::Enum { enum_name, variant } => write!(f, "{enum_name}::{variant}"),
+            Self::Enum {
+                enum_name,
+                variant,
+                payload,
+            } => {
+                if let Some(p) = payload {
+                    write!(f, "{enum_name}::{variant}({p})")
+                } else {
+                    write!(f, "{enum_name}::{variant}")
+                }
+            }
             Self::Struct { name, fields } => {
                 write!(f, "{name} {{ ")?;
                 for (i, (k, v)) in fields.iter().enumerate() {
@@ -396,6 +545,16 @@ impl fmt::Display for Value {
                     write!(f, "{v}")?;
                 }
                 write!(f, "]")
+            }
+            Self::Map(entries) => {
+                write!(f, "map {{ ")?;
+                for (i, (k, v)) in entries.iter().enumerate() {
+                    if i > 0 {
+                        write!(f, ", ")?;
+                    }
+                    write!(f, "{k} => {v}")?;
+                }
+                write!(f, " }}")
             }
             Self::Unit => write!(f, "()"),
         }

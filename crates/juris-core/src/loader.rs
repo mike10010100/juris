@@ -839,11 +839,17 @@ impl AliasResolver<'_> {
                 if let ExprKind::Path(segs) = &callee.kind
                     && segs.len() == 2
                 {
-                    let raw = format!("{}::{}", segs[0], segs[1]);
-                    if let Some(canon) =
-                        self.resolve_qualified_symbol(&raw, SymbolKind::Rule, &callee.span)
-                    {
-                        callee.kind = ExprKind::Ident(canon);
+                    let is_known_enum = self
+                        .exports_by_path
+                        .values()
+                        .any(|ex| ex.enums.contains(&segs[0]));
+                    if !is_known_enum || self.alias_targets.contains_key(&segs[0]) {
+                        let raw = format!("{}::{}", segs[0], segs[1]);
+                        if let Some(canon) =
+                            self.resolve_qualified_symbol(&raw, SymbolKind::Rule, &callee.span)
+                        {
+                            callee.kind = ExprKind::Ident(canon);
+                        }
                     }
                 } else {
                     self.rewrite_expr(callee);
@@ -875,6 +881,12 @@ impl AliasResolver<'_> {
                     self.rewrite_expr(el);
                 }
             }
+            ExprKind::MapLit(entries) => {
+                for (k, v) in entries {
+                    self.rewrite_expr(k);
+                    self.rewrite_expr(v);
+                }
+            }
             ExprKind::FieldAccess { target, .. } => self.rewrite_expr(target),
             ExprKind::Index { target, index } => {
                 self.rewrite_expr(target);
@@ -903,7 +915,7 @@ impl AliasResolver<'_> {
             ExprKind::Match { scrutinee, arms } => {
                 self.rewrite_expr(scrutinee);
                 for arm in arms {
-                    if let Pattern::Variant(segs) = &mut arm.pattern
+                    if let Pattern::Variant { path: segs, .. } = &mut arm.pattern
                         && segs.len() == 3
                     {
                         let raw = format!("{}::{}", segs[0], segs[1]);

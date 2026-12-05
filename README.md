@@ -9,7 +9,7 @@
 - **Lattice-Indexed Evidentiary Types:** Statically checked burdens of proof (`Preponderance < ClearAndConvincing < BeyondReasonableDoubt < Stipulated`) and rebuttable presumptions (`presumed(...)`).
 - **Event-Driven Deontic State Machines & Symbolic Model Checking:** First-class `must`, `may`, `must_not`, deadlines, and contrary-to-duty `on_breach` cascades with runtime simulation (`juris simulate`), automatic `non_derogable` statutory floor enforcement, and K-step Z3 symbolic model checking (`deontic_consistent`) detecting reachable Catch-22 deadlocks, nested breach-cascade floor violations, impossible parameter bounds, and liveness.
 - **Bitemporal Versioning:** First-class `effective` (event-time) and `enacted` (law-time) dates, `grandfather_if` clauses, temporal-gap detection, and *ex post facto* verification.
-- **Exact Numerics & Bounded `fixpoint`s:** Exact 6-decimal `Money<Currency>`, `Percent`, `Date`, `Duration`, and physical units (`Feet`, `SqFt`, `Mph`, `Acres`), plus bounded monotonic fixed-point iteration for cyclic corporate ownership attribution.
+- **Exact Numerics, Tagged Enums, `Map<K, V>` & Verified `fixpoint`s:** Exact 6-decimal `Money<Currency>`, `Percent`, `Date`, canonical-hours `Duration` (`72.hours == 3.days`, `Date +/- Duration`), and physical units (`Feet`, `SqFt`, `Mph`, `Acres`); tagged enum payloads (`Enum::Variant(payload)`) with exhaustive `match` destructuring; `Map<K, V>` lookup tables (`map { k => v }`, `get_or`, `contains_key`, `insert`, `k in m`, `m[k]`); and monotonic `fixpoint` recursion verified in both Z3 (bounded unrolling with explicit caveat) and Lean 4.36+ (total fuel-bounded structural recursion, 0 `sorry`s).
 - **Multi-File Statute Graphs & Packages (`juris.toml`):** First-class `import "..." [as alias];`, `juris.toml` manifests with `[dependencies]` and `[modules]`, diamond deduplication, cycle detection, per-file authority isolation, cross-file `non_derogable` floor enforcement, and `juris graph` (text, Mermaid, Graphviz DOT).
 - **Z3 Legislative Bill Impact Analysis (`juris diff`):** Compare current law against proposed bills (or diff two bitemporal snapshots on one codebase) to get transparency/discretion deltas, formal `verify` regression checks (`--fail-on-regression`), Z3 equivalence proofs, concrete winner/loser witnesses, and path-sensitive discretionary exposure shifts.
 - **Z3 Worst-Case Statutory Optimization (`juris optimize`):** Declarative `optimize "..." { maximize|minimize forall ... [where ...] { ... } }` blocks and ad-hoc single-rule optimization (`--rule`, `--objective`, `--bound`) backed by Z3 `Optimize` + certified `nlsat` bisection—finding exact global worst benefit cliffs, peak smooth-zone EMTRs, maximum marriage penalties/bonuses, and liquidation wipeout thresholds.
@@ -86,6 +86,13 @@ cargo build --release
 ./target/release/juris verify examples/09_optimization_and_collections/cap_table_and_dependent_credits.law.md
 ./target/release/juris optimize examples/09_optimization_and_collections/cap_table_and_dependent_credits.law.md
 ./target/release/juris export examples/09_optimization_and_collections/cap_table_and_dependent_credits.law.md --target lean4 --verify
+
+# Showcase 10: Cross-Border EU GDPR + California CCPA/CPRA + SaaS Vendor DPA (tagged enums, Maps, 72.hours, fixpoint laundering)
+./target/release/juris graph examples/10_gdpr_ccpa_cross_border_privacy
+./target/release/juris test examples/10_gdpr_ccpa_cross_border_privacy
+./target/release/juris verify examples/10_gdpr_ccpa_cross_border_privacy
+./target/release/juris optimize examples/10_gdpr_ccpa_cross_border_privacy
+./target/release/juris export examples/10_gdpr_ccpa_cross_border_privacy --target lean4 --verify
 
 # Export to Lean 4 with zero-sorry synthesized proofs and kernel-verify via `lean`
 ./target/release/juris export examples/01_us_tax_code/irc_tax_showcase.law.md --target lean4 --verify

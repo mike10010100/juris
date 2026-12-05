@@ -795,9 +795,21 @@ impl<'a> Checker<'a> {
             }
             ExprKind::Path(segs) => {
                 if segs.len() == 2
-                    && let Some(enum_info) = self.enums.get(&segs[0])
+                    && let Some(enum_info) = self.enums.get(&segs[0]).cloned()
                 {
-                    if enum_info.variants.iter().any(|(v, _)| v == &segs[1]) {
+                    if let Some((_, payload_ty)) =
+                        enum_info.variants.iter().find(|(v, _)| v == &segs[1])
+                    {
+                        if let Some(pty) = payload_ty {
+                            self.err(
+                                "E0142",
+                                format!(
+                                    "enum variant `{}::{}` requires a payload argument of type `{pty}`",
+                                    segs[0], segs[1]
+                                ),
+                                expr.span.clone(),
+                            );
+                        }
                         return Ty::Enum(segs[0].clone());
                     }
                     self.err(
@@ -813,6 +825,33 @@ impl<'a> Checker<'a> {
                     expr.span.clone(),
                 );
                 Ty::Any
+            }
+            ExprKind::MapLit(entries) => {
+                if entries.is_empty() {
+                    Ty::Map(Box::new(Ty::Any), Box::new(Ty::Any))
+                } else {
+                    let first_k = self.check_expr(&entries[0].0, env, rule_name, adjs, sites);
+                    let first_v = self.check_expr(&entries[0].1, env, rule_name, adjs, sites);
+                    for (k, v) in &entries[1..] {
+                        let kt = self.check_expr(k, env, rule_name, adjs, sites);
+                        let vt = self.check_expr(v, env, rule_name, adjs, sites);
+                        if let Err(msg) = kt.is_assignable_to(&first_k) {
+                            self.err(
+                                "E0112",
+                                format!("inconsistent map key type: {msg}"),
+                                k.span.clone(),
+                            );
+                        }
+                        if let Err(msg) = vt.is_assignable_to(&first_v) {
+                            self.err(
+                                "E0112",
+                                format!("inconsistent map value type: {msg}"),
+                                v.span.clone(),
+                            );
+                        }
+                    }
+                    Ty::Map(Box::new(first_k), Box::new(first_v))
+                }
             }
             ExprKind::ListLit(elems) => {
                 if elems.is_empty() {
@@ -907,11 +946,22 @@ impl<'a> Checker<'a> {
                             );
                         }
                     }
+                    Ty::Map(key_ty, _) => {
+                        if let Err(msg) = ity.is_assignable_to(key_ty) {
+                            self.err(
+                                "E0118",
+                                format!("`in` map key type mismatch: {msg}"),
+                                expr.span.clone(),
+                            );
+                        }
+                    }
                     Ty::Any => {}
                     other => {
                         self.err(
                             "E0118",
-                            format!("right-hand side of `in` must be a List, found `{other}`"),
+                            format!(
+                                "right-hand side of `in` must be a List or Map, found `{other}`"
+                            ),
                             list.span.clone(),
                         );
                     }
@@ -949,15 +999,27 @@ impl<'a> Checker<'a> {
             ExprKind::Index { target, index } => {
                 let tty = self.check_expr(target, env, rule_name, adjs, sites);
                 let ity = self.check_expr(index, env, rule_name, adjs, sites);
-                if *ity.base_type() != Ty::Int && !matches!(ity, Ty::Any) {
-                    self.err(
-                        "E0120",
-                        format!("index must be Int, found `{ity}`"),
-                        index.span.clone(),
-                    );
-                }
                 match tty.base_type() {
-                    Ty::List(el) => (**el).clone(),
+                    Ty::List(el) => {
+                        if *ity.base_type() != Ty::Int && !matches!(ity, Ty::Any) {
+                            self.err(
+                                "E0120",
+                                format!("list index must be Int, found `{ity}`"),
+                                index.span.clone(),
+                            );
+                        }
+                        (**el).clone()
+                    }
+                    Ty::Map(k, v) => {
+                        if let Err(msg) = ity.is_assignable_to(k) {
+                            self.err(
+                                "E0120",
+                                format!("map index key type mismatch: {msg}"),
+                                index.span.clone(),
+                            );
+                        }
+                        (**v).clone()
+                    }
                     Ty::Any => Ty::Any,
                     other => {
                         self.err(
@@ -1008,10 +1070,68 @@ impl<'a> Checker<'a> {
             ExprKind::Match { scrutinee, arms } => {
                 let scrutinee_ty = self.check_expr(scrutinee, env, rule_name, adjs, sites);
                 let mut result_ty: Option<Ty> = None;
+                let mut covered_variants: BTreeSet<String> = BTreeSet::new();
+                let mut has_catchall = false;
                 for arm in arms {
                     let mut arm_env = env.clone();
-                    if let Pattern::Ident(var) = &arm.pattern {
-                        arm_env.insert(var.clone(), scrutinee_ty.clone());
+                    match &arm.pattern {
+                        Pattern::Wildcard => has_catchall = true,
+                        Pattern::Ident(var) => {
+                            has_catchall = true;
+                            arm_env.insert(var.clone(), scrutinee_ty.clone());
+                        }
+                        Pattern::Variant { path, binding } => {
+                            if path.len() == 2
+                                && let Some(einfo) = self.enums.get(&path[0]).cloned()
+                            {
+                                if let Some((_, payload_ty)) =
+                                    einfo.variants.iter().find(|(v, _)| v == &path[1])
+                                {
+                                    covered_variants.insert(path[1].clone());
+                                    match (payload_ty, binding) {
+                                        (Some(pty), Some(bvar)) => {
+                                            if bvar != "_" {
+                                                arm_env.insert(bvar.clone(), pty.clone());
+                                            }
+                                        }
+                                        (Some(pty), None) => {
+                                            self.err(
+                                                "E0125",
+                                                format!(
+                                                    "variant `{}::{}` carries payload `{pty}`; bind it as `{}::{}(x)` or ignore with `{}::{}(_)`",
+                                                    path[0], path[1], path[0], path[1], path[0], path[1]
+                                                ),
+                                                arm.span.clone(),
+                                            );
+                                        }
+                                        (None, Some(_)) => {
+                                            self.err(
+                                                "E0125",
+                                                format!(
+                                                    "unit variant `{}::{}` has no payload to destructure",
+                                                    path[0], path[1]
+                                                ),
+                                                arm.span.clone(),
+                                            );
+                                        }
+                                        (None, None) => {}
+                                    }
+                                } else {
+                                    self.err(
+                                        "E0124",
+                                        format!("enum `{}` has no variant `{}`", path[0], path[1]),
+                                        arm.span.clone(),
+                                    );
+                                }
+                            } else {
+                                self.err(
+                                    "E0124",
+                                    format!("unknown enum variant pattern `{}`", path.join("::")),
+                                    arm.span.clone(),
+                                );
+                            }
+                        }
+                        _ => {}
                     }
                     let bty = self.check_expr(&arm.body, &mut arm_env, rule_name, adjs, sites);
                     if let Some(prev) = &result_ty {
@@ -1027,6 +1147,27 @@ impl<'a> Checker<'a> {
                         }
                     } else {
                         result_ty = Some(bty);
+                    }
+                }
+                if !has_catchall
+                    && let Ty::Enum(ename) = scrutinee_ty.base_type()
+                    && let Some(einfo) = self.enums.get(ename).cloned()
+                {
+                    let missing: Vec<&str> = einfo
+                        .variants
+                        .iter()
+                        .filter(|(v, _)| !covered_variants.contains(v))
+                        .map(|(v, _)| v.as_str())
+                        .collect();
+                    if !missing.is_empty() {
+                        self.err(
+                            "E0126",
+                            format!(
+                                "non-exhaustive `match` on enum `{ename}`: missing variant(s) {}",
+                                missing.join(", ")
+                            ),
+                            expr.span.clone(),
+                        );
                     }
                 }
                 result_ty.unwrap_or(Ty::Unit)
@@ -1240,6 +1381,61 @@ impl<'a> Checker<'a> {
         sites: &mut Vec<DiscretionarySite>,
         span: &Span,
     ) -> Ty {
+        if let ExprKind::Path(segs) = &callee.kind {
+            if segs.len() == 2
+                && let Some(einfo) = self.enums.get(&segs[0]).cloned()
+            {
+                if let Some((_, payload_ty)) = einfo.variants.iter().find(|(v, _)| v == &segs[1]) {
+                    if let Some(expected_ty) = payload_ty {
+                        if args.len() != 1 {
+                            self.err(
+                                "E0141",
+                                format!(
+                                    "enum variant `{}::{}` expects 1 payload argument, found {}",
+                                    segs[0],
+                                    segs[1],
+                                    args.len()
+                                ),
+                                span.clone(),
+                            );
+                            return Ty::Enum(segs[0].clone());
+                        }
+                        let actual_ty = self.check_expr(&args[0], env, rule_name, adjs, sites);
+                        if let Err(msg) = actual_ty.is_assignable_to(expected_ty) {
+                            self.err(
+                                "E0142",
+                                format!("payload argument for `{}::{}`: {msg}", segs[0], segs[1]),
+                                args[0].span.clone(),
+                            );
+                        }
+                        return Ty::Enum(segs[0].clone())
+                            .with_evidence(actual_ty.evidence_standard());
+                    }
+                    self.err(
+                        "E0141",
+                        format!(
+                            "unit enum variant `{}::{}` takes no payload arguments",
+                            segs[0], segs[1]
+                        ),
+                        span.clone(),
+                    );
+                    return Ty::Enum(segs[0].clone());
+                }
+                self.err(
+                    "E0111",
+                    format!("enum `{}` has no variant `{}`", segs[0], segs[1]),
+                    span.clone(),
+                );
+                return Ty::Any;
+            }
+            self.err(
+                "E0143",
+                format!("cannot invoke path `{}`", segs.join("::")),
+                span.clone(),
+            );
+            return Ty::Any;
+        }
+
         let name = match &callee.kind {
             ExprKind::Ident(n) => n.as_str(),
             _ => return Ty::Any,
@@ -1278,6 +1474,115 @@ impl<'a> Checker<'a> {
                     let _ = self.check_expr(a, env, rule_name, adjs, sites);
                 }
                 return Ty::Int;
+            }
+            "get_or" => {
+                if args.len() != 3 {
+                    self.err(
+                        "E0141",
+                        format!(
+                            "`get_or(map, key, default)` expects 3 arguments, found {}",
+                            args.len()
+                        ),
+                        span.clone(),
+                    );
+                    return Ty::Any;
+                }
+                let mty = self.check_expr(&args[0], env, rule_name, adjs, sites);
+                let kty = self.check_expr(&args[1], env, rule_name, adjs, sites);
+                let dty = self.check_expr(&args[2], env, rule_name, adjs, sites);
+                if let Ty::Map(ek, ev) = mty.base_type() {
+                    if let Err(msg) = kty.is_assignable_to(ek) {
+                        self.err(
+                            "E0142",
+                            format!("`get_or` key type mismatch: {msg}"),
+                            args[1].span.clone(),
+                        );
+                    }
+                    if let Err(msg) = dty.is_assignable_to(ev) {
+                        self.err(
+                            "E0142",
+                            format!("`get_or` default value type mismatch: {msg}"),
+                            args[2].span.clone(),
+                        );
+                    }
+                    return (**ev).clone().with_evidence(
+                        mty.evidence_standard()
+                            .min(kty.evidence_standard())
+                            .min(dty.evidence_standard()),
+                    );
+                }
+                return dty;
+            }
+            "contains_key" => {
+                if args.len() != 2 {
+                    self.err(
+                        "E0141",
+                        format!(
+                            "`contains_key(map, key)` expects 2 arguments, found {}",
+                            args.len()
+                        ),
+                        span.clone(),
+                    );
+                    return Ty::Bool;
+                }
+                let mty = self.check_expr(&args[0], env, rule_name, adjs, sites);
+                let kty = self.check_expr(&args[1], env, rule_name, adjs, sites);
+                if let Ty::Map(ek, _) = mty.base_type()
+                    && let Err(msg) = kty.is_assignable_to(ek)
+                {
+                    self.err(
+                        "E0142",
+                        format!("`contains_key` key type mismatch: {msg}"),
+                        args[1].span.clone(),
+                    );
+                }
+                return Ty::Bool
+                    .with_evidence(mty.evidence_standard().min(kty.evidence_standard()));
+            }
+            "insert" => {
+                if args.len() != 3 {
+                    self.err(
+                        "E0141",
+                        format!(
+                            "`insert(map, key, value)` expects 3 arguments, found {}",
+                            args.len()
+                        ),
+                        span.clone(),
+                    );
+                    return Ty::Any;
+                }
+                let mty = self.check_expr(&args[0], env, rule_name, adjs, sites);
+                let kty = self.check_expr(&args[1], env, rule_name, adjs, sites);
+                let vty = self.check_expr(&args[2], env, rule_name, adjs, sites);
+                if let Ty::Map(ek, ev) = mty.base_type() {
+                    if let Err(msg) = kty.is_assignable_to(ek) {
+                        self.err(
+                            "E0142",
+                            format!("`insert` key type mismatch: {msg}"),
+                            args[1].span.clone(),
+                        );
+                    }
+                    if let Err(msg) = vty.is_assignable_to(ev) {
+                        self.err(
+                            "E0142",
+                            format!("`insert` value type mismatch: {msg}"),
+                            args[2].span.clone(),
+                        );
+                    }
+                    return Ty::Map(
+                        Box::new(if matches!(ek.as_ref(), Ty::Any) {
+                            kty
+                        } else {
+                            (**ek).clone()
+                        }),
+                        Box::new(if matches!(ev.as_ref(), Ty::Any) {
+                            vty
+                        } else {
+                            (**ev).clone()
+                        }),
+                    );
+                }
+                return Ty::Map(Box::new(kty), Box::new(vty));
             }
             "evidence" => {
                 // evidence(val, Preponderance)

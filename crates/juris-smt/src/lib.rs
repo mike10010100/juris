@@ -780,4 +780,86 @@ verify "False bilinear inequality MUST NOT be falsely proved and must yield coun
         assert_eq!(rep.results[1].outcome, VerifyOutcome::CounterexampleFound);
         assert!(rep.results[1].counterexample.is_some());
     }
+
+    #[test]
+    fn z3_verifies_tagged_enums_maps_hours_and_bounded_fixpoint_with_counterexamples() {
+        let src = r#"
+enum Fine {
+    None,
+    Cap(Money<USD>),
+}
+
+struct Hop {
+    src: String,
+    dst: String,
+}
+
+pure rule compute_fine(x: Money<USD>, breached: Bool) -> Fine {
+    if breached { Fine::Cap(max($10_000.00, x * 2%)) } else { Fine::None }
+}
+
+pure rule extract_fine(f: Fine) -> Money<USD> {
+    match f {
+        Fine::None => $0.00,
+        Fine::Cap(amt) => amt,
+    }
+}
+
+fixpoint reaches(start: String, target: String, hops: List<Hop>) -> Bool
+  max_iters 4
+{
+    any(hops, |h| h.src == start && (h.dst == target || reaches(h.dst, target, hops)))
+}
+
+verify "Tagged enum payload cap is always >= $10k when breached" {
+    forall x: Money<USD> in $0.00..=$1_000_000.00 {
+        extract_fine(compute_fine(x, true)) >= $10_000.00
+    }
+}
+
+verify "Map insert satisfies get_or and contains_key" {
+    forall m: Map<String, Bool>, k: String {
+        get_or(insert(m, k, true), k, false) && k in insert(m, k, true)
+    }
+}
+
+verify "72 hours equals 3 days in Date and Duration arithmetic" {
+    forall d: Date {
+        d + 72.hours == d + 3.days && 72.hours == 3.days
+    }
+}
+
+verify "2-hop fixpoint reachability proves transit chain" {
+    forall mid: String {
+        reaches("A", "C", [Hop { src: "A", dst: mid }, Hop { src: mid, dst: "C" }])
+    }
+}
+
+verify "False fixpoint claim yields concrete counterexample" {
+    forall dst: String {
+        !reaches("A", dst, [Hop { src: "A", dst: "B" }, Hop { src: "B", dst: "C" }])
+    }
+}
+"#;
+        let prog = check_program(&parse_source(src, "phase6_smt.law").unwrap()).unwrap();
+        let rep = verify_program(&prog);
+        assert_eq!(rep.results[0].outcome, VerifyOutcome::Proved);
+        assert_eq!(rep.results[1].outcome, VerifyOutcome::Proved);
+        assert!(
+            rep.results[1].summary.contains("bounded list verification"),
+            "Map verification must state honest bounded caveat, got: {}",
+            rep.results[1].summary
+        );
+        assert_eq!(rep.results[2].outcome, VerifyOutcome::Proved);
+        assert_eq!(rep.results[3].outcome, VerifyOutcome::Proved);
+        assert!(
+            rep.results[3]
+                .summary
+                .contains("bounded fixpoint unrolling"),
+            "fixpoint verification must state honest bounded unrolling caveat, got: {}",
+            rep.results[3].summary
+        );
+        assert_eq!(rep.results[4].outcome, VerifyOutcome::CounterexampleFound);
+        assert!(rep.results[4].counterexample.is_some());
+    }
 }

@@ -200,6 +200,99 @@ pub(crate) fn constrain_from_json(
             }
             Ok(())
         }
+        (
+            SmtVal::TaggedEnum {
+                enum_name,
+                tag,
+                payloads,
+            },
+            Ty::Enum(_),
+        ) => {
+            let einfo = program
+                .enums
+                .get(enum_name)
+                .ok_or_else(|| format!("unknown enum `{enum_name}`"))?;
+            if let Some(raw) = json.as_str() {
+                let variant = raw.rsplit_once("::").map_or(raw, |(_, v)| v);
+                let idx = einfo
+                    .variants
+                    .iter()
+                    .position(|(v, _)| v == variant)
+                    .ok_or_else(|| format!("unknown variant `{variant}` for `{enum_name}`"))?;
+                emitter
+                    .extra_assertions
+                    .push(format!("(assert (= {tag} {idx}))"));
+                return Ok(());
+            }
+            if let Some(obj) = json.as_object()
+                && obj.len() == 1
+                && let Some((raw_var, payload_json)) = obj.iter().next()
+            {
+                let variant = raw_var
+                    .rsplit_once("::")
+                    .map_or(raw_var.as_str(), |(_, v)| v);
+                let idx = einfo
+                    .variants
+                    .iter()
+                    .position(|(v, _)| v == variant)
+                    .ok_or_else(|| format!("unknown variant `{variant}` for `{enum_name}`"))?;
+                emitter
+                    .extra_assertions
+                    .push(format!("(assert (= {tag} {idx}))"));
+                if let Some(pv) = payloads.get(variant)
+                    && let Some((_, Some(pty))) = einfo.variants.get(idx)
+                {
+                    constrain_from_json(program, emitter, pv, pty, payload_json, unknown_vars)?;
+                }
+                return Ok(());
+            }
+            Err(format!(
+                "expected enum variant string or single-key object for `{enum_name}`"
+            ))
+        }
+        (
+            SmtVal::Map {
+                key_ty,
+                val_ty,
+                entries,
+            },
+            Ty::Map(_, _),
+        ) => {
+            let obj = json
+                .as_object()
+                .ok_or_else(|| "expected JSON object for Map".to_string())?;
+            if obj.len() > entries.len() {
+                return Err(format!(
+                    "JSON map size {} exceeds bounded SMT map capacity {}",
+                    obj.len(),
+                    entries.len()
+                ));
+            }
+            if let Some((first_guard, _, _)) = entries.first()
+                && let Some(len_sym) = first_guard
+                    .strip_prefix("(< 0 ")
+                    .and_then(|s| s.strip_suffix(')'))
+            {
+                emitter
+                    .extra_assertions
+                    .push(format!("(assert (= {len_sym} {}))", obj.len()));
+            }
+            for ((_, k_smt, v_smt), (k_str, v_json)) in entries.iter().zip(obj.iter()) {
+                let k_json = if *key_ty.base_type() == Ty::Int {
+                    serde_json::Value::Number(
+                        k_str
+                            .parse::<i64>()
+                            .map_err(|_| format!("expected Int map key, got `{k_str}`"))?
+                            .into(),
+                    )
+                } else {
+                    serde_json::Value::String(k_str.clone())
+                };
+                constrain_from_json(program, emitter, k_smt, key_ty, &k_json, unknown_vars)?;
+                constrain_from_json(program, emitter, v_smt, val_ty, v_json, unknown_vars)?;
+            }
+            Ok(())
+        }
         (SmtVal::Atom(sym), base) => {
             let smt_lit = json_to_smt_lit(program, json, base)?;
             emitter
@@ -231,6 +324,25 @@ pub(crate) fn collect_atoms(val: &SmtVal, out: &mut Vec<String>) {
                 collect_atoms(v, out);
             }
         }
+        SmtVal::Map { entries, .. } => {
+            if let Some((first_guard, _, _)) = entries.first()
+                && let Some(len_sym) = first_guard
+                    .strip_prefix("(< 0 ")
+                    .and_then(|s| s.strip_suffix(')'))
+            {
+                out.push(len_sym.to_string());
+            }
+            for (_, k, v) in entries {
+                collect_atoms(k, out);
+                collect_atoms(v, out);
+            }
+        }
+        SmtVal::TaggedEnum { tag, payloads, .. } => {
+            out.push(tag.clone());
+            for v in payloads.values() {
+                collect_atoms(v, out);
+            }
+        }
     }
 }
 
@@ -252,6 +364,20 @@ fn json_to_smt_lit(
                 format!("(- {})", -i)
             } else {
                 i.to_string()
+            })
+        }
+        Ty::String | Ty::Party => {
+            let s = json.as_str().ok_or("expected string")?;
+            Ok(format!("\"{}\"", s.replace('"', "\"\"")))
+        }
+        Ty::Date => {
+            let s = json.as_str().ok_or("expected ISO date string")?;
+            let d = juris_core::date::parse_iso_date(s)?;
+            let days = juris_core::date::days_from_civil(d);
+            Ok(if days < 0 {
+                format!("(- {})", -days)
+            } else {
+                days.to_string()
             })
         }
         Ty::Enum(ename) => {
