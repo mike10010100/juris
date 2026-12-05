@@ -104,6 +104,7 @@ pure rule net_income(gross: Money<USD>) -> Money<USD> {
             EvalVal::known(Value::Enum {
                 enum_name: "FilingStatus".to_string(),
                 variant: if married { "MarriedFilingJointly" } else { "Single" }.to_string(),
+                payload: None,
             }),
         );
         fields.insert("used_exclusion_in_last_2yr".to_string(), EvalVal::known(Value::Bool(used_recently)));

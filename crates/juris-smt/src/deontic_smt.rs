@@ -750,6 +750,9 @@ fn emit_duration_days_smt(
     match &expr.kind {
         ExprKind::DurationLit { amount, unit } => {
             let days = match unit {
+                DurationUnit::Hours => {
+                    amount.div_euclid(24) + i128::from(amount.rem_euclid(24) > 0)
+                }
                 DurationUnit::Days => *amount,
                 DurationUnit::Months => amount.saturating_mul(30),
                 DurationUnit::Years => amount.saturating_mul(365),

@@ -1742,6 +1742,23 @@ impl Parser {
                             span: tok.span.merge(&end),
                         })
                     }
+                } else if allow_struct && first == "map" && self.check(&TokenKind::LBrace) {
+                    self.bump(); // '{'
+                    let mut entries = Vec::new();
+                    while !self.check(&TokenKind::RBrace) && !self.check(&TokenKind::Eof) {
+                        let k = self.parse_expr()?;
+                        self.expect(&TokenKind::FatArrow, "'=>'")?;
+                        let v = self.parse_expr()?;
+                        entries.push((k, v));
+                        if !self.eat(&TokenKind::Comma) {
+                            break;
+                        }
+                    }
+                    let close_end = self.expect(&TokenKind::RBrace, "'}'")?.span;
+                    Ok(Expr {
+                        kind: ExprKind::MapLit(entries),
+                        span: tok.span.merge(&close_end),
+                    })
                 } else if allow_struct
                     && first.chars().next().is_some_and(|c| c.is_ascii_uppercase())
                     && self.check(&TokenKind::LBrace)
@@ -1867,7 +1884,17 @@ impl Parser {
                         let (seg, _) = self.expect_ident("variant name")?;
                         segs.push(seg);
                     }
-                    Ok(Pattern::Variant(segs))
+                    let binding = if self.eat(&TokenKind::LParen) {
+                        let (bname, _) = self.expect_ident("payload binding or `_`")?;
+                        self.expect(&TokenKind::RParen, "')'")?;
+                        Some(bname)
+                    } else {
+                        None
+                    };
+                    Ok(Pattern::Variant {
+                        path: segs,
+                        binding,
+                    })
                 } else {
                     Ok(Pattern::Ident(first))
                 }
@@ -2018,6 +2045,10 @@ fn try_numeric_unit(kind: &ExprKind, suffix: &str) -> Option<ExprKind> {
     };
 
     match suffix {
+        "hours" | "hour" => as_int.map(|amount| ExprKind::DurationLit {
+            amount,
+            unit: DurationUnit::Hours,
+        }),
         "days" | "day" => as_int.map(|amount| ExprKind::DurationLit {
             amount,
             unit: DurationUnit::Days,

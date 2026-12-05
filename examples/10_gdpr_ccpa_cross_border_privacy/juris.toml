@@ -1,0 +1,10 @@
+[package]
+name = "gdpr-ccpa-cross-border-privacy"
+version = "1.0.0"
+jurisdiction = "EU-US-CA"
+description = "Cross-border privacy compliance crucible linking EU GDPR (Arts. 6, 9, 33, 44-46, 83), California CCPA/CPRA (Cal. Civ. Code §§ 1798.105, 1798.120, 1798.155), and a SaaS Vendor Data Processing Addendum (DPA)."
+entry = "contracts/vendor_dpa.law.md"
+
+[modules]
+gdpr = "eu/gdpr_articles_6_33_44_83.law.md"
+ccpa = "california/ccpa_cpra_1798.law.md"

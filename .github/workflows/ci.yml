@@ -64,7 +64,8 @@ jobs:
             examples/06_symbolic_deontic_and_lean/escrow_and_rounding.law.md \
             examples/07_flsa_california_overtime \
             examples/08_us_tax_benefit_cliff_stack \
-            examples/09_optimization_and_collections/cap_table_and_dependent_credits.law.md; do
+            examples/09_optimization_and_collections/cap_table_and_dependent_credits.law.md \
+            examples/10_gdpr_ccpa_cross_border_privacy; do
             ./target/release/juris check "$f"
             ./target/release/juris audit "$f"
             ./target/release/juris verify "$f"
@@ -74,7 +75,9 @@ jobs:
           ./target/release/juris verify examples/08_us_tax_benefit_cliff_stack/proposed_cliff_fix
           ./target/release/juris optimize examples/08_us_tax_benefit_cliff_stack/anomaly_hunt/real_us_tax_anomalies.law.md
           ./target/release/juris optimize examples/09_optimization_and_collections/cap_table_and_dependent_credits.law.md
+          ./target/release/juris optimize examples/10_gdpr_ccpa_cross_border_privacy
           ./target/release/juris graph examples/05_federal_state_local_package
+          ./target/release/juris graph examples/10_gdpr_ccpa_cross_border_privacy
           ./target/release/juris diff \
             examples/05_federal_state_local_package \
             examples/05_federal_state_local_package/proposed_bill_sb42 \
@@ -91,6 +94,7 @@ jobs:
           ./target/release/juris test examples/07_flsa_california_overtime
           ./target/release/juris test examples/08_us_tax_benefit_cliff_stack
           ./target/release/juris test examples/09_optimization_and_collections/cap_table_and_dependent_credits.law.md
+          ./target/release/juris test examples/10_gdpr_ccpa_cross_border_privacy
 
       - name: Generate Code Coverage (cargo-llvm-cov)
         run: cargo llvm-cov --all-features --workspace --lcov --output-path lcov.info

@@ -93,12 +93,23 @@ struct ProofShape {
     arith: ArithProofStrategy,
 }
 
-/// Program-wide integer-type context so Lean codegen accurately distinguishes unscaled `Int`
-/// expressions from `10^6`-scaled `ExactNum` quantities.
+/// Program-wide type & fixpoint context for accurate Lean 4 codegen (`Int` vs `ExactNum`,
+/// `Date`/`Duration` day-vs-hour arithmetic, `Map` dispatch, enum payload binders, and fuel recursion).
 #[derive(Debug, Clone)]
 struct LeanEmitCtx {
     int_fields: BTreeSet<String>,
     int_rules: BTreeSet<String>,
+    date_fields: BTreeSet<String>,
+    date_rules: BTreeSet<String>,
+    date_vars: BTreeSet<String>,
+    dur_fields: BTreeSet<String>,
+    dur_rules: BTreeSet<String>,
+    dur_vars: BTreeSet<String>,
+    map_fields: BTreeSet<String>,
+    map_rules: BTreeSet<String>,
+    map_vars: BTreeSet<String>,
+    enum_payloads: BTreeMap<(String, String), Ty>,
+    active_fixpoint: Option<String>,
 }
 
 /// Export a checked `juris` program to a self-contained Lean 4.36+ source module
@@ -315,6 +326,22 @@ theorem jurisSum_filter_add_not {α : Type} (xs : List α) (p : α → Bool) (f 
 grind_pattern jurisSum_filter_add_not => jurisSum (jurisFilter xs p) f
 def jurisPresumed (defaultVal rebuttal : Bool) : Bool :=
   if rebuttal then !defaultVal else defaultVal
+def jurisMapGetOr {α β : Type} [DecidableEq α] (m : List (α × β)) (k : α) (defaultVal : β) : β :=
+  m.foldl (fun acc kv => if kv.1 = k then kv.2 else acc) defaultVal
+def jurisMapContains {α β : Type} [DecidableEq α] (m : List (α × β)) (k : α) : Bool :=
+  m.any (fun kv => decide (kv.1 = k))
+def jurisMapInsert {α β : Type} (m : List (α × β)) (k : α) (v : β) : List (α × β) :=
+  m ++ [(k, v)]
+theorem jurisMapGetOr_insert_self {α β : Type} [DecidableEq α] (m : List (α × β)) (k : α) (v d : β) :
+    jurisMapGetOr (jurisMapInsert m k v) k d = v := by
+  unfold jurisMapGetOr jurisMapInsert
+  simp [List.foldl_append]
+grind_pattern jurisMapGetOr_insert_self => jurisMapGetOr (jurisMapInsert m k v) k d
+theorem jurisMapContains_insert_self {α β : Type} [DecidableEq α] (m : List (α × β)) (k : α) (v : β) :
+    jurisMapContains (jurisMapInsert m k v) k = true := by
+  unfold jurisMapContains jurisMapInsert
+  simp [List.any_append]
+grind_pattern jurisMapContains_insert_self => jurisMapContains (jurisMapInsert m k v) k
 noncomputable def jurisIndex {α : Type} (xs : List α) (i : Int) : α :=
   xs.getD i.toNat jurisUnknown
 
@@ -426,9 +453,67 @@ noncomputable def jurisIndex {α : Type} (xs : List α) (i : Int) : α :=
         .filter(|r| matches!(r.return_type.base_type(), Ty::Int | Ty::Date | Ty::Duration))
         .map(|r| r.name.clone())
         .collect();
+    let date_fields: BTreeSet<String> = program
+        .structs
+        .values()
+        .flat_map(|s| s.fields.iter())
+        .filter(|(_, fty)| *fty.base_type() == Ty::Date)
+        .map(|(fname, _)| fname.clone())
+        .collect();
+    let date_rules: BTreeSet<String> = program
+        .rules
+        .iter()
+        .filter(|r| *r.return_type.base_type() == Ty::Date)
+        .map(|r| r.name.clone())
+        .collect();
+    let dur_fields: BTreeSet<String> = program
+        .structs
+        .values()
+        .flat_map(|s| s.fields.iter())
+        .filter(|(_, fty)| *fty.base_type() == Ty::Duration)
+        .map(|(fname, _)| fname.clone())
+        .collect();
+    let dur_rules: BTreeSet<String> = program
+        .rules
+        .iter()
+        .filter(|r| *r.return_type.base_type() == Ty::Duration)
+        .map(|r| r.name.clone())
+        .collect();
+    let map_fields: BTreeSet<String> = program
+        .structs
+        .values()
+        .flat_map(|s| s.fields.iter())
+        .filter(|(_, fty)| matches!(fty.base_type(), Ty::Map(_, _)))
+        .map(|(fname, _)| fname.clone())
+        .collect();
+    let map_rules: BTreeSet<String> = program
+        .rules
+        .iter()
+        .filter(|r| matches!(r.return_type.base_type(), Ty::Map(_, _)))
+        .map(|r| r.name.clone())
+        .collect();
+    let mut enum_payloads = BTreeMap::new();
+    for einfo in program.enums.values() {
+        for (vname, pty_opt) in &einfo.variants {
+            if let Some(pty) = pty_opt {
+                enum_payloads.insert((einfo.name.clone(), vname.clone()), pty.base_type().clone());
+            }
+        }
+    }
     let lean_ctx = LeanEmitCtx {
         int_fields,
         int_rules,
+        date_fields,
+        date_rules,
+        date_vars: BTreeSet::new(),
+        dur_fields,
+        dur_rules,
+        dur_vars: BTreeSet::new(),
+        map_fields,
+        map_rules,
+        map_vars: BTreeSet::new(),
+        enum_payloads,
+        active_fixpoint: None,
     };
 
     // Emit Rules
@@ -461,6 +546,7 @@ noncomputable def jurisIndex {α : Type} (xs : List α) (i : Int) : α :=
             let _ = write!(out, "theorem {thm_name}");
 
             let mut int_vars = BTreeSet::new();
+            let mut verify_ctx = lean_ctx.clone();
             let mut enum_vars = Vec::new();
             let mut bound_hyps = Vec::new();
             for qv in vars {
@@ -468,6 +554,18 @@ noncomputable def jurisIndex {α : Type} (xs : List α) (i : Int) : α :=
                 let ltype = type_expr_to_lean(&qv.ty);
                 if ltype == "Int" {
                     int_vars.insert(qv.name.clone());
+                }
+                match unwrap_type_expr(&qv.ty) {
+                    TypeExpr::Named(n, _) if n == "Date" => {
+                        verify_ctx.date_vars.insert(qv.name.clone());
+                    }
+                    TypeExpr::Named(n, _) if n == "Duration" => {
+                        verify_ctx.dur_vars.insert(qv.name.clone());
+                    }
+                    TypeExpr::Map(..) => {
+                        verify_ctx.map_vars.insert(qv.name.clone());
+                    }
+                    _ => {}
                 }
                 if let TypeExpr::Named(ename, _) = &qv.ty
                     && program.enums.contains_key(ename)
@@ -488,7 +586,7 @@ noncomputable def jurisIndex {α : Type} (xs : List α) (i : Int) : α :=
                         &mut disc_cursor,
                         false,
                         &int_vars,
-                        &lean_ctx,
+                        &verify_ctx,
                     );
                     let hi = emit_expr_lean(
                         max,
@@ -496,7 +594,7 @@ noncomputable def jurisIndex {α : Type} (xs : List α) (i : Int) : α :=
                         &mut disc_cursor,
                         false,
                         &int_vars,
-                        &lean_ctx,
+                        &verify_ctx,
                     );
                     let op = if *inclusive { "≤" } else { "<" };
                     bound_hyps.push(format!("({lo} ≤ {vname} ∧ {vname} {op} {hi})"));
@@ -510,7 +608,7 @@ noncomputable def jurisIndex {α : Type} (xs : List α) (i : Int) : α :=
                         &mut disc_cursor,
                         true,
                         &int_vars,
-                        &lean_ctx,
+                        &verify_ctx,
                     ));
                 }
             }
@@ -520,7 +618,7 @@ noncomputable def jurisIndex {α : Type} (xs : List α) (i : Int) : α :=
                 &mut disc_cursor,
                 true,
                 &int_vars,
-                &lean_ctx,
+                &verify_ctx,
             );
 
             // Compute transitively referenced non-fixpoint rules and discretionary bound axioms
@@ -775,18 +873,16 @@ fn emit_synthesized_proof(
         "jurisPresumed",
         "ExactNum",
     ];
-    let mut full_targets: Vec<String> = transitive_rules
-        .iter()
-        .map(|r| sanitize_lean_id(r))
-        .collect();
+    let mut full_targets: Vec<String> = Vec::new();
+    let mut nonneg_targets: Vec<String> = Vec::new();
+    for r in transitive_rules {
+        let sid = sanitize_lean_id(r);
+        full_targets.push(sid.clone());
+        nonneg_targets.push(sid);
+    }
     full_targets.extend(linear_builtins.iter().map(|s| (*s).to_string()));
     full_targets.push("jurisMulScaled".to_string());
     full_targets.push("jurisDivScaled".to_string());
-
-    let mut nonneg_targets: Vec<String> = transitive_rules
-        .iter()
-        .map(|r| sanitize_lean_id(r))
-        .collect();
     nonneg_targets.extend(linear_builtins.iter().map(|s| (*s).to_string()));
 
     let mut open_groups = 0usize;
@@ -842,6 +938,7 @@ fn emit_synthesized_proof(
         let mod_joined = modular_targets.join(", ");
         let helpers_joined = helper_lemmas.join(", ");
         let _ = writeln!(out, "{indent}first");
+        let _ = writeln!(out, "{indent}| rfl");
         let _ = writeln!(
             out,
             "{indent}| (dsimp only [{mod_joined}] at *; grind [{helpers_joined}])"
@@ -877,10 +974,15 @@ fn emit_synthesized_proof(
         emit_list_arms(out, &indent, &nonneg_joined);
         let _ = writeln!(
             out,
+            "{indent}| (simp only [{full_joined}, jurisMapGetOr, jurisMapContains, jurisMapInsert, jurisAny, jurisAll, jurisFilter, List.any, List.foldl] at *; first | rfl | grind | (simp_all; omega))"
+        );
+        let _ = writeln!(
+            out,
             "{indent}| (dsimp only [{full_joined}] at *; first | grind | (simp_all; omega) | decide)"
         );
     } else if shape.arith == ArithProofStrategy::BilinearAndNonnegFirst {
         let _ = writeln!(out, "{indent}first");
+        let _ = writeln!(out, "{indent}| rfl");
         let _ = writeln!(out, "{indent}| (dsimp only [{nonneg_joined}] at *; grind)");
         let _ = writeln!(
             out,
@@ -899,8 +1001,13 @@ fn emit_synthesized_proof(
         let _ = writeln!(out, "{indent}| (dsimp only [{full_joined}] at *; decide)");
     } else {
         let _ = writeln!(out, "{indent}first");
+        let _ = writeln!(out, "{indent}| rfl");
         let _ = writeln!(out, "{indent}| (dsimp only [{full_joined}] at *; grind)");
         let _ = writeln!(out, "{indent}| (dsimp only [{nonneg_joined}] at *; grind)");
+        let _ = writeln!(
+            out,
+            "{indent}| (simp only [{full_joined}, jurisMapGetOr, jurisMapContains, jurisMapInsert, jurisAny, jurisAll, jurisFilter, List.any, List.foldl] at *; first | rfl | grind | (simp_all; omega))"
+        );
         emit_list_arms(out, &indent, &nonneg_joined);
         let _ = writeln!(
             out,
@@ -1037,6 +1144,9 @@ fn expr_has_nonlinear_scaled_op(expr: &Expr) -> bool {
                 || arms.iter().any(|a| expr_has_nonlinear_scaled_op(&a.body))
         }
         ExprKind::Block(b) => block_has_nonlinear_scaled_op(b),
+        ExprKind::MapLit(entries) => entries
+            .iter()
+            .any(|(k, v)| expr_has_nonlinear_scaled_op(k) || expr_has_nonlinear_scaled_op(v)),
         ExprKind::Call { args, .. } => args.iter().any(expr_has_nonlinear_scaled_op),
         ExprKind::Unary { expr: inner, .. } => expr_has_nonlinear_scaled_op(inner),
         _ => false,
@@ -1051,8 +1161,11 @@ fn collect_transitive_rules(
     let mut worklist: Vec<String> = direct_calls.iter().cloned().collect();
     while let Some(name) = worklist.pop() {
         if let Some(rule) = rule_map.get(name.as_str()) {
-            if rule.decl.is_fixpoint || !visited.insert(name) {
+            if !visited.insert(name.clone()) {
                 continue;
+            }
+            if rule.decl.is_fixpoint {
+                visited.insert(format!("{name}_fuel"));
             }
             let mut inner_calls = BTreeSet::new();
             collect_block_calls(&rule.decl.body, &mut inner_calls);
@@ -1099,6 +1212,12 @@ fn collect_expr_calls(expr: &Expr, out: &mut BTreeSet<String>) {
         ExprKind::ListLit(elems) => {
             for e in elems {
                 collect_expr_calls(e, out);
+            }
+        }
+        ExprKind::MapLit(entries) => {
+            for (k, v) in entries {
+                collect_expr_calls(k, out);
+                collect_expr_calls(v, out);
             }
         }
         ExprKind::StructLit { fields, .. } => {
@@ -1196,6 +1315,9 @@ fn expr_uses_unknown_or_index(expr: &Expr) -> bool {
             expr_uses_unknown_or_index(callee) || args.iter().any(expr_uses_unknown_or_index)
         }
         ExprKind::ListLit(elems) => elems.iter().any(expr_uses_unknown_or_index),
+        ExprKind::MapLit(entries) => entries
+            .iter()
+            .any(|(k, v)| expr_uses_unknown_or_index(k) || expr_uses_unknown_or_index(v)),
         ExprKind::StructLit { fields, .. } => {
             fields.iter().any(|(_, v)| expr_uses_unknown_or_index(v))
         }
@@ -1262,33 +1384,108 @@ fn emit_rule(
         doc.push_str(" | [RETROACTIVE]");
     }
     let _ = writeln!(out, "/-- {doc} -/");
-    let kw = match (is_noncomputable, rule.decl.is_fixpoint) {
-        (true, true) => "noncomputable partial def",
-        (true, false) => "noncomputable def",
-        (false, true) => "partial def",
-        (false, false) => "def",
-    };
-    let _ = write!(out, "{kw} {}", sanitize_lean_id(&rule.name));
     let mut int_vars = BTreeSet::new();
+    let mut rule_ctx = ctx.clone();
     for (pname, pty) in &rule.param_types {
-        if matches!(pty.base_type(), Ty::Int | Ty::Date | Ty::Duration) {
-            int_vars.insert(pname.clone());
+        match pty.base_type() {
+            Ty::Int => {
+                int_vars.insert(pname.clone());
+            }
+            Ty::Date => {
+                int_vars.insert(pname.clone());
+                rule_ctx.date_vars.insert(pname.clone());
+            }
+            Ty::Duration => {
+                int_vars.insert(pname.clone());
+                rule_ctx.dur_vars.insert(pname.clone());
+            }
+            Ty::Map(_, _) => {
+                rule_ctx.map_vars.insert(pname.clone());
+            }
+            _ => {}
         }
+    }
+    let fn_id = sanitize_lean_id(&rule.name);
+    let ret_lean = ty_to_lean(&rule.return_type);
+
+    if rule.decl.is_fixpoint {
+        let fuel = rule
+            .decl
+            .fixpoint
+            .as_ref()
+            .map_or(4usize, |fp| fp.max_iters.clamp(1, 6));
+        let kw = if is_noncomputable {
+            "noncomputable def"
+        } else {
+            "def"
+        };
+        let _ = write!(out, "{kw} {fn_id}_fuel (fuel : Nat)");
+        for (pname, pty) in &rule.param_types {
+            let _ = write!(out, " ({} : {})", sanitize_lean_id(pname), ty_to_lean(pty));
+        }
+        let _ = writeln!(out, " : {ret_lean} :=");
+        let _ = writeln!(out, "  match fuel with");
+        let _ = writeln!(out, "  | 0 => {}", lean_zero_for_ty(&rule.return_type));
+        let _ = writeln!(out, "  | _fuel' + 1 =>");
+        rule_ctx.active_fixpoint = Some(rule.name.clone());
+        let body_str = emit_block_lean(
+            &rule.decl.body,
+            disc_map,
+            disc_cursor,
+            false,
+            &int_vars,
+            &rule_ctx,
+        );
+        for line in body_str.lines() {
+            let _ = writeln!(out, "    {line}");
+        }
+        let _ = write!(out, "{kw} {fn_id}");
+        let mut pnames = Vec::with_capacity(rule.param_types.len());
+        for (pname, pty) in &rule.param_types {
+            let pid = sanitize_lean_id(pname);
+            let _ = write!(out, " ({pid} : {})", ty_to_lean(pty));
+            pnames.push(pid);
+        }
+        let _ = writeln!(
+            out,
+            " : {ret_lean} :=\n  {fn_id}_fuel {fuel} {}\n",
+            pnames.join(" ")
+        );
+        return;
+    }
+
+    let kw = if is_noncomputable {
+        "noncomputable def"
+    } else {
+        "def"
+    };
+    let _ = write!(out, "{kw} {fn_id}");
+    for (pname, pty) in &rule.param_types {
         let _ = write!(out, " ({} : {})", sanitize_lean_id(pname), ty_to_lean(pty));
     }
-    let _ = writeln!(out, " : {} :=", ty_to_lean(&rule.return_type));
+    let _ = writeln!(out, " : {ret_lean} :=");
     let body_str = emit_block_lean(
         &rule.decl.body,
         disc_map,
         disc_cursor,
         false,
         &int_vars,
-        ctx,
+        &rule_ctx,
     );
     for line in body_str.lines() {
         let _ = writeln!(out, "  {line}");
     }
     out.push('\n');
+}
+
+fn lean_zero_for_ty(ty: &Ty) -> &'static str {
+    match ty.base_type() {
+        Ty::Bool => "false",
+        Ty::String | Ty::Party => "\"\"",
+        Ty::List(_) | Ty::Map(_, _) => "[]",
+        Ty::Unit => "()",
+        _ => "0",
+    }
 }
 
 fn emit_block_lean(
@@ -1332,14 +1529,39 @@ fn emit_stmts_lean(
         } => {
             let v = emit_expr_lean(value, disc_map, disc_cursor, false, int_vars, ctx);
             let mut next_ints = int_vars.clone();
+            let mut next_ctx = ctx.clone();
+            let unwrapped = ty.as_ref().map(unwrap_type_expr);
             if is_unscaled_int_expr(value, int_vars, ctx)
-                || ty.as_ref().is_some_and(
-                    |t| matches!(t, TypeExpr::Named(n, _) if n == "Int" || n == "Date"),
+                || unwrapped.is_some_and(
+                    |t| matches!(t, TypeExpr::Named(n, _) if n == "Int" || n == "Date" || n == "Duration"),
                 )
             {
                 next_ints.insert(name.clone());
             }
-            let cont = emit_stmts_lean(rest, tail, disc_map, disc_cursor, as_prop, &next_ints, ctx);
+            if expr_looks_date_lean(value, ctx)
+                || unwrapped.is_some_and(|t| matches!(t, TypeExpr::Named(n, _) if n == "Date"))
+            {
+                next_ctx.date_vars.insert(name.clone());
+            }
+            if expr_looks_dur_lean(value, ctx)
+                || unwrapped.is_some_and(|t| matches!(t, TypeExpr::Named(n, _) if n == "Duration"))
+            {
+                next_ctx.dur_vars.insert(name.clone());
+            }
+            if expr_looks_map_lean(value, ctx)
+                || unwrapped.is_some_and(|t| matches!(t, TypeExpr::Map(..)))
+            {
+                next_ctx.map_vars.insert(name.clone());
+            }
+            let cont = emit_stmts_lean(
+                rest,
+                tail,
+                disc_map,
+                disc_cursor,
+                as_prop,
+                &next_ints,
+                &next_ctx,
+            );
             format!("let {} := {v}\n{cont}", sanitize_lean_id(name))
         }
         Stmt::Require {
@@ -1484,6 +1706,19 @@ fn emit_expr_lean(
                 .collect();
             format!("[{}]", parts.join(", "))
         }
+        ExprKind::MapLit(entries) => {
+            let parts: Vec<String> = entries
+                .iter()
+                .map(|(k, v)| {
+                    format!(
+                        "(({}), ({}))",
+                        emit_expr_lean(k, disc_map, disc_cursor, false, int_vars, ctx),
+                        emit_expr_lean(v, disc_map, disc_cursor, false, int_vars, ctx)
+                    )
+                })
+                .collect();
+            format!("[{}]", parts.join(", "))
+        }
         ExprKind::StructLit { name, fields } => {
             let parts: Vec<String> = fields
                 .iter()
@@ -1512,7 +1747,11 @@ fn emit_expr_lean(
         ExprKind::Index { target, index } => {
             let t = emit_expr_lean(target, disc_map, disc_cursor, false, int_vars, ctx);
             let i = emit_expr_lean(index, disc_map, disc_cursor, false, int_vars, ctx);
-            let idx_expr = format!("(jurisIndex ({t}) ({i}))");
+            let idx_expr = if expr_looks_map_lean(target, ctx) {
+                format!("(jurisMapGetOr ({t}) ({i}) jurisUnknown)")
+            } else {
+                format!("(jurisIndex ({t}) ({i}))")
+            };
             if as_prop {
                 format!("({idx_expr} = true)")
             } else {
@@ -1547,7 +1786,11 @@ fn emit_expr_lean(
         ExprKind::InList { item, list } => {
             let i = emit_expr_lean(item, disc_map, disc_cursor, false, int_vars, ctx);
             let l = emit_expr_lean(list, disc_map, disc_cursor, false, int_vars, ctx);
-            let b = format!("({l}.contains {i})");
+            let b = if expr_looks_map_lean(list, ctx) {
+                format!("(jurisMapContains ({l}) ({i}))")
+            } else {
+                format!("({l}.contains {i})")
+            };
             if as_prop { format!("({b} = true)") } else { b }
         }
         ExprKind::If {
@@ -1614,23 +1857,31 @@ fn emit_expr_lean(
             {
                 return emit_expr_lean(first, disc_map, disc_cursor, as_prop, int_vars, ctx);
             }
-            let mapped_name = match raw_name {
-                "min" => "jurisMin".to_string(),
-                "max" => "jurisMax".to_string(),
-                "clamp" => "jurisClamp".to_string(),
-                "abs" => "jurisAbs".to_string(),
-                "floor_dollars" => "jurisFloorDollars".to_string(),
-                "ceil_dollars" => "jurisCeilDollars".to_string(),
-                "round_half_up" => "jurisRoundHalfUp".to_string(),
-                "days_between" => "jurisDaysBetween".to_string(),
-                "len" => "jurisLen".to_string(),
-                "sum" => "jurisSum".to_string(),
-                "filter" => "jurisFilter".to_string(),
-                "any" => "jurisAny".to_string(),
-                "all" => "jurisAll".to_string(),
-                "fold" => "jurisFold".to_string(),
-                _ => emit_expr_lean(callee, disc_map, disc_cursor, false, int_vars, ctx),
-            };
+            let mapped_name =
+                if ctx.active_fixpoint.as_deref() == Some(raw_name) && !raw_name.is_empty() {
+                    format!("{}_fuel _fuel'", sanitize_lean_id(raw_name))
+                } else {
+                    match raw_name {
+                        "min" => "jurisMin".to_string(),
+                        "max" => "jurisMax".to_string(),
+                        "clamp" => "jurisClamp".to_string(),
+                        "abs" => "jurisAbs".to_string(),
+                        "floor_dollars" => "jurisFloorDollars".to_string(),
+                        "ceil_dollars" => "jurisCeilDollars".to_string(),
+                        "round_half_up" => "jurisRoundHalfUp".to_string(),
+                        "days_between" => "jurisDaysBetween".to_string(),
+                        "len" => "jurisLen".to_string(),
+                        "sum" => "jurisSum".to_string(),
+                        "filter" => "jurisFilter".to_string(),
+                        "any" => "jurisAny".to_string(),
+                        "all" => "jurisAll".to_string(),
+                        "fold" => "jurisFold".to_string(),
+                        "get_or" => "jurisMapGetOr".to_string(),
+                        "contains_key" => "jurisMapContains".to_string(),
+                        "insert" => "jurisMapInsert".to_string(),
+                        _ => emit_expr_lean(callee, disc_map, disc_cursor, false, int_vars, ctx),
+                    }
+                };
             let a: Vec<String> = args
                 .iter()
                 .map(|x| {
@@ -1652,12 +1903,7 @@ fn emit_expr_lean(
             }
         }
         ExprKind::DurationLit { amount, unit } => {
-            let days = match unit {
-                juris_syntax::ast::DurationUnit::Days => *amount,
-                juris_syntax::ast::DurationUnit::Months => amount.saturating_mul(30),
-                juris_syntax::ast::DurationUnit::Years => amount.saturating_mul(365),
-            };
-            days.to_string()
+            juris_core::date::duration_to_hours(*amount, *unit).to_string()
         }
         ExprKind::UnknownLit => {
             if as_prop {
@@ -1752,7 +1998,16 @@ fn emit_binary_lean(
                 BinaryOp::Sub => "-",
                 _ => "+",
             };
-            format!("({l} {sym} {r})")
+            if expr_looks_date_lean(left, ctx) && expr_looks_dur_lean(right, ctx) {
+                format!("({l} {sym} (({r}) / 24))")
+            } else if op == BinaryOp::Sub
+                && expr_looks_date_lean(left, ctx)
+                && expr_looks_date_lean(right, ctx)
+            {
+                format!("(({l} - {r}) * 24)")
+            } else {
+                format!("({l} {sym} {r})")
+            }
         }
     }
 }
@@ -1768,23 +2023,130 @@ fn emit_match_lean(
     let s = emit_expr_lean(scrutinee, disc_map, disc_cursor, false, int_vars, ctx);
     let mut out = format!("(match {s} with");
     for arm in arms {
+        let mut arm_int_vars = int_vars.clone();
+        let mut arm_ctx = ctx.clone();
         let pat = match &arm.pattern {
             Pattern::Wildcard => "_".to_string(),
             Pattern::Ident(n) => sanitize_lean_id(n),
-            Pattern::Variant(segs) => segs
-                .iter()
-                .map(|x| sanitize_lean_id(x))
-                .collect::<Vec<_>>()
-                .join("."),
+            Pattern::Variant { path, binding } => {
+                let ctor = path
+                    .iter()
+                    .map(|x| sanitize_lean_id(x))
+                    .collect::<Vec<_>>()
+                    .join(".");
+                if let Some(b) = binding {
+                    if b == "_" {
+                        format!("{ctor} _")
+                    } else {
+                        if path.len() == 2
+                            && let Some(pty) =
+                                ctx.enum_payloads.get(&(path[0].clone(), path[1].clone()))
+                        {
+                            match pty {
+                                Ty::Int => {
+                                    arm_int_vars.insert(b.clone());
+                                }
+                                Ty::Date => {
+                                    arm_int_vars.insert(b.clone());
+                                    arm_ctx.date_vars.insert(b.clone());
+                                }
+                                Ty::Duration => {
+                                    arm_int_vars.insert(b.clone());
+                                    arm_ctx.dur_vars.insert(b.clone());
+                                }
+                                Ty::Map(_, _) => {
+                                    arm_ctx.map_vars.insert(b.clone());
+                                }
+                                _ => {}
+                            }
+                        }
+                        format!("{ctor} {}", sanitize_lean_id(b))
+                    }
+                } else {
+                    ctor
+                }
+            }
             Pattern::BoolLit(b) => if *b { "true" } else { "false" }.to_string(),
             Pattern::IntLit(i) => i.to_string(),
             Pattern::StringLit(st) => format!("\"{st}\""),
         };
-        let body = emit_expr_lean(&arm.body, disc_map, disc_cursor, false, int_vars, ctx);
+        let body = emit_expr_lean(
+            &arm.body,
+            disc_map,
+            disc_cursor,
+            false,
+            &arm_int_vars,
+            &arm_ctx,
+        );
         let _ = write!(out, " | {pat} => {body}");
     }
     out.push(')');
     out
+}
+
+fn unwrap_type_expr(te: &TypeExpr) -> &TypeExpr {
+    match te {
+        TypeExpr::Bounded { inner, .. }
+        | TypeExpr::Proven { inner, .. }
+        | TypeExpr::Presumed { inner, .. } => unwrap_type_expr(inner),
+        other => other,
+    }
+}
+
+fn expr_looks_date_lean(expr: &Expr, ctx: &LeanEmitCtx) -> bool {
+    match &expr.kind {
+        ExprKind::DateLit(_) => true,
+        ExprKind::Ident(n) => ctx.date_vars.contains(n),
+        ExprKind::FieldAccess { field, .. } => ctx.date_fields.contains(field),
+        ExprKind::Call { callee, .. } => matches!(
+            &callee.kind,
+            ExprKind::Ident(n) if ctx.date_rules.contains(n)
+        ),
+        ExprKind::Binary {
+            op: BinaryOp::Add | BinaryOp::Sub,
+            left,
+            right,
+        } => expr_looks_date_lean(left, ctx) && expr_looks_dur_lean(right, ctx),
+        _ => false,
+    }
+}
+
+fn expr_looks_dur_lean(expr: &Expr, ctx: &LeanEmitCtx) -> bool {
+    match &expr.kind {
+        ExprKind::DurationLit { .. } => true,
+        ExprKind::Ident(n) => ctx.dur_vars.contains(n),
+        ExprKind::FieldAccess { field, .. } => ctx.dur_fields.contains(field),
+        ExprKind::Call { callee, .. } => matches!(
+            &callee.kind,
+            ExprKind::Ident(n) if ctx.dur_rules.contains(n)
+        ),
+        ExprKind::Unary {
+            op: UnaryOp::Neg,
+            expr: inner,
+        } => expr_looks_dur_lean(inner, ctx),
+        ExprKind::Binary {
+            op: BinaryOp::Add | BinaryOp::Sub,
+            left,
+            right,
+        } => {
+            (expr_looks_dur_lean(left, ctx) && expr_looks_dur_lean(right, ctx))
+                || (expr_looks_date_lean(left, ctx) && expr_looks_date_lean(right, ctx))
+        }
+        _ => false,
+    }
+}
+
+fn expr_looks_map_lean(expr: &Expr, ctx: &LeanEmitCtx) -> bool {
+    match &expr.kind {
+        ExprKind::MapLit(_) => true,
+        ExprKind::Ident(n) => ctx.map_vars.contains(n),
+        ExprKind::FieldAccess { field, .. } => ctx.map_fields.contains(field),
+        ExprKind::Call { callee, .. } => matches!(
+            &callee.kind,
+            ExprKind::Ident(n) if n == "insert" || ctx.map_rules.contains(n)
+        ),
+        _ => false,
+    }
 }
 
 fn ty_to_lean(ty: &Ty) -> String {
@@ -1795,6 +2157,7 @@ fn ty_to_lean(ty: &Ty) -> String {
         Ty::Unit => "Unit".to_string(),
         Ty::Struct(s) | Ty::Enum(s) => sanitize_lean_id(s),
         Ty::List(inner) => format!("List ({})", ty_to_lean(inner)),
+        Ty::Map(k, v) => format!("List (({}) × ({}))", ty_to_lean(k), ty_to_lean(v)),
         // Evidentiary wrappers erase to their carrier type in pure Lean computational defs
         Ty::Proven(inner, _) | Ty::Presumed { inner, .. } | Ty::Bounded { inner, .. } => {
             ty_to_lean(inner)
@@ -1816,7 +2179,12 @@ fn type_expr_to_lean(te: &TypeExpr) -> String {
         | TypeExpr::Proven { inner, .. }
         | TypeExpr::Presumed { inner, .. } => type_expr_to_lean(inner),
         TypeExpr::List(inner, _) => format!("List ({})", type_expr_to_lean(inner)),
-        _ => "ExactNum".to_string(),
+        TypeExpr::Map(k, v, _) => format!(
+            "List (({}) × ({}))",
+            type_expr_to_lean(k),
+            type_expr_to_lean(v)
+        ),
+        TypeExpr::Money { .. } => "ExactNum".to_string(),
     }
 }
 
@@ -2112,6 +2480,78 @@ verify "Unbounded fold equals sum" {
             assert!(
                 report.verified,
                 "Lean 4 Phase 5 verification failed: errors={:?}",
+                report.errors
+            );
+            assert_eq!(report.sorry_count, 0);
+        }
+    }
+
+    #[test]
+    fn lean4_verifies_tagged_enums_maps_hours_and_total_fuel_fixpoints() {
+        let src = r#"
+enum Fine {
+    None,
+    Cap(Money<USD>),
+}
+
+struct Hop {
+    src: String,
+    dst: String,
+}
+
+pure rule compute_fine(x: Money<USD>, breached: Bool) -> Fine {
+    if breached { Fine::Cap(max($10_000.00, x * 2%)) } else { Fine::None }
+}
+
+pure rule extract_fine(f: Fine) -> Money<USD> {
+    match f {
+        Fine::None => $0.00,
+        Fine::Cap(amt) => amt,
+    }
+}
+
+fixpoint reaches(start: String, target: String, hops: List<Hop>) -> Bool
+  max_iters 4
+{
+    any(hops, |h| h.src == start && (h.dst == target || reaches(h.dst, target, hops)))
+}
+
+verify "Tagged enum payload cap is always >= $10k when breached" {
+    forall x: Money<USD> in $0.00..=$1_000_000.00 {
+        extract_fine(compute_fine(x, true)) >= $10_000.00
+    }
+}
+
+verify "Unbounded Map insert satisfies get_or and contains_key" {
+    forall m: Map<String, Bool>, k: String {
+        get_or(insert(m, k, true), k, false) && k in insert(m, k, true)
+    }
+}
+
+verify "72 hours equals 3 days in Date arithmetic" {
+    forall d: Date {
+        d + 72.hours == d + 3.days && 72.hours == 3.days
+    }
+}
+
+verify "Total fuel-bounded fixpoint proves 2-hop reachability" {
+    forall mid: String {
+        reaches("A", "C", [Hop { src: "A", dst: mid }, Hop { src: mid, dst: "C" }])
+    }
+}
+"#;
+        let prog = parse_source(src, "phase6_lean.law").unwrap();
+        let checked = check_program(&prog).unwrap();
+        let lean = export_lean4(&checked);
+        assert!(lean.contains("def reaches_fuel (fuel : Nat)"));
+        assert!(!lean.contains("partial def"));
+        assert!(!lean.contains("sorry"));
+
+        let report = verify_lean4(&lean);
+        if report.lean_available {
+            assert!(
+                report.verified,
+                "Lean 4 Phase 6 verification failed: errors={:?}",
                 report.errors
             );
             assert_eq!(report.sorry_count, 0);

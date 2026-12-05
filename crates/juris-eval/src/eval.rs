@@ -2,7 +2,7 @@ use crate::oracle::{OracleMap, validate_ruling_bounds};
 use crate::trace::{ProofTrace, TraceKind};
 use crate::value::{AdjudicationRequest, EvalVal, Value};
 use juris_core::bitemporal::resolve_rule_family;
-use juris_core::date::{add_duration, days_between, default_today};
+use juris_core::date::{add_duration, days_between, default_today, duration_to_hours};
 use juris_core::decimal::ExactDecimal;
 use juris_core::ir::{CheckedProgram, CheckedRule};
 use juris_core::types::Ty;
@@ -569,6 +569,7 @@ impl<'a> Evaluator<'a> {
                     Ok(EvalVal::known(Value::Enum {
                         enum_name: segs[0].clone(),
                         variant: segs[1].clone(),
+                        payload: None,
                     }))
                 } else {
                     Err(EvalError::Runtime(format!(
@@ -583,6 +584,29 @@ impl<'a> Evaluator<'a> {
                     out.push(self.eval_expr(e, env)?);
                 }
                 Ok(EvalVal::known(Value::List(out)))
+            }
+            ExprKind::MapLit(entries) => {
+                let mut out: Vec<(Value, EvalVal)> = Vec::with_capacity(entries.len());
+                for (ke, ve) in entries {
+                    let kv = self.eval_expr(ke, env)?;
+                    let vv = self.eval_expr(ve, env)?;
+                    match kv {
+                        EvalVal::NeedsAdjudication(r) => return Ok(EvalVal::NeedsAdjudication(r)),
+                        EvalVal::Unknown { missing_facts } => {
+                            return Ok(EvalVal::Unknown { missing_facts });
+                        }
+                        EvalVal::Known { value: k, .. } => {
+                            if let Some((_, existing)) =
+                                out.iter_mut().find(|(ek, _)| values_equal(ek, &k))
+                            {
+                                *existing = vv;
+                            } else {
+                                out.push((k, vv));
+                            }
+                        }
+                    }
+                }
+                Ok(EvalVal::known(Value::Map(out)))
             }
             ExprKind::StructLit { name, fields } => {
                 let mut map = BTreeMap::new();
@@ -656,6 +680,21 @@ impl<'a> Evaluator<'a> {
                             EvalError::Runtime(format!("list index {i} out of bounds"))
                         })
                     }
+                    (
+                        EvalVal::Known {
+                            value: Value::Map(entries),
+                            evidence: map_ev,
+                        },
+                        EvalVal::Known {
+                            value: key,
+                            evidence: key_ev,
+                        },
+                    ) => entries
+                        .iter()
+                        .rev()
+                        .find(|(ek, _)| values_equal(ek, &key))
+                        .map(|(_, v)| weaken_evidence(v.clone(), map_ev.min(key_ev)))
+                        .ok_or_else(|| EvalError::Runtime(format!("key {key} not found in map"))),
                     (EvalVal::Unknown { missing_facts }, _)
                     | (_, EvalVal::Unknown { missing_facts }) => {
                         Ok(EvalVal::Unknown { missing_facts })
@@ -696,6 +735,15 @@ impl<'a> Evaluator<'a> {
                         (UnaryOp::Neg, Value::Physical { amount, unit }) => {
                             Ok(EvalVal::known_with_evidence(
                                 Value::Physical {
+                                    amount: -amount,
+                                    unit,
+                                },
+                                evidence,
+                            ))
+                        }
+                        (UnaryOp::Neg, Value::Duration { amount, unit }) => {
+                            Ok(EvalVal::known_with_evidence(
+                                Value::Duration {
                                     amount: -amount,
                                     unit,
                                 },
@@ -755,6 +803,22 @@ impl<'a> Evaluator<'a> {
                                 missing_facts: unknown_deps,
                             })
                         }
+                    }
+                    (
+                        EvalVal::Known {
+                            value: needle,
+                            evidence: ev_n,
+                        },
+                        EvalVal::Known {
+                            value: Value::Map(entries),
+                            evidence: ev_m,
+                        },
+                    ) => {
+                        let found = entries.iter().any(|(k, _)| values_equal(k, &needle));
+                        Ok(EvalVal::known_with_evidence(
+                            Value::Bool(found),
+                            ev_n.min(ev_m),
+                        ))
                     }
                     (a, b) => Err(EvalError::Runtime(format!("cannot evaluate `{a} in {b}`"))),
                 }
@@ -1127,6 +1191,38 @@ impl<'a> Evaluator<'a> {
         args: &[Expr],
         env: &mut BTreeMap<String, EvalVal>,
     ) -> Result<EvalVal, EvalError> {
+        if let ExprKind::Path(segs) = &callee.kind
+            && segs.len() == 2
+        {
+            if args.len() != 1 {
+                return Err(EvalError::Runtime(format!(
+                    "enum constructor `{}::{}` expects 1 payload argument, found {}",
+                    segs[0],
+                    segs[1],
+                    args.len()
+                )));
+            }
+            let payload_val = self.eval_expr(&args[0], env)?;
+            return match payload_val {
+                EvalVal::NeedsAdjudication(req) => Ok(EvalVal::NeedsAdjudication(req)),
+                EvalVal::Unknown { missing_facts } => Ok(EvalVal::Unknown { missing_facts }),
+                known @ EvalVal::Known { .. } => {
+                    let ev = match &known {
+                        EvalVal::Known { evidence, .. } => *evidence,
+                        _ => EvidenceStandard::Stipulated,
+                    };
+                    Ok(EvalVal::known_with_evidence(
+                        Value::Enum {
+                            enum_name: segs[0].clone(),
+                            variant: segs[1].clone(),
+                            payload: Some(Box::new(known)),
+                        },
+                        ev,
+                    ))
+                }
+            };
+        }
+
         let name = match &callee.kind {
             ExprKind::Ident(n) => n.as_str(),
             _ => {
@@ -1408,6 +1504,13 @@ impl<'a> Evaluator<'a> {
                         *evidence,
                     )),
                     Some(EvalVal::Known {
+                        value: Value::Map(entries),
+                        evidence,
+                    }) => Ok(EvalVal::known_with_evidence(
+                        Value::Int(entries.len() as i128),
+                        *evidence,
+                    )),
+                    Some(EvalVal::Known {
                         value: Value::String(s),
                         evidence,
                     }) => Ok(EvalVal::known_with_evidence(
@@ -1417,9 +1520,119 @@ impl<'a> Evaluator<'a> {
                     Some(EvalVal::Unknown { missing_facts }) => Ok(EvalVal::Unknown {
                         missing_facts: missing_facts.clone(),
                     }),
+                    Some(EvalVal::NeedsAdjudication(r)) => {
+                        Ok(EvalVal::NeedsAdjudication(r.clone()))
+                    }
                     _ => Err(EvalError::Runtime(
-                        "len expects a List or String".to_string(),
+                        "len expects a List, Map, or String".to_string(),
                     )),
+                };
+            }
+            "get_or" => {
+                if eval_args.len() != 3 {
+                    return Err(EvalError::Runtime("get_or expects 3 arguments".to_string()));
+                }
+                return match (&eval_args[0], &eval_args[1]) {
+                    (EvalVal::NeedsAdjudication(r), _) | (_, EvalVal::NeedsAdjudication(r)) => {
+                        Ok(EvalVal::NeedsAdjudication(r.clone()))
+                    }
+                    (EvalVal::Unknown { missing_facts }, _)
+                    | (_, EvalVal::Unknown { missing_facts }) => Ok(EvalVal::Unknown {
+                        missing_facts: missing_facts.clone(),
+                    }),
+                    (
+                        EvalVal::Known {
+                            value: Value::Map(entries),
+                            evidence: e1,
+                        },
+                        EvalVal::Known {
+                            value: key,
+                            evidence: e2,
+                        },
+                    ) => {
+                        if let Some((_, found)) =
+                            entries.iter().rev().find(|(k, _)| values_equal(k, key))
+                        {
+                            Ok(weaken_evidence(found.clone(), (*e1).min(*e2)))
+                        } else {
+                            Ok(weaken_evidence(eval_args[2].clone(), (*e1).min(*e2)))
+                        }
+                    }
+                    (other, _) => Err(EvalError::Runtime(format!(
+                        "get_or first arg must be a Map, got {other}"
+                    ))),
+                };
+            }
+            "contains_key" => {
+                if eval_args.len() != 2 {
+                    return Err(EvalError::Runtime(
+                        "contains_key expects 2 arguments".to_string(),
+                    ));
+                }
+                return match (&eval_args[0], &eval_args[1]) {
+                    (EvalVal::NeedsAdjudication(r), _) | (_, EvalVal::NeedsAdjudication(r)) => {
+                        Ok(EvalVal::NeedsAdjudication(r.clone()))
+                    }
+                    (EvalVal::Unknown { missing_facts }, _)
+                    | (_, EvalVal::Unknown { missing_facts }) => Ok(EvalVal::Unknown {
+                        missing_facts: missing_facts.clone(),
+                    }),
+                    (
+                        EvalVal::Known {
+                            value: Value::Map(entries),
+                            evidence: e1,
+                        },
+                        EvalVal::Known {
+                            value: key,
+                            evidence: e2,
+                        },
+                    ) => Ok(EvalVal::known_with_evidence(
+                        Value::Bool(entries.iter().any(|(k, _)| values_equal(k, key))),
+                        (*e1).min(*e2),
+                    )),
+                    (other, _) => Err(EvalError::Runtime(format!(
+                        "contains_key first arg must be a Map, got {other}"
+                    ))),
+                };
+            }
+            "insert" => {
+                if eval_args.len() != 3 {
+                    return Err(EvalError::Runtime("insert expects 3 arguments".to_string()));
+                }
+                return match (&eval_args[0], &eval_args[1]) {
+                    (EvalVal::NeedsAdjudication(r), _) | (_, EvalVal::NeedsAdjudication(r)) => {
+                        Ok(EvalVal::NeedsAdjudication(r.clone()))
+                    }
+                    (EvalVal::Unknown { missing_facts }, _)
+                    | (_, EvalVal::Unknown { missing_facts }) => Ok(EvalVal::Unknown {
+                        missing_facts: missing_facts.clone(),
+                    }),
+                    (
+                        EvalVal::Known {
+                            value: Value::Map(entries),
+                            evidence: e1,
+                        },
+                        EvalVal::Known {
+                            value: key,
+                            evidence: e2,
+                        },
+                    ) => {
+                        let mut next = entries.clone();
+                        let val = eval_args[2].clone();
+                        if let Some((_, slot)) = next.iter_mut().find(|(k, _)| values_equal(k, key))
+                        {
+                            *slot = val;
+                        } else {
+                            next.push((key.clone(), val));
+                        }
+                        Ok(EvalVal::known_with_evidence(
+                            Value::Map(next),
+                            (*e1).min(*e2),
+                        ))
+                    }
+                    (other, _) => Err(EvalError::Runtime(format!(
+                        "insert first arg must be a Map, got {other}"
+                    ))),
                 };
             }
             "assert" => match eval_args.first() {
@@ -1641,9 +1854,23 @@ fn pattern_matches(
             env.insert(name.clone(), EvalVal::known_with_evidence(val.clone(), ev));
             true
         }
-        Pattern::Variant(segs) => {
-            if let Value::Enum { enum_name, variant } = val {
-                segs.len() == 2 && segs[0] == *enum_name && segs[1] == *variant
+        Pattern::Variant { path, binding } => {
+            if let Value::Enum {
+                enum_name,
+                variant,
+                payload,
+            } = val
+            {
+                if path.len() == 2 && path[0] == *enum_name && path[1] == *variant {
+                    if let (Some(bvar), Some(p)) = (binding, payload)
+                        && bvar != "_"
+                    {
+                        env.insert(bvar.clone(), weaken_evidence((**p).clone(), ev));
+                    }
+                    true
+                } else {
+                    false
+                }
             } else {
                 false
             }
@@ -1663,6 +1890,54 @@ fn values_equal(a: &Value, b: &Value) -> bool {
             ExactDecimal::from_int(*i) == *d
         }
         (Value::Party(p), Value::String(s)) | (Value::String(s), Value::Party(p)) => p == s,
+        (
+            Value::Duration {
+                amount: a1,
+                unit: u1,
+            },
+            Value::Duration {
+                amount: a2,
+                unit: u2,
+            },
+        ) => duration_to_hours(*a1, *u1) == duration_to_hours(*a2, *u2),
+        (
+            Value::Enum {
+                enum_name: e1,
+                variant: v1,
+                payload: p1,
+            },
+            Value::Enum {
+                enum_name: e2,
+                variant: v2,
+                payload: p2,
+            },
+        ) => {
+            e1 == e2
+                && v1 == v2
+                && match (p1.as_deref(), p2.as_deref()) {
+                    (None, None) => true,
+                    (
+                        Some(EvalVal::Known { value: x, .. }),
+                        Some(EvalVal::Known { value: y, .. }),
+                    ) => values_equal(x, y),
+                    (x, y) => x == y,
+                }
+        }
+        (Value::Map(m1), Value::Map(m2)) => {
+            m1.len() == m2.len()
+                && m1.iter().all(|(k1, v1)| {
+                    m2.iter().any(|(k2, v2)| {
+                        values_equal(k1, k2)
+                            && match (v1, v2) {
+                                (
+                                    EvalVal::Known { value: x, .. },
+                                    EvalVal::Known { value: y, .. },
+                                ) => values_equal(x, y),
+                                _ => v1 == v2,
+                            }
+                    })
+                })
+        }
         _ => false,
     }
 }
@@ -1674,6 +1949,18 @@ fn apply_binary_values(op: BinaryOp, a: Value, b: Value) -> Result<Value, EvalEr
         BinaryOp::Lt | BinaryOp::Le | BinaryOp::Gt | BinaryOp::Ge => {
             let ord = if let (Value::Date(d1), Value::Date(d2)) = (&a, &b) {
                 d1.cmp(d2)
+            } else if let (
+                Value::Duration {
+                    amount: a1,
+                    unit: u1,
+                },
+                Value::Duration {
+                    amount: a2,
+                    unit: u2,
+                },
+            ) = (&a, &b)
+            {
+                duration_to_hours(*a1, *u1).cmp(&duration_to_hours(*a2, *u2))
             } else {
                 let da = a
                     .as_numeric_decimal()
@@ -1729,6 +2016,28 @@ fn apply_binary_values(op: BinaryOp, a: Value, b: Value) -> Result<Value, EvalEr
                 let delta = i64::try_from(amount).unwrap_or(i64::MAX);
                 Ok(Value::Date(add_duration(d, delta, unit)))
             }
+            (
+                Value::Duration {
+                    amount: a1,
+                    unit: u1,
+                },
+                Value::Duration {
+                    amount: a2,
+                    unit: u2,
+                },
+            ) => {
+                if u1 == u2 {
+                    Ok(Value::Duration {
+                        amount: a1.saturating_add(a2),
+                        unit: u1,
+                    })
+                } else {
+                    Ok(Value::Duration {
+                        amount: duration_to_hours(a1, u1).saturating_add(duration_to_hours(a2, u2)),
+                        unit: DurationUnit::Hours,
+                    })
+                }
+            }
             (x, y) => Err(EvalError::Runtime(format!("cannot add {x} and {y}"))),
         },
         BinaryOp::Sub => match (a, b) {
@@ -1771,6 +2080,28 @@ fn apply_binary_values(op: BinaryOp, a: Value, b: Value) -> Result<Value, EvalEr
                 amount: i128::from(days_between(d2, d1)),
                 unit: DurationUnit::Days,
             }),
+            (
+                Value::Duration {
+                    amount: a1,
+                    unit: u1,
+                },
+                Value::Duration {
+                    amount: a2,
+                    unit: u2,
+                },
+            ) => {
+                if u1 == u2 {
+                    Ok(Value::Duration {
+                        amount: a1.saturating_sub(a2),
+                        unit: u1,
+                    })
+                } else {
+                    Ok(Value::Duration {
+                        amount: duration_to_hours(a1, u1).saturating_sub(duration_to_hours(a2, u2)),
+                        unit: DurationUnit::Hours,
+                    })
+                }
+            }
             (x, y) => Err(EvalError::Runtime(format!("cannot subtract {y} from {x}"))),
         },
         BinaryOp::Mul => match (a, b) {

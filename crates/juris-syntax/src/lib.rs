@@ -369,4 +369,81 @@ optimize "Min fee" {
             other => panic!("expected Optimize, got {other:?}"),
         }
     }
+
+    #[test]
+    fn parses_tagged_enum_payloads_map_literals_and_hours_durations() {
+        let src = r#"
+enum Verdict {
+    Clear,
+    Fine(Money<USD>),
+    Blocked(String),
+}
+
+pure rule inspect(v: Verdict, d: Date) -> Money<USD> {
+    let map = 1;
+    let reg = map { "EU" => true, "UK" => true };
+    let empty = map {};
+    let deadline = d + 72.hours;
+    let short = 1.hour;
+    match v {
+        Verdict::Clear => $0.00,
+        Verdict::Fine(amt) => amt,
+        Verdict::Blocked(_) => $100.00,
+    }
+}
+"#;
+        let prog = parse_source(src, "phase6_syntax.law").expect("should parse Phase 6 constructs");
+        assert_eq!(prog.items.len(), 2);
+        match &prog.items[0] {
+            Item::Enum(e) => {
+                assert_eq!(e.variants.len(), 3);
+                assert!(e.variants[0].payload.is_none());
+                assert!(e.variants[1].payload.is_some());
+                assert!(e.variants[2].payload.is_some());
+            }
+            other => panic!("expected Enum, got {other:?}"),
+        }
+        match &prog.items[1] {
+            Item::Rule(r) => {
+                assert_eq!(r.body.stmts.len(), 5);
+                if let Stmt::Let { value, .. } = &r.body.stmts[1] {
+                    assert!(matches!(&value.kind, ExprKind::MapLit(entries) if entries.len() == 2));
+                } else {
+                    panic!("expected MapLit let stmt");
+                }
+                if let Stmt::Let { value, .. } = &r.body.stmts[4] {
+                    assert!(matches!(
+                        &value.kind,
+                        ExprKind::DurationLit {
+                            amount: 1,
+                            unit: DurationUnit::Hours
+                        }
+                    ));
+                } else {
+                    panic!("expected DurationLit::Hours");
+                }
+                if let Some(Expr {
+                    kind: ExprKind::Match { arms, .. },
+                    ..
+                }) = r.body.tail.as_deref()
+                {
+                    assert!(matches!(
+                        &arms[0].pattern,
+                        Pattern::Variant { binding: None, .. }
+                    ));
+                    assert!(matches!(
+                        &arms[1].pattern,
+                        Pattern::Variant { binding: Some(b), .. } if b == "amt"
+                    ));
+                    assert!(matches!(
+                        &arms[2].pattern,
+                        Pattern::Variant { binding: Some(b), .. } if b == "_"
+                    ));
+                } else {
+                    panic!("expected match tail");
+                }
+            }
+            other => panic!("expected Rule, got {other:?}"),
+        }
+    }
 }

@@ -82,8 +82,8 @@ If adding async runtimes, network servers, or concurrent evaluators (e.g., LSP o
 | **`juris-syntax`** | `crates/juris-syntax` | Lexer, `.law.md` literate Markdown extractor (with span & heading-citation mapping), recursive-descent/Pratt parser, AST |
 | **`juris-core`** | `crates/juris-core` | Unified Core IR, `juris.toml` manifests & multi-file `import` graph loader/alias linker, `StatuteGraph` (text/Mermaid/DOT), exact 6-decimal `ExactDecimal`, Gregorian calendar math, evidentiary lattice & `discretionary` effect checker, cross-file `authority` / `non_derogable` supremacy, bitemporal resolution, `cargo-geiger`-style `audit` |
 | **`juris-eval`** | `crates/juris-eval` | Kleene 3-valued interpreter (`Unknown` + minimal missing facts), `safe_harbor` bypasses, bounded `OracleMap`, Jacobi bounded monotonic `fixpoint` engine, citation proof traces, event-driven `deontic` timeline simulator |
-| **`juris-smt`** | `crates/juris-smt` | SMT-LIB2 emitter (path-sensitive discretionary triggers, bitemporal snapshots, bounded symbolic `List<T>` combinators, rounding/date/presumption lowering, sound bilinear monotonicity decomposition), `z3`/`cvc5`/`uv` batch solver & `Optimize`/`nlsat` bisection bridge, K-step symbolic deontic SMT model checker (`deontic_smt`), universal `verify` runner, *ex post facto* / conflict checks, `abduce` what-if solver, `juris optimize` worst-case statutory optimizer, and `juris diff` legislative bill impact analyzer |
-| **`juris-lean`** | `crates/juris-lean` | Zero-`sorry` Lean 4.36+ exporter & kernel verifier (`verify_lean4`) emitting inductive evidentiary types, topologically ordered structs, explicit `discretionary` axioms, `noncomputable def`s, bilinear monotonicity & unbounded `List` induction prelude lemmas, and automatically synthesized tactic proofs (`grind`/`omega`/`decide`) |
+| **`juris-smt`** | `crates/juris-smt` | SMT-LIB2 emitter (path-sensitive discretionary triggers, bitemporal snapshots, bounded symbolic `List<T>` & `Map<K, V>`, tagged enum payloads, canonical-hours `Date`/`Duration`, bounded-unrolled `fixpoint` rules with honest caveats, rounding/presumption lowering, sound bilinear monotonicity decomposition), `z3`/`cvc5`/`uv` batch solver & `Optimize`/`nlsat` bisection bridge, K-step symbolic deontic SMT model checker (`deontic_smt`), universal `verify` runner, *ex post facto* / conflict checks, `abduce` what-if solver, `juris optimize` worst-case statutory optimizer, and `juris diff` legislative bill impact analyzer |
+| **`juris-lean`** | `crates/juris-lean` | Zero-`sorry` Lean 4.36+ exporter & kernel verifier (`verify_lean4`) emitting inductive tagged-enum & evidentiary types, topologically ordered structs, explicit `discretionary` axioms, `noncomputable def`s, total fuel-bounded `fixpoint` definitions, bilinear monotonicity & unbounded `List`/`Map` prelude lemmas, and automatically synthesized tactic proofs (`grind`/`omega`/`decide`) |
 | **`juris-mcp`** | `crates/juris-mcp` | Stdio JSON-RPC 2.0 MCP server exposing 10 deterministic legal tools (including `juris_graph`, `juris_diff`, `juris_optimize`, and kernel-verified `juris_export_lean`) to AI agents |
 | **`juris-cli`** | `crates/juris-cli` | `juris` binary (`check`, `audit`, `graph`, `diff`, `optimize`, `eval`, `verify`, `abduce`, `simulate`, `test`, `export --verify`, `mcp`) |
 
@@ -97,6 +97,7 @@ If adding async runtimes, network servers, or concurrent evaluators (e.g., LSP o
 7. `examples/07_flsa_california_overtime/` — Authentic multi-file Federal FLSA (29 U.S.C. §§ 206, 207, 213) vs California Labor Code §§ 510, 515 & 1182.12 (daily/double-time/7th-day/anti-pyramiding overtime dominance, unfactored bilinear weekly-pay dominance, and DOL discretionary boundary; 9/9 Z3 + zero-`sorry` Lean 4.36 verified).
 8. `examples/08_us_tax_benefit_cliff_stack/` — Authentic 5-file US IRC Tax & Benefit Cliff Stack (26 U.S.C. §§ 1, 24, 32, 36B & 63, IRS Rev. Proc. 2024-40 / 2025-25 & bitemporal OBBBA P.L. 119-21), automated Z3 statutory anomaly hunting & exact worst-case `juris optimize` extrema (`anomaly_hunt/real_us_tax_anomalies.law.md`), and smooth-phaseout cliff-elimination legislative diff (`proposed_cliff_fix/`).
 9. `examples/09_optimization_and_collections/cap_table_and_dependent_credits.law.md` — Venture liquidation preference waterfall (`List<PrefTranche>`) & multi-dependent IRC § 24 credit (`List<Dependent>`) verifying `sum`/`filter`/`len`/`any`/`all`/`fold` in Z3 (7/7), solving exact worst-case wipeout & phaseout thresholds via `juris optimize` (3/3), and certifying unbounded list induction proofs in Lean 4.36 (0 `sorry`s).
+10. `examples/10_gdpr_ccpa_cross_border_privacy/` — 3-module cross-border privacy crucible linking EU GDPR (Arts. 6, 9, 33, 44–46, 83), California CCPA/CPRA (Cal. Civ. Code §§ 1798.105, 1798.120, 1798.155), and a SaaS Vendor DPA (`vendor_dpa.law.md`) exercising tagged enum payloads & exhaustive destructuring (`GdprFine`, `TransferVerdict`, `CcpaPenalty`), `Map<String, Bool>` adequacy & opt-out registries, `72.hours` / `48.hours` `Date`/`Duration` arithmetic, `Proven` consent burdens, Art. 6(1)(f) `discretionary` legitimate-interest balancing, transitive sub-processor onward-transfer `fixpoint` verification (Z3 bounded unrolling + Lean 4.36 total fuel recursion, 0 `sorry`s), K-step symbolic `deontic_consistent`, and `juris optimize` (2/2 exact worst-case regulatory exposure maxima).
 
 ---
 
@@ -145,7 +146,8 @@ for f in \
   examples/06_symbolic_deontic_and_lean/escrow_and_rounding.law.md \
   examples/07_flsa_california_overtime \
   examples/08_us_tax_benefit_cliff_stack \
-  examples/09_optimization_and_collections/cap_table_and_dependent_credits.law.md; do
+  examples/09_optimization_and_collections/cap_table_and_dependent_credits.law.md \
+  examples/10_gdpr_ccpa_cross_border_privacy; do
   ./target/release/juris check "$f"
   ./target/release/juris audit "$f"
   ./target/release/juris verify "$f"
@@ -153,6 +155,7 @@ for f in \
 done
 ./target/release/juris optimize examples/08_us_tax_benefit_cliff_stack/anomaly_hunt/real_us_tax_anomalies.law.md
 ./target/release/juris optimize examples/09_optimization_and_collections/cap_table_and_dependent_credits.law.md
+./target/release/juris optimize examples/10_gdpr_ccpa_cross_border_privacy
 ./target/release/juris graph examples/05_federal_state_local_package
 ./target/release/juris diff \
   examples/05_federal_state_local_package \

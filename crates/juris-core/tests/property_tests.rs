@@ -2,8 +2,8 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, missing_docs)]
 
 use juris_core::date::{
-    add_duration, civil_from_days, days_between, days_from_civil, days_in_month, is_leap_year,
-    parse_iso_date,
+    add_duration, civil_from_days, days_between, days_from_civil, days_in_month, duration_to_hours,
+    is_leap_year, parse_iso_date,
 };
 use juris_core::decimal::ExactDecimal;
 use juris_core::types::Ty;
@@ -152,6 +152,60 @@ fn date_leap_years_months_years_and_iso_validation() {
             year: 2025,
             month: 2,
             day: 28
+        }
+    );
+
+    // Canonical whole-hours duration conversion & Hours arithmetic
+    assert_eq!(duration_to_hours(72, DurationUnit::Hours), 72);
+    assert_eq!(duration_to_hours(3, DurationUnit::Days), 72);
+    assert_eq!(duration_to_hours(2, DurationUnit::Months), 1_440);
+    assert_eq!(duration_to_hours(2, DurationUnit::Years), 17_520);
+    assert_eq!(
+        add_duration(
+            DateValue {
+                year: 2026,
+                month: 6,
+                day: 1
+            },
+            72,
+            DurationUnit::Hours
+        ),
+        DateValue {
+            year: 2026,
+            month: 6,
+            day: 4
+        }
+    );
+    assert_eq!(
+        add_duration(
+            DateValue {
+                year: 2026,
+                month: 6,
+                day: 1
+            },
+            25,
+            DurationUnit::Hours
+        ),
+        DateValue {
+            year: 2026,
+            month: 6,
+            day: 2
+        }
+    );
+    assert_eq!(
+        add_duration(
+            DateValue {
+                year: 2026,
+                month: 6,
+                day: 4
+            },
+            -48,
+            DurationUnit::Hours
+        ),
+        DateValue {
+            year: 2026,
+            month: 6,
+            day: 2
         }
     );
 

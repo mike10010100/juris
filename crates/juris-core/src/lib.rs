@@ -409,4 +409,77 @@ optimize "Non-bool guard invalid" {
             .expect_err("non-Bool optimize guard must fail with E0504");
         assert!(errs2.iter().any(|e| e.code == "E0504"));
     }
+
+    #[test]
+    fn type_checks_tagged_enums_exhaustiveness_maps_and_hours_durations() {
+        let ok_src = r#"
+enum Fine {
+    None,
+    Assessed(Money<USD>),
+}
+
+pure rule check_all(m: Map<String, Bool>, d: Date, x: Money<USD>) -> Money<USD> {
+    let f = if get_or(m, "EU", false) && "EU" in m {
+        Fine::None
+    } else {
+        Fine::Assessed(x)
+    };
+    let m2 = insert(m, "JP", true);
+    let _flag = contains_key(m2, "JP");
+    let _dl = d + 72.hours;
+    let _same = 72.hours == 3.days;
+    match f {
+        Fine::None => $0.00,
+        Fine::Assessed(amt) => amt,
+    }
+}
+"#;
+        check_program(&parse_source(ok_src, "phase6_ok.law").unwrap())
+            .expect("valid Phase 6 program must typecheck");
+
+        // Non-exhaustive enum match -> E0126
+        let non_exhaustive = r"
+enum Fine { None, Assessed(Money<USD>) }
+pure rule bad(f: Fine) -> Money<USD> {
+    match f {
+        Fine::Assessed(amt) => amt,
+    }
+}
+";
+        let errs = check_program(&parse_source(non_exhaustive, "ne.law").unwrap())
+            .expect_err("non-exhaustive match must fail with E0126");
+        assert!(errs.iter().any(|e| e.code == "E0126"), "got: {errs:?}");
+
+        // Missing payload on construction -> E0142
+        let missing_payload = r"
+enum Fine { None, Assessed(Money<USD>) }
+pure rule bad() -> Fine { Fine::Assessed }
+";
+        let errs2 = check_program(&parse_source(missing_payload, "mp.law").unwrap())
+            .expect_err("missing payload on tagged variant must fail with E0142");
+        assert!(errs2.iter().any(|e| e.code == "E0142"), "got: {errs2:?}");
+
+        // Payload binding on unit variant -> E0125
+        let bad_bind = r"
+enum Fine { None, Assessed(Money<USD>) }
+pure rule bad(f: Fine) -> Money<USD> {
+    match f {
+        Fine::None(x) => $0.00,
+        Fine::Assessed(amt) => amt,
+    }
+}
+";
+        let errs3 = check_program(&parse_source(bad_bind, "bb.law").unwrap())
+            .expect_err("binding payload on unit variant must fail with E0125");
+        assert!(errs3.iter().any(|e| e.code == "E0125"), "got: {errs3:?}");
+
+        // Payload arg passed to unit variant -> E0141
+        let extra_payload = r"
+enum Fine { None, Assessed(Money<USD>) }
+pure rule bad() -> Fine { Fine::None($10.00) }
+";
+        let errs4 = check_program(&parse_source(extra_payload, "ep.law").unwrap())
+            .expect_err("payload arg on unit variant must fail with E0141");
+        assert!(errs4.iter().any(|e| e.code == "E0141"), "got: {errs4:?}");
+    }
 }

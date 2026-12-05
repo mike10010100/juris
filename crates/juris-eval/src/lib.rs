@@ -575,4 +575,93 @@ test "assert_pure after assert_needs_adjudication stays isolated" {
         assert_eq!(reps.len(), 1);
         assert!(reps[0].passed, "expected pass, got: {:?}", reps[0]);
     }
+
+    #[test]
+    fn evaluates_tagged_enums_maps_hours_and_json_roundtrip() {
+        let src = r#"
+enum Fine {
+    None,
+    Assessed(Money<USD>),
+}
+
+pure rule fine_amount(f: Fine) -> Money<USD> {
+    match f {
+        Fine::None => $0.00,
+        Fine::Assessed(amt) => amt,
+    }
+}
+
+pure rule lookup_flag(m: Map<String, Bool>, k: String) -> Bool {
+    get_or(m, k, false)
+}
+
+test "Tagged enums, maps, and hours duration arithmetic" {
+    assert_eq(72.hours, 3.days);
+    assert_eq(2026-06-01 + 72.hours, 2026-06-04);
+    assert_eq(2026-06-04 - 2026-06-01, 72.hours);
+
+    let m = map { "EU" => true, "US" => false };
+    assert_eq(len(m), 2);
+    assert("EU" in m);
+    assert(contains_key(m, "US"));
+    assert_eq(m["EU"], true);
+    assert_eq(get_or(m, "JP", false), false);
+    let m2 = insert(m, "US", true);
+    assert_eq(get_or(m2, "US", false), true);
+    assert_eq(len(m2), 2);
+
+    let f = Fine::Assessed($12_500.00);
+    assert_eq(f, Fine::Assessed($12_500.00));
+    assert_eq(fine_amount(f), $12_500.00);
+    assert_eq(fine_amount(Fine::None), $0.00);
+}
+"#;
+        let prog = parse_source(src, "phase6_eval.law").unwrap();
+        let checked = check_program(&prog).unwrap();
+        let reps = run_tests(&checked);
+        assert_eq!(reps.len(), 1);
+        assert!(reps[0].passed, "expected pass, got: {:?}", reps[0]);
+
+        // JSON decoding for tagged enum payload + Map
+        let enum_val = Value::from_json_with_program(
+            &checked,
+            &serde_json::json!({"Assessed": "$4200.00"}),
+            &juris_core::types::Ty::Enum("Fine".to_string()),
+            "f",
+        )
+        .unwrap();
+        let out = eval_rule(
+            &checked,
+            "fine_amount",
+            vec![enum_val],
+            EvalOptions::default(),
+        )
+        .unwrap();
+        assert_eq!(
+            out.result,
+            EvalVal::known(Value::Money {
+                currency: "USD".to_string(),
+                amount: ExactDecimal::parse("4200.00").unwrap(),
+            })
+        );
+
+        let map_val = Value::from_json_with_program(
+            &checked,
+            &serde_json::json!({"EU": true, "XX": false}),
+            &juris_core::types::Ty::Map(
+                Box::new(juris_core::types::Ty::String),
+                Box::new(juris_core::types::Ty::Bool),
+            ),
+            "m",
+        )
+        .unwrap();
+        let out2 = eval_rule(
+            &checked,
+            "lookup_flag",
+            vec![map_val, EvalVal::known(Value::String("EU".to_string()))],
+            EvalOptions::default(),
+        )
+        .unwrap();
+        assert_eq!(out2.result, EvalVal::known(Value::Bool(true)));
+    }
 }
