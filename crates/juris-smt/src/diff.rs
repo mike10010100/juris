@@ -1,9 +1,10 @@
-use crate::emitter::{SmtEmitter, SmtVal, ty_to_smt_sort};
+use crate::emitter::{SmtEmitter, SmtVal, smt_val_eq, ty_to_smt_sort};
 use crate::solver::{SmtStatus, detect_solver, run_smt2_batch};
 use crate::verify::{VerifyOutcome, verify_program};
 use juris_core::audit_program;
 use juris_core::bitemporal::resolve_rule_family;
-use juris_core::ir::{CheckedProgram, CheckedRule};
+use juris_core::ir::{CheckedProgram, CheckedRule, PrecedentStatus};
+use juris_core::precedent::{find_appellate_split_candidates, find_zombie_precedents};
 use juris_core::types::Ty;
 use juris_syntax::ast::DateValue;
 use serde::{Deserialize, Serialize};
@@ -212,6 +213,41 @@ pub struct RuleDiffResult {
     pub smt2_script: Option<String>,
 }
 
+/// Judicial precedent, zombie-citation, and appellate circuit-split delta between `before` and `after`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct PrecedentDelta {
+    /// Judicial `holding` declarations added in `after`.
+    pub added_holdings: Vec<String>,
+    /// Judicial `holding` declarations removed from `before`.
+    pub removed_holdings: Vec<String>,
+    /// Holdings newly overruled in `after`.
+    pub newly_overruled: Vec<String>,
+    /// Holdings newly abrogated by statute in `after`.
+    pub newly_abrogated: Vec<String>,
+    /// Transitive zombie-precedent citations (`L012`) newly introduced in `after`.
+    pub newly_introduced_zombies: Vec<String>,
+    /// Transitive zombie-precedent citations resolved in `after`.
+    pub resolved_zombies: Vec<String>,
+    /// Live appellate circuit splits newly opened in `after`.
+    pub new_circuit_splits: Vec<String>,
+    /// Live appellate circuit splits resolved or harmonized in `after`.
+    pub resolved_circuit_splits: Vec<String>,
+}
+
+impl PrecedentDelta {
+    /// Return `true` if there are no precedent, zombie, or circuit-split changes.
+    pub const fn is_empty(&self) -> bool {
+        self.added_holdings.is_empty()
+            && self.removed_holdings.is_empty()
+            && self.newly_overruled.is_empty()
+            && self.newly_abrogated.is_empty()
+            && self.newly_introduced_zombies.is_empty()
+            && self.resolved_zombies.is_empty()
+            && self.new_circuit_splits.is_empty()
+            && self.resolved_circuit_splits.is_empty()
+    }
+}
+
 /// Complete legislative bill impact analysis report produced by [`diff_programs`].
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LegislativeDiffReport {
@@ -229,6 +265,9 @@ pub struct LegislativeDiffReport {
     pub verify_delta: VerifyDelta,
     /// Per-rule Z3 semantic equivalence and impact results.
     pub rule_diffs: Vec<RuleDiffResult>,
+    /// Judicial precedent, zombie-citation, and circuit-split changes.
+    #[serde(default)]
+    pub precedent_delta: PrecedentDelta,
 }
 
 impl LegislativeDiffReport {
@@ -428,6 +467,36 @@ impl LegislativeDiffReport {
                 }
             }
         }
+
+        // 5. Judicial Precedent & Circuit-Split Delta
+        let pd = &self.precedent_delta;
+        if !pd.is_empty() {
+            out.push_str("\n5. Judicial Precedent & Circuit-Split Delta:\n");
+            if !pd.added_holdings.is_empty() {
+                let _ = writeln!(out, "  + Holdings: {}", pd.added_holdings.join(", "));
+            }
+            if !pd.removed_holdings.is_empty() {
+                let _ = writeln!(out, "  - Holdings: {}", pd.removed_holdings.join(", "));
+            }
+            for ov in &pd.newly_overruled {
+                let _ = writeln!(out, "  - [NEWLY OVERRULED] {ov}");
+            }
+            for ab in &pd.newly_abrogated {
+                let _ = writeln!(out, "  - [NEWLY ABROGATED] {ab}");
+            }
+            for z in &pd.newly_introduced_zombies {
+                let _ = writeln!(out, "  - [NEW ZOMBIE PRECEDENT] {z}");
+            }
+            for z in &pd.resolved_zombies {
+                let _ = writeln!(out, "  + [RESOLVED ZOMBIE PRECEDENT] {z}");
+            }
+            for sp in &pd.new_circuit_splits {
+                let _ = writeln!(out, "  - [NEW CIRCUIT SPLIT] {sp}");
+            }
+            for sp in &pd.resolved_circuit_splits {
+                let _ = writeln!(out, "  + [RESOLVED CIRCUIT SPLIT] {sp}");
+            }
+        }
         out
     }
 }
@@ -462,6 +531,7 @@ pub fn diff_programs(
 
     let engine = detect_solver().to_string();
     let rule_diffs = compute_semantic_rule_diffs(before, after, opts);
+    let precedent_delta = compute_precedent_delta(before, after);
 
     LegislativeDiffReport {
         before_label,
@@ -471,7 +541,256 @@ pub fn diff_programs(
         audit_delta,
         verify_delta,
         rule_diffs,
+        precedent_delta,
     }
+}
+
+fn compute_precedent_delta(before: &CheckedProgram, after: &CheckedProgram) -> PrecedentDelta {
+    let b_holdings: BTreeSet<&str> = before.holdings.iter().map(|h| h.name.as_str()).collect();
+    let a_holdings: BTreeSet<&str> = after.holdings.iter().map(|h| h.name.as_str()).collect();
+
+    let added_holdings: Vec<String> = a_holdings
+        .difference(&b_holdings)
+        .map(|s| (*s).to_string())
+        .collect();
+    let removed_holdings: Vec<String> = b_holdings
+        .difference(&a_holdings)
+        .map(|s| (*s).to_string())
+        .collect();
+
+    let b_statuses: BTreeMap<&str, &PrecedentStatus> = before
+        .holdings
+        .iter()
+        .map(|h| (h.name.as_str(), &h.status))
+        .collect();
+    let a_statuses: BTreeMap<&str, &PrecedentStatus> = after
+        .holdings
+        .iter()
+        .map(|h| (h.name.as_str(), &h.status))
+        .collect();
+
+    let mut newly_overruled = Vec::new();
+    let mut newly_abrogated = Vec::new();
+    for (name, status) in &a_statuses {
+        let prev = b_statuses.get(name).copied();
+        match status {
+            PrecedentStatus::Overruled { .. } => {
+                if !matches!(prev, Some(PrecedentStatus::Overruled { .. })) {
+                    newly_overruled.push(format!("{name} ({status})"));
+                }
+            }
+            PrecedentStatus::AbrogatedByStatute { .. } => {
+                if !matches!(prev, Some(PrecedentStatus::AbrogatedByStatute { .. })) {
+                    newly_abrogated.push(format!("{name} ({status})"));
+                }
+            }
+            PrecedentStatus::GoodLaw => {}
+        }
+    }
+
+    let b_zombies: BTreeMap<(String, String), String> = find_zombie_precedents(before)
+        .into_iter()
+        .map(|z| {
+            let key = (z.dependent_name.clone(), z.dead_holding.clone());
+            let label = format!(
+                "{} `{}` -> `{}` ({})",
+                z.dependent_kind, z.dependent_name, z.dead_holding, z.dead_status
+            );
+            (key, label)
+        })
+        .collect();
+    let a_zombies: BTreeMap<(String, String), String> = find_zombie_precedents(after)
+        .into_iter()
+        .map(|z| {
+            let key = (z.dependent_name.clone(), z.dead_holding.clone());
+            let label = format!(
+                "{} `{}` -> `{}` ({})",
+                z.dependent_kind, z.dependent_name, z.dead_holding, z.dead_status
+            );
+            (key, label)
+        })
+        .collect();
+
+    let newly_introduced_zombies: Vec<String> = a_zombies
+        .iter()
+        .filter(|(k, _)| !b_zombies.contains_key(*k))
+        .map(|(_, v)| v.clone())
+        .collect();
+    let resolved_zombies: Vec<String> = b_zombies
+        .iter()
+        .filter(|(k, _)| !a_zombies.contains_key(*k))
+        .map(|(_, v)| v.clone())
+        .collect();
+
+    let b_splits = active_circuit_splits(before);
+    let a_splits = active_circuit_splits(after);
+
+    let new_circuit_splits: Vec<String> = a_splits
+        .iter()
+        .filter(|(k, _)| !b_splits.contains_key(*k))
+        .map(|(_, v)| v.clone())
+        .collect();
+    let resolved_circuit_splits: Vec<String> = b_splits
+        .iter()
+        .filter(|(k, _)| !a_splits.contains_key(*k))
+        .map(|(_, v)| v.clone())
+        .collect();
+
+    PrecedentDelta {
+        added_holdings,
+        removed_holdings,
+        newly_overruled,
+        newly_abrogated,
+        newly_introduced_zombies,
+        resolved_zombies,
+        new_circuit_splits,
+        resolved_circuit_splits,
+    }
+}
+
+fn active_circuit_splits(program: &CheckedProgram) -> BTreeMap<(String, String, String), String> {
+    let candidates = find_appellate_split_candidates(program, None);
+    let mut active = BTreeMap::new();
+    let mut smt_checks = Vec::new();
+
+    for cand in candidates {
+        let (c_lo, c_hi) = if cand.circuit_a <= cand.circuit_b {
+            (cand.circuit_a.clone(), cand.circuit_b.clone())
+        } else {
+            (cand.circuit_b.clone(), cand.circuit_a.clone())
+        };
+        let key = (cand.target.clone(), c_lo, c_hi);
+
+        let (Some(first_h), Some(second_h)) = (
+            program.find_holding(&cand.holding_a),
+            program.find_holding(&cand.holding_b),
+        ) else {
+            continue;
+        };
+
+        let same_sig = first_h.decl.body.is_some()
+            && second_h.decl.body.is_some()
+            && first_h.param_types.len() == second_h.param_types.len()
+            && first_h
+                .param_types
+                .iter()
+                .zip(second_h.param_types.iter())
+                .all(|((_, ta), (_, tb))| ta.base_type() == tb.base_type())
+            && first_h.return_type.as_ref().map(Ty::base_type)
+                == second_h.return_type.as_ref().map(Ty::base_type);
+
+        if !same_sig {
+            active.insert(
+                key,
+                format!(
+                    "{} (`{}`) vs {} (`{}`) on `{}` [doctrinal]",
+                    cand.circuit_a, cand.holding_a, cand.circuit_b, cand.holding_b, cand.target
+                ),
+            );
+            continue;
+        }
+
+        let mut emitter = SmtEmitter::new(program);
+        let mut shared_vals = Vec::with_capacity(first_h.param_types.len());
+        let mut lowered = true;
+        for (pname, pty) in &first_h.param_types {
+            if let Ok(v) = emitter.declare_var(pname, pty) {
+                shared_vals.push((pname.clone(), v));
+            } else {
+                lowered = false;
+                break;
+            }
+        }
+        if !lowered {
+            active.insert(
+                key,
+                format!(
+                    "{} (`{}`) vs {} (`{}`) on `{}` [unlowered]",
+                    cand.circuit_a, cand.holding_a, cand.circuit_b, cand.holding_b, cand.target
+                ),
+            );
+            continue;
+        }
+
+        let pair_eq = emitter
+            .inline_holding_with_vals(first_h, shared_vals.clone())
+            .and_then(|va| {
+                emitter
+                    .inline_holding_with_vals(second_h, shared_vals)
+                    .and_then(|vb| smt_val_eq(program, &va, &vb))
+            });
+
+        match pair_eq {
+            Ok(eq_formula) => {
+                let script = emitter.build_script(&format!("(not {eq_formula})"));
+                let tracked: Vec<String> = emitter
+                    .tracked_vars
+                    .iter()
+                    .map(|(n, _)| n.clone())
+                    .collect();
+                smt_checks.push((key, cand, script, tracked));
+            }
+            Err(_) => {
+                active.insert(
+                    key,
+                    format!(
+                        "{} (`{}`) vs {} (`{}`) on `{}` [unlowered]",
+                        cand.circuit_a, cand.holding_a, cand.circuit_b, cand.holding_b, cand.target
+                    ),
+                );
+            }
+        }
+    }
+
+    if !smt_checks.is_empty() {
+        let queries: Vec<(String, Vec<String>)> = smt_checks
+            .iter()
+            .map(|(_, _, script, tracked)| (script.clone(), tracked.clone()))
+            .collect();
+        let runs = run_smt2_batch(&queries);
+        for ((key, cand, _, _), run) in smt_checks.into_iter().zip(runs) {
+            match run.status {
+                SmtStatus::Sat(model) => {
+                    let witness = if model.is_empty() {
+                        String::new()
+                    } else {
+                        let pairs: Vec<String> =
+                            model.iter().map(|(k, v)| format!("{k}={v}")).collect();
+                        format!(" (witness: {})", pairs.join(", "))
+                    };
+                    active.insert(
+                        key,
+                        format!(
+                            "{} (`{}`) vs {} (`{}`) on `{}` [Z3-proved split]{witness}",
+                            cand.circuit_a,
+                            cand.holding_a,
+                            cand.circuit_b,
+                            cand.holding_b,
+                            cand.target
+                        ),
+                    );
+                }
+                SmtStatus::Unknown(_) => {
+                    active.insert(
+                        key,
+                        format!(
+                            "{} (`{}`) vs {} (`{}`) on `{}` [inconclusive]",
+                            cand.circuit_a,
+                            cand.holding_a,
+                            cand.circuit_b,
+                            cand.holding_b,
+                            cand.target
+                        ),
+                    );
+                }
+                SmtStatus::Unsat => {
+                    // Proved semantically harmonized across all valid inputs — not an active split.
+                }
+            }
+        }
+    }
+
+    active
 }
 
 fn format_snapshot_label(

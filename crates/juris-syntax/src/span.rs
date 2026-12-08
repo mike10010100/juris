@@ -16,6 +16,26 @@ pub struct Span {
     pub col: usize,
 }
 
+/// Secondary source location attached to a multi-span diagnostic (e.g., pointing to a governing
+/// `non_derogable` statutory floor, an original type definition, or an overruling court holding).
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct RelatedSpan {
+    /// Explanation of why this secondary source location is relevant.
+    pub label: String,
+    /// Exact source span of the related declaration or clause.
+    pub span: Span,
+}
+
+impl RelatedSpan {
+    /// Construct a new [`RelatedSpan`].
+    pub fn new(label: impl Into<String>, span: Span) -> Self {
+        Self {
+            label: label.into(),
+            span,
+        }
+    }
+}
+
 impl Span {
     /// Construct a new [`Span`] with exact file, byte offsets, and 1-based line/column.
     pub fn new(file: impl Into<String>, start: usize, end: usize, line: usize, col: usize) -> Self {
@@ -52,8 +72,23 @@ impl Span {
 
     /// Render a Rust-compiler-style source snippet pointing at this span.
     pub fn render_snippet(&self, source: &str, message: &str) -> String {
+        self.render_labeled_snippet("error", '^', source, message)
+    }
+
+    /// Render a secondary cross-file diagnostic note snippet pointing at this span.
+    pub fn render_note_snippet(&self, source: &str, label: &str) -> String {
+        self.render_labeled_snippet("note", '-', source, label)
+    }
+
+    fn render_labeled_snippet(
+        &self,
+        level: &str,
+        underline: char,
+        source: &str,
+        message: &str,
+    ) -> String {
         let mut out = format!(
-            "error: {message}\n  --> {}:{}:{}\n",
+            "{level}: {message}\n  --> {}:{}:{}\n",
             self.file, self.line, self.col
         );
         if self.line == 0 {
@@ -74,7 +109,7 @@ impl Span {
                 out,
                 "{pad} | {}{}",
                 " ".repeat(caret_offset),
-                "^".repeat(width)
+                underline.to_string().repeat(width)
             );
         }
         out

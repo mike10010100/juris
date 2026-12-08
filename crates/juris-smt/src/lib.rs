@@ -66,8 +66,8 @@ pub use deontic_smt::{
 };
 pub use diff::{
     AuditDelta, DiffOptions, DiffWitness, DirectionalImpact, DiscretionaryExposureDelta,
-    LegislativeDiffReport, RuleDiffResult, SemanticDiffStatus, StructuralDelta, VerifyDelta,
-    VerifyRegression, diff_programs,
+    LegislativeDiffReport, PrecedentDelta, RuleDiffResult, SemanticDiffStatus, StructuralDelta,
+    VerifyDelta, VerifyRegression, diff_programs,
 };
 pub use explain::{AdjudicationSummary, ChallengePath, ExplainReport, explain_rule};
 pub use hunt::{HuntFinding, HuntFindingKind, HuntOptions, HuntReport, HuntSeverity, hunt_program};
@@ -1164,5 +1164,99 @@ verify "Harmonized circuits" { no_circuit_split on "IRC §162(a)" }
         let crep = verify_program(&cprog);
         assert!(crep.all_passed(), "expected all passed, got: {crep:?}");
         assert_eq!(crep.proved, 2);
+    }
+
+    #[test]
+    fn z3_verifies_list_and_map_indexing_including_filtered_lists() {
+        let src = r#"
+pure rule first_qualifying(xs: List<Int>) -> Int {
+    let qualifying = filter(xs, |x| x >= 10);
+    if len(qualifying) > 0 { qualifying[0] } else { 0 }
+}
+
+pure rule bracket_code(tier: String) -> Int {
+    let rates = map { "low" => 10, "mid" => 20, "high" => 35 };
+    if contains_key(rates, tier) { rates[tier] } else { 0 }
+}
+
+verify "Filtered first element is always 0 or >= 10" {
+    forall xs: List<Int>
+    where len(xs) <= 3 {
+        first_qualifying(xs) == 0 || first_qualifying(xs) >= 10
+    }
+}
+
+verify "Map literal Int indexing never exceeds 35" {
+    forall tier: String {
+        bracket_code(tier) >= 0 && bracket_code(tier) <= 35
+    }
+}
+
+verify "False claim on map indexing is refuted" {
+    forall tier: String {
+        bracket_code(tier) <= 20
+    }
+}
+"#;
+        let prog = check_program(&parse_source(src, "indexing.law").unwrap()).unwrap();
+        let rep = verify_program(&prog);
+        assert_eq!(rep.results.len(), 3);
+        assert_eq!(
+            rep.results[0].outcome,
+            VerifyOutcome::Proved,
+            "filtered list indexing failed: {:?}",
+            rep.results[0]
+        );
+        assert_eq!(
+            rep.results[1].outcome,
+            VerifyOutcome::Proved,
+            "map literal indexing failed: {:?}",
+            rep.results[1]
+        );
+        assert_eq!(
+            rep.results[2].outcome,
+            VerifyOutcome::CounterexampleFound,
+            "expected counterexample for tier=\"high\": {:?}",
+            rep.results[2]
+        );
+    }
+
+    #[test]
+    fn precedent_aware_diff_detects_overrules_zombies_and_circuit_splits() {
+        let before_src = r#"
+holding chevron court SupremeCourt decided 1984-06-25;
+holding old_reg_holding court Trial(SDNY) decided 2020-01-01 follows chevron;
+holding ca2_clean court Appellate(CA2) decided 2023-01-01 interprets "IRC §162" (x: Int) -> Bool { x >= 10 }
+holding ca9_clean court Appellate(CA9) decided 2023-02-01 interprets "IRC §162" (x: Int) -> Bool { x >= 10 }
+"#;
+        let after_src = r#"
+holding chevron court SupremeCourt decided 1984-06-25;
+holding loper_bright court SupremeCourt decided 2024-06-28 overrules chevron;
+holding old_reg_holding court Trial(SDNY) decided 2020-01-01 follows chevron;
+holding ca2_clean court Appellate(CA2) decided 2023-01-01 interprets "IRC §162" (x: Int) -> Bool { x >= 10 }
+holding ca9_clean court Appellate(CA9) decided 2024-09-01 interprets "IRC §162" (x: Int) -> Bool { x >= 25 }
+"#;
+        let before = check_program(&parse_source(before_src, "before.law").unwrap()).unwrap();
+        let after = check_program(&parse_source(after_src, "after.law").unwrap()).unwrap();
+
+        let report = diff_programs(&before, &after, &DiffOptions::default());
+        assert_eq!(report.precedent_delta.added_holdings, vec!["loper_bright"]);
+        assert_eq!(report.precedent_delta.newly_overruled.len(), 1);
+        assert!(report.precedent_delta.newly_overruled[0].contains("chevron"));
+        assert_eq!(report.precedent_delta.newly_introduced_zombies.len(), 1);
+        assert!(report.precedent_delta.newly_introduced_zombies[0].contains("old_reg_holding"));
+        assert_eq!(report.precedent_delta.new_circuit_splits.len(), 1);
+        assert!(report.precedent_delta.new_circuit_splits[0].contains("Z3-proved split"));
+
+        let pretty = report.render_pretty();
+        assert!(pretty.contains("5. Judicial Precedent & Circuit-Split Delta:"));
+        assert!(pretty.contains("[NEWLY OVERRULED]"));
+        assert!(pretty.contains("[NEW ZOMBIE PRECEDENT]"));
+        assert!(pretty.contains("[NEW CIRCUIT SPLIT]"));
+
+        // Reverse diff confirms resolution tracking
+        let rev = diff_programs(&after, &before, &DiffOptions::default());
+        assert_eq!(rev.precedent_delta.resolved_zombies.len(), 1);
+        assert_eq!(rev.precedent_delta.resolved_circuit_splits.len(), 1);
     }
 }

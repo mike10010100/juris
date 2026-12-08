@@ -530,16 +530,19 @@ impl<'a> SmtEmitter<'a> {
                 Err(format!("cannot lower path `{}` to SMT", segs.join("::")))
             }
             ExprKind::ListLit(elems) => {
+                let elem_ty = elems
+                    .first()
+                    .map_or(Ty::Any, |first| self.infer_expr_ty(first));
                 let mut slots = Vec::with_capacity(elems.len());
                 for el in elems {
                     slots.push(("true".to_string(), self.emit_expr(el, env)?));
                 }
-                Ok(SmtVal::List {
-                    elem_ty: Ty::Any,
-                    slots,
-                })
+                Ok(SmtVal::List { elem_ty, slots })
             }
             ExprKind::MapLit(entries) => {
+                let (key_ty, val_ty) = entries.first().map_or((Ty::Any, Ty::Any), |(ke, ve)| {
+                    (self.infer_expr_ty(ke), self.infer_expr_ty(ve))
+                });
                 let mut out = Vec::with_capacity(entries.len());
                 for (ke, ve) in entries {
                     let kv = self.emit_expr(ke, env)?;
@@ -547,8 +550,8 @@ impl<'a> SmtEmitter<'a> {
                     out.push(("true".to_string(), kv, vv));
                 }
                 Ok(SmtVal::Map {
-                    key_ty: Ty::Any,
-                    val_ty: Ty::Any,
+                    key_ty,
+                    val_ty,
                     entries: out,
                 })
             }
@@ -556,24 +559,81 @@ impl<'a> SmtEmitter<'a> {
                 let tv = self.emit_expr(target, env)?;
                 let idx_val = self.emit_expr(index, env)?;
                 match tv {
-                    SmtVal::List { slots, .. } => {
+                    SmtVal::List { elem_ty, slots } => {
                         let idx = idx_val.as_atom()?;
                         if slots.is_empty() {
-                            return Err("cannot index empty list in SMT".to_string());
+                            return if elem_ty == Ty::Any {
+                                Err("cannot index empty list in SMT".to_string())
+                            } else {
+                                self.default_smt_val(&elem_ty)
+                            };
                         }
-                        let mut iter = slots.into_iter().enumerate().rev();
-                        let (_, (_, mut acc)) = iter
-                            .next()
-                            .ok_or_else(|| "cannot index empty list in SMT".to_string())?;
-                        for (i, (_, elem)) in iter {
-                            acc = ite_smt_val(&format!("(= {idx} {i})"), elem, acc)?;
+                        let mut acc = if elem_ty != Ty::Any {
+                            self.default_smt_val(&elem_ty)?
+                        } else if let Some((_, sample)) = slots.first() {
+                            default_smt_val_from_sample(sample)
+                        } else {
+                            self.default_smt_val(&elem_ty)?
+                        };
+
+                        // Check whether slots form a contiguous prefix (concrete literal or symbolic list);
+                        // otherwise (e.g. post-`filter`), compute exact compacted prefix ranks per slot.
+                        let is_contiguous = slots
+                            .iter()
+                            .enumerate()
+                            .all(|(i, (p, _))| p == "true" || p.starts_with(&format!("(< {i} ")));
+
+                        if is_contiguous {
+                            for (i, (present, elem)) in slots.into_iter().enumerate().rev() {
+                                let cond = if present == "true" {
+                                    format!("(= {idx} {i})")
+                                } else {
+                                    format!("(and {present} (= {idx} {i}))")
+                                };
+                                acc = ite_smt_val(&cond, elem, acc)?;
+                            }
+                            Ok(acc)
+                        } else {
+                            let mut bindings: Vec<(String, String)> = Vec::new();
+                            let mut ranks: Vec<String> = Vec::with_capacity(slots.len());
+                            let mut cur_rank = "0".to_string();
+                            for (present, _) in &slots {
+                                ranks.push(cur_rank.clone());
+                                let inc = if present == "true" {
+                                    "1".to_string()
+                                } else {
+                                    format!("(ite {present} 1 0)")
+                                };
+                                let next_expr = if cur_rank == "0" {
+                                    inc
+                                } else {
+                                    format!("(+ {cur_rank} {inc})")
+                                };
+                                let sym = self.fresh_let("rk");
+                                bindings.push((sym.clone(), next_expr));
+                                cur_rank = sym;
+                            }
+                            for ((present, elem), rank) in slots.into_iter().zip(ranks).rev() {
+                                let cond = if present == "true" {
+                                    format!("(= {idx} {rank})")
+                                } else {
+                                    format!("(and {present} (= {idx} {rank}))")
+                                };
+                                acc = ite_smt_val(&cond, elem, acc)?;
+                            }
+                            Ok(wrap_val_with_lets(acc, &bindings))
                         }
-                        Ok(acc)
                     }
                     SmtVal::Map {
                         val_ty, entries, ..
                     } => {
-                        let mut acc = self.default_smt_val(&val_ty)?;
+                        let mut acc = if val_ty != Ty::Any {
+                            self.default_smt_val(&val_ty)?
+                        } else if let Some((_, _, sample)) = entries.first() {
+                            default_smt_val_from_sample(sample)
+                        } else {
+                            self.default_smt_val(&val_ty)?
+                        };
                         for (present, ek, ev) in entries {
                             let keq = smt_val_eq(self.program, &ek, &idx_val)?;
                             let cond = if present == "true" {
@@ -1308,6 +1368,108 @@ impl<'a> SmtEmitter<'a> {
             ))
         } else {
             Ok(SmtVal::Atom(format!("(or {})", eqs.join(" "))))
+        }
+    }
+
+    fn infer_expr_ty(&self, expr: &Expr) -> Ty {
+        match &expr.kind {
+            ExprKind::BoolLit(_)
+            | ExprKind::Unary {
+                op: UnaryOp::Not, ..
+            }
+            | ExprKind::InList { .. } => Ty::Bool,
+            ExprKind::IntLit(_) => Ty::Int,
+            ExprKind::DecimalLit(_) => Ty::Decimal,
+            ExprKind::PercentLit(_) => Ty::Percent,
+            ExprKind::MoneyLit { currency, .. } => Ty::Money(currency.clone()),
+            ExprKind::PhysicalLit { unit, .. } => Ty::Physical(*unit),
+            ExprKind::DateLit(_) => Ty::Date,
+            ExprKind::DurationLit { .. } => Ty::Duration,
+            ExprKind::StringLit(_) => Ty::String,
+            ExprKind::StructLit { name, .. } => Ty::Struct(name.clone()),
+            ExprKind::Ident(n) => self.var_types.get(n).cloned().unwrap_or(Ty::Any),
+            ExprKind::Path(segs)
+                if segs.len() == 2 && self.program.enums.contains_key(&segs[0]) =>
+            {
+                Ty::Enum(segs[0].clone())
+            }
+            ExprKind::FieldAccess { target, field } => {
+                if let Ty::Struct(sname) = self.infer_expr_ty(target).base_type()
+                    && let Some(sinfo) = self.program.structs.get(sname)
+                    && let Some((_, fty)) = sinfo.fields.iter().find(|(f, _)| f == field)
+                {
+                    return fty.base_type().clone();
+                }
+                for sinfo in self.program.structs.values() {
+                    if let Some((_, fty)) = sinfo.fields.iter().find(|(f, _)| f == field) {
+                        return fty.base_type().clone();
+                    }
+                }
+                Ty::Any
+            }
+            ExprKind::Index { target, .. } => match self.infer_expr_ty(target).base_type() {
+                Ty::List(el) => (**el).clone(),
+                Ty::Map(_, val) => (**val).clone(),
+                _ => Ty::Any,
+            },
+            ExprKind::ListLit(elems) => Ty::List(Box::new(
+                elems
+                    .first()
+                    .map_or(Ty::Any, |first| self.infer_expr_ty(first)),
+            )),
+            ExprKind::MapLit(entries) => {
+                let (k, v) = entries.first().map_or((Ty::Any, Ty::Any), |(ke, ve)| {
+                    (self.infer_expr_ty(ke), self.infer_expr_ty(ve))
+                });
+                Ty::Map(Box::new(k), Box::new(v))
+            }
+            ExprKind::Unary {
+                op: UnaryOp::Neg,
+                expr: inner,
+            } => self.infer_expr_ty(inner),
+            ExprKind::Binary { op, left, .. } => match op {
+                BinaryOp::Eq
+                | BinaryOp::Ne
+                | BinaryOp::Lt
+                | BinaryOp::Le
+                | BinaryOp::Gt
+                | BinaryOp::Ge
+                | BinaryOp::And
+                | BinaryOp::Or => Ty::Bool,
+                _ => self.infer_expr_ty(left),
+            },
+            ExprKind::If { then_branch, .. } => then_branch
+                .tail
+                .as_deref()
+                .map_or(Ty::Any, |t| self.infer_expr_ty(t)),
+            ExprKind::Call { callee, args } => match &callee.kind {
+                ExprKind::Path(segs)
+                    if segs.len() == 2 && self.program.enums.contains_key(&segs[0]) =>
+                {
+                    Ty::Enum(segs[0].clone())
+                }
+                ExprKind::Ident(n) => match n.as_str() {
+                    "len" | "days_between" => Ty::Int,
+                    "contains_key" | "any" | "all" => Ty::Bool,
+                    "min" | "max" | "clamp" | "abs" | "floor_dollars" | "ceil_dollars"
+                    | "round_half_up" | "evidence" => {
+                        args.first().map_or(Ty::Any, |a| self.infer_expr_ty(a))
+                    }
+                    "get_or" => args.get(2).map_or(Ty::Any, |a| self.infer_expr_ty(a)),
+                    _ => self
+                        .resolve_called_rule(n)
+                        .map(|r| r.return_type.base_type().clone())
+                        .or_else(|| {
+                            self.program
+                                .find_holding(n)
+                                .and_then(|h| h.return_type.as_ref())
+                                .map(|t| t.base_type().clone())
+                        })
+                        .unwrap_or(Ty::Any),
+                },
+                _ => Ty::Any,
+            },
+            _ => Ty::Any,
         }
     }
 
@@ -2379,6 +2541,50 @@ fn wrap_val_with_lets(val: SmtVal, bindings: &[(String, String)]) -> SmtVal {
             payloads: payloads
                 .into_iter()
                 .map(|(k, v)| (k, wrap_val_with_lets(v, bindings)))
+                .collect(),
+        },
+    }
+}
+
+fn default_smt_val_from_sample(sample: &SmtVal) -> SmtVal {
+    match sample {
+        SmtVal::Atom(s) => {
+            if s == "true" || s == "false" {
+                SmtVal::Atom("false".to_string())
+            } else if s.starts_with('"') {
+                SmtVal::Atom("\"\"".to_string())
+            } else if s.contains('.') || s.contains('/') {
+                SmtVal::Atom("0.0".to_string())
+            } else {
+                SmtVal::Atom("0".to_string())
+            }
+        }
+        SmtVal::Struct { name, fields } => SmtVal::Struct {
+            name: name.clone(),
+            fields: fields
+                .iter()
+                .map(|(k, v)| (k.clone(), default_smt_val_from_sample(v)))
+                .collect(),
+        },
+        SmtVal::List { elem_ty, .. } => SmtVal::List {
+            elem_ty: elem_ty.clone(),
+            slots: Vec::new(),
+        },
+        SmtVal::Map { key_ty, val_ty, .. } => SmtVal::Map {
+            key_ty: key_ty.clone(),
+            val_ty: val_ty.clone(),
+            entries: Vec::new(),
+        },
+        SmtVal::TaggedEnum {
+            enum_name,
+            payloads,
+            ..
+        } => SmtVal::TaggedEnum {
+            enum_name: enum_name.clone(),
+            tag: "0".to_string(),
+            payloads: payloads
+                .iter()
+                .map(|(k, v)| (k.clone(), default_smt_val_from_sample(v)))
                 .collect(),
         },
     }
