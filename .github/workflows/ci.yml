@@ -109,6 +109,12 @@ jobs:
           ./target/release/juris explain examples/11_hr930_bill_lint_and_uslm/hr930_revised.law.md \
             --rule ssdi_insured_status \
             --inputs '{"quarters_total": 40, "quarters_in_last_40": 15, "age": 45, "is_statutorily_blind": false}'
+          ./target/release/juris fmt examples/01_us_tax_code/irc_tax_showcase.law.md --stdout > /tmp/juris_fmt_smoke.law.md
+          ./target/release/juris fmt --check /tmp/juris_fmt_smoke.law.md
+          ./target/release/juris check /tmp/juris_fmt_smoke.law.md
+          ./target/release/juris diff \
+            examples/12_case_law_precedent_and_loophole_hunt/cases/circuit_split_and_zombie.law.md \
+            examples/12_case_law_precedent_and_loophole_hunt/harmonized_post_loper_bright.law.md
 
       - name: Generate Code Coverage (cargo-llvm-cov)
         run: cargo llvm-cov --all-features --workspace --lcov --output-path lcov.info

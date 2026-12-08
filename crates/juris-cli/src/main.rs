@@ -315,6 +315,20 @@ enum Commands {
         #[arg(long)]
         json: bool,
     },
+    /// Format `.law` and `.law.md` files into canonical layout (preserving comments and Markdown prose)
+    Fmt {
+        /// `.law` / `.law.md` files or directories to format recursively
+        #[arg(required = true)]
+        files: Vec<PathBuf>,
+        /// Check whether files are already canonically formatted (exit code 2 if any differ)
+        #[arg(long)]
+        check: bool,
+        /// Print formatted output for a single file to stdout instead of writing in-place
+        #[arg(long)]
+        stdout: bool,
+    },
+    /// Start the Language Server Protocol (LSP) server over stdio for editor integration
+    Lsp,
     /// Start the AI-native MCP server over stdio (JSON-RPC 2.0)
     Mcp,
 }
@@ -1095,10 +1109,121 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
             })
         }
 
+        Commands::Fmt {
+            files,
+            check,
+            stdout,
+        } => run_fmt(&files, check, stdout),
+
+        Commands::Lsp => {
+            juris_lsp::run_stdio_lsp_server().map_err(|e| format!("LSP server I/O error: {e}"))?;
+            Ok(ExitCode::SUCCESS)
+        }
+
         Commands::Mcp => {
             juris_mcp::run_stdio_server().map_err(|e| format!("MCP server I/O error: {e}"))?;
             Ok(ExitCode::SUCCESS)
         }
+    }
+}
+
+fn collect_juris_files(paths: &[PathBuf]) -> Result<Vec<PathBuf>, String> {
+    let mut out = Vec::new();
+    for path in paths {
+        if path.is_dir() {
+            collect_juris_files_recursive(path, &mut out)?;
+        } else {
+            out.push(path.clone());
+        }
+    }
+    out.sort();
+    out.dedup();
+    Ok(out)
+}
+
+fn collect_juris_files_recursive(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
+    let entries = std::fs::read_dir(dir)
+        .map_err(|e| format!("failed to read directory `{}`: {e}", dir.display()))?;
+    for entry_res in entries {
+        let entry =
+            entry_res.map_err(|e| format!("failed to read entry in `{}`: {e}", dir.display()))?;
+        let path = entry.path();
+        if path.is_dir() {
+            let name = path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or_default();
+            if name != "target" && !name.starts_with('.') {
+                collect_juris_files_recursive(&path, out)?;
+            }
+        } else if path
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("law"))
+            || path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|s| s.to_ascii_lowercase().ends_with(".law.md"))
+        {
+            out.push(path);
+        }
+    }
+    Ok(())
+}
+
+fn run_fmt(paths: &[PathBuf], check: bool, stdout: bool) -> Result<ExitCode, String> {
+    let targets = collect_juris_files(paths)?;
+    if targets.is_empty() {
+        return Err("no `.law` or `.law.md` files found".to_string());
+    }
+    if stdout {
+        if targets.len() != 1 {
+            return Err("--stdout requires exactly one file".to_string());
+        }
+        let path = &targets[0];
+        let src = std::fs::read_to_string(path)
+            .map_err(|e| format!("failed to read `{}`: {e}", path.display()))?;
+        let formatted = juris_syntax::format_source(&src, &path.display().to_string())
+            .map_err(|e| e.render(&src))?;
+        print!("{formatted}");
+        return Ok(ExitCode::SUCCESS);
+    }
+
+    let mut unformatted = Vec::new();
+    let mut changed = 0usize;
+    for path in &targets {
+        let src = std::fs::read_to_string(path)
+            .map_err(|e| format!("failed to read `{}`: {e}", path.display()))?;
+        let formatted = juris_syntax::format_source(&src, &path.display().to_string())
+            .map_err(|e| e.render(&src))?;
+        if formatted != src {
+            if check {
+                unformatted.push(path.display().to_string());
+            } else {
+                std::fs::write(path, formatted)
+                    .map_err(|e| format!("failed to write `{}`: {e}", path.display()))?;
+                changed += 1;
+            }
+        }
+    }
+
+    if check {
+        if unformatted.is_empty() {
+            println!("OK: {} file(s) canonically formatted.", targets.len());
+            Ok(ExitCode::SUCCESS)
+        } else {
+            for f in &unformatted {
+                eprintln!("Needs formatting: {f}");
+            }
+            eprintln!(
+                "{} of {} file(s) need formatting (run `juris fmt` to fix).",
+                unformatted.len(),
+                targets.len()
+            );
+            Ok(ExitCode::from(2))
+        }
+    } else {
+        println!("Formatted {changed} of {} file(s).", targets.len());
+        Ok(ExitCode::SUCCESS)
     }
 }
 

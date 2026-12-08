@@ -34,6 +34,8 @@
 
 /// Abstract syntax tree definitions for `juris`.
 pub mod ast;
+/// Comment-preserving canonical formatter for `.law` and `.law.md` files (`juris fmt`).
+pub mod format;
 /// Lexical analyzer for `.law` and `.law.md` chunks.
 pub mod lexer;
 /// Literate Markdown extractor mapping prose headings to statutory citations.
@@ -46,6 +48,7 @@ pub mod span;
 pub mod token;
 
 use ast::Program;
+pub use format::format_source;
 use lexer::LexError;
 use parser::ParseError;
 use span::Span;
@@ -78,6 +81,58 @@ impl SyntaxError {
             Self::Parse(e) => &e.message,
         };
         self.span().render_snippet(source, msg)
+    }
+}
+
+/// Result of parsing with error recovery: preserves every valid top-level item alongside all
+/// lexical and syntactic errors encountered (used by `juris lsp` and multi-error reporting).
+#[derive(Debug)]
+pub struct ParseRecovery {
+    /// Partial or complete AST containing all successfully parsed items.
+    pub program: Program,
+    /// All lexical and syntactic errors encountered.
+    pub errors: Vec<SyntaxError>,
+}
+
+/// Parse a `.law` or literate `.law.md` source string with top-level item recovery so multiple
+/// syntax errors can be surfaced in one pass without hiding downstream declarations.
+pub fn parse_source_recovering(source: &str, filename: &str) -> ParseRecovery {
+    let is_literate = std::path::Path::new(filename)
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("md"));
+    let mut all_items = Vec::new();
+    let mut all_errors = Vec::new();
+
+    if is_literate {
+        for chunk in literate::extract_literate_chunks(source) {
+            match lexer::lex(&chunk.code, filename, chunk.byte_offset, chunk.start_line) {
+                Ok(tokens) => {
+                    let (items, errs) =
+                        parser::parse_tokens_recovering(tokens, chunk.citation, chunk.prose);
+                    all_items.extend(items);
+                    all_errors.extend(errs.into_iter().map(SyntaxError::Parse));
+                }
+                Err(lex_err) => all_errors.push(SyntaxError::Lex(lex_err)),
+            }
+        }
+    } else {
+        match lexer::lex(source, filename, 0, 1) {
+            Ok(tokens) => {
+                let (items, errs) = parser::parse_tokens_recovering(tokens, None, None);
+                all_items.extend(items);
+                all_errors.extend(errs.into_iter().map(SyntaxError::Parse));
+            }
+            Err(lex_err) => all_errors.push(SyntaxError::Lex(lex_err)),
+        }
+    }
+
+    ParseRecovery {
+        program: Program {
+            source_name: filename.to_string(),
+            is_literate,
+            items: all_items,
+        },
+        errors: all_errors,
     }
 }
 
@@ -445,5 +500,112 @@ pure rule inspect(v: Verdict, d: Date) -> Money<USD> {
             }
             other => panic!("expected Rule, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn parser_recovery_collects_multiple_errors_and_preserves_valid_items() {
+        let broken = r"
+pure rule broken_one(x: Int) -> { x + 1 }
+
+pure rule valid_middle(a: Int) -> Int { a * 2 }
+
+holding bad_holding court InvalidCourt;
+
+pure rule valid_end(b: Bool) -> Bool { !b }
+";
+        let rec = parse_source_recovering(broken, "multi_err.law");
+        assert!(
+            rec.errors.len() >= 2,
+            "expected >= 2 recovered syntax errors, got: {:?}",
+            rec.errors
+        );
+        let rule_names: Vec<&str> = rec
+            .program
+            .items
+            .iter()
+            .filter_map(|it| match it {
+                Item::Rule(r) => Some(r.name.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(rule_names, vec!["valid_middle", "valid_end"]);
+    }
+
+    #[test]
+    fn formatter_preserves_comments_markdown_and_is_idempotent_across_all_showcases() {
+        let messy = r"# Statutory Title
+
+Prose paragraph with   exact  spacing that MUST stay untouched!
+
+```juris
+authority   Statute(Federal);
+domain   Tax;
+
+
+// Statutory cliff comment
+pure rule messy_tax(x:Money<USD>,y:Bool)->Money<USD>
+effective 2025-01-01..
+enacted 2024-12-01
+{
+if y&&x<=$50_000.00{
+$5_000.00 // keep inline comment
+}else{
+$0.00
+}
+}
+```
+";
+        let once = format_source(messy, "messy.law.md").expect("first format");
+        let twice = format_source(&once, "messy.law.md").expect("second format");
+        assert_eq!(once, twice, "formatter must be strictly idempotent");
+        assert!(once.contains("Prose paragraph with   exact  spacing that MUST stay untouched!"));
+        assert!(once.contains("// Statutory cliff comment"));
+        assert!(once.contains("// keep inline comment"));
+        assert!(once.contains("pure rule messy_tax(x: Money<USD>, y: Bool) -> Money<USD>"));
+        assert!(once.contains("  effective 2025-01-01.."));
+        assert!(once.contains("    if y && x <= $50_000.00 {"));
+
+        // Verify idempotency & item-count preservation across every showcase `.law` / `.law.md` file!
+        let examples_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .join("examples");
+        let mut checked_files = 0usize;
+        let mut stack = vec![examples_dir];
+        while let Some(dir) = stack.pop() {
+            for entry in std::fs::read_dir(&dir).unwrap() {
+                let p = entry.unwrap().path();
+                if p.is_dir() {
+                    stack.push(p);
+                } else if let Some(name) = p.file_name().and_then(|s| s.to_str())
+                    && (p
+                        .extension()
+                        .is_some_and(|ext| ext.eq_ignore_ascii_case("law"))
+                        || name.to_ascii_lowercase().ends_with(".law.md"))
+                {
+                    let raw = std::fs::read_to_string(&p).unwrap();
+                    let orig_ast = parse_source(&raw, name).unwrap();
+                    let f1 = format_source(&raw, name).unwrap_or_else(|e| {
+                        panic!("format failed on {}: {e}", p.display());
+                    });
+                    let f2 = format_source(&f1, name).unwrap();
+                    assert_eq!(f1, f2, "non-idempotent format on {}", p.display());
+                    let fmt_ast = parse_source(&f1, name).unwrap();
+                    assert_eq!(
+                        orig_ast.items.len(),
+                        fmt_ast.items.len(),
+                        "item count drift on {}",
+                        p.display()
+                    );
+                    checked_files += 1;
+                }
+            }
+        }
+        assert!(
+            checked_files >= 20,
+            "expected >= 20 showcase files tested, got {checked_files}"
+        );
     }
 }

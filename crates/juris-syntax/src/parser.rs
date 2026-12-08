@@ -40,6 +40,26 @@ pub fn parse_tokens(
     parser.parse_items()
 }
 
+/// Parse a flat token stream with top-level item error recovery, returning all successfully
+/// parsed items alongside every syntax error encountered.
+pub fn parse_tokens_recovering(
+    tokens: Vec<Token>,
+    default_cite: Option<String>,
+    default_prose: Option<String>,
+) -> (Vec<Item>, Vec<ParseError>) {
+    let mut parser = Parser {
+        tokens,
+        pos: 0,
+        default_cite,
+        default_prose,
+        eof_fallback: Token {
+            kind: TokenKind::Eof,
+            span: Span::default(),
+        },
+    };
+    parser.parse_items_recovering()
+}
+
 struct Parser {
     tokens: Vec<Token>,
     pos: usize,
@@ -184,6 +204,84 @@ impl Parser {
             items.push(item);
         }
         Ok(items)
+    }
+
+    fn parse_items_recovering(&mut self) -> (Vec<Item>, Vec<ParseError>) {
+        let mut items = Vec::new();
+        let mut errors = Vec::new();
+        while !self.check(&TokenKind::Eof) {
+            let start_pos = self.pos;
+            match self
+                .parse_attributes()
+                .and_then(|attrs| self.parse_item(&attrs))
+            {
+                Ok(item) => items.push(item),
+                Err(err) => {
+                    errors.push(err);
+                    if self.pos == start_pos {
+                        self.bump();
+                    }
+                    self.sync_to_next_top_level();
+                }
+            }
+        }
+        (items, errors)
+    }
+
+    fn sync_to_next_top_level(&mut self) {
+        let mut brace_depth: usize = 0;
+        while !self.check(&TokenKind::Eof) {
+            if brace_depth == 0 && self.is_top_level_start() {
+                break;
+            }
+            match self.peek_kind() {
+                TokenKind::LBrace => {
+                    brace_depth += 1;
+                    self.bump();
+                }
+                TokenKind::RBrace => {
+                    if brace_depth > 0 {
+                        brace_depth -= 1;
+                        self.bump();
+                        if brace_depth == 0 {
+                            break;
+                        }
+                    } else {
+                        self.bump();
+                        break;
+                    }
+                }
+                TokenKind::Semi if brace_depth == 0 => {
+                    self.bump();
+                    break;
+                }
+                _ => {
+                    self.bump();
+                }
+            }
+        }
+    }
+
+    fn is_top_level_start(&self) -> bool {
+        matches!(
+            self.peek_kind(),
+            TokenKind::Import
+                | TokenKind::Authority
+                | TokenKind::Domain
+                | TokenKind::Adjudicator
+                | TokenKind::Party
+                | TokenKind::Struct
+                | TokenKind::Enum
+                | TokenKind::Pure
+                | TokenKind::Rule
+                | TokenKind::Fixpoint
+                | TokenKind::Repeals
+                | TokenKind::Deontic
+                | TokenKind::Verify
+                | TokenKind::Optimize
+                | TokenKind::Test
+                | TokenKind::Hash
+        ) || matches!(self.peek_kind(), TokenKind::Ident(s) if s == "holding")
     }
 
     fn parse_attributes(&mut self) -> Result<Vec<Attribute>, ParseError> {

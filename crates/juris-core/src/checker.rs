@@ -11,7 +11,7 @@ use juris_syntax::ast::{
     NormKind, OptimizeDecl, Pattern, PhysicalUnit, Program, Stmt, StructDecl, TemporalSpec,
     TestDecl, TypeExpr, UnaryOp, VerifyDecl, VerifyKind,
 };
-use juris_syntax::span::Span;
+use juris_syntax::span::{RelatedSpan, Span};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use thiserror::Error;
@@ -41,6 +41,10 @@ pub struct CheckDiagnostic {
     pub message: String,
     /// Exact source span in the `.law` or `.law.md` file.
     pub span: Span,
+    /// Optional secondary source locations (e.g., governing `non_derogable` floor, original
+    /// type definition, or higher-court precedent that cannot be overruled).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub related: Vec<RelatedSpan>,
 }
 
 impl CheckDiagnostic {
@@ -50,19 +54,46 @@ impl CheckDiagnostic {
             code: code.into(),
             message: message.into(),
             span,
+            related: Vec::new(),
         }
     }
 
-    /// Render this diagnostic with a source code snippet pointing at [`Self::span`].
-    pub fn render(&self, source: &str) -> String {
-        self.span
-            .render_snippet(source, &format!("[{}] {}", self.code, self.message))
+    /// Attach a secondary related source span (possibly in another imported file).
+    #[must_use]
+    pub fn with_related(mut self, label: impl Into<String>, span: Span) -> Self {
+        self.related.push(RelatedSpan::new(label, span));
+        self
     }
 
-    /// Render this diagnostic using a multi-file source map keyed by `span.file`.
+    /// Render this diagnostic with a source code snippet pointing at [`Self::span`] and any
+    /// same-file related notes.
+    pub fn render(&self, source: &str) -> String {
+        let mut out = self
+            .span
+            .render_snippet(source, &format!("[{}] {}", self.code, self.message));
+        for rel in &self.related {
+            let rel_src = if rel.span.file == self.span.file {
+                source
+            } else {
+                ""
+            };
+            out.push_str(&rel.span.render_note_snippet(rel_src, &rel.label));
+        }
+        out
+    }
+
+    /// Render this diagnostic using a multi-file source map keyed by `span.file`, showing
+    /// both the primary site and all cross-file related source snippets.
     pub fn render_with_sources(&self, sources: &BTreeMap<String, String>) -> String {
-        let src = sources.get(&self.span.file).map_or("", String::as_str);
-        self.render(src)
+        let primary_src = sources.get(&self.span.file).map_or("", String::as_str);
+        let mut out = self
+            .span
+            .render_snippet(primary_src, &format!("[{}] {}", self.code, self.message));
+        for rel in &self.related {
+            let rel_src = sources.get(&rel.span.file).map_or("", String::as_str);
+            out.push_str(&rel.span.render_note_snippet(rel_src, &rel.label));
+        }
+        out
     }
 }
 
@@ -140,6 +171,18 @@ impl<'a> Checker<'a> {
         self.diagnostics.push(CheckDiagnostic::new(code, msg, span));
     }
 
+    fn err_with_related(
+        &mut self,
+        code: &str,
+        msg: impl Into<String>,
+        span: Span,
+        related_label: impl Into<String>,
+        related_span: Span,
+    ) {
+        self.diagnostics
+            .push(CheckDiagnostic::new(code, msg, span).with_related(related_label, related_span));
+    }
+
     fn run(&mut self) -> Result<CheckedProgram, Vec<CheckDiagnostic>> {
         // Pass 1: Collect nominal types, adjudicators, and parties across all modules
         for unit in self.units {
@@ -155,13 +198,17 @@ impl<'a> Checker<'a> {
                                     .zip(&s.fields)
                                     .all(|(a, b)| a.name == b.name);
                             if existing.source_file != unit.path && !same_fields {
-                                self.err(
+                                let prev_file = existing.source_file.clone();
+                                let prev_span = existing.decl.span.clone();
+                                self.err_with_related(
                                     "E0109",
                                     format!(
-                                        "conflicting duplicate struct `{}` (already defined in `{}`)",
-                                        s.name, existing.source_file
+                                        "conflicting duplicate struct `{}` (already defined in `{prev_file}`)",
+                                        s.name
                                     ),
                                     s.span.clone(),
+                                    format!("original definition of struct `{}` here", s.name),
+                                    prev_span,
                                 );
                                 continue;
                             }
@@ -186,13 +233,17 @@ impl<'a> Checker<'a> {
                                     .zip(&e.variants)
                                     .all(|(a, b)| a.name == b.name);
                             if existing.source_file != unit.path && !same_variants {
-                                self.err(
+                                let prev_file = existing.source_file.clone();
+                                let prev_span = existing.decl.span.clone();
+                                self.err_with_related(
                                     "E0109",
                                     format!(
-                                        "conflicting duplicate enum `{}` (already defined in `{}`)",
-                                        e.name, existing.source_file
+                                        "conflicting duplicate enum `{}` (already defined in `{prev_file}`)",
+                                        e.name
                                     ),
                                     e.span.clone(),
+                                    format!("original definition of enum `{}` here", e.name),
+                                    prev_span,
                                 );
                                 continue;
                             }
@@ -583,13 +634,18 @@ impl<'a> Checker<'a> {
                     } else {
                         for t in targets {
                             if t.non_derogable && snap.auth.rank() < t.auth.rank() {
-                                self.err(
+                                self.err_with_related(
                                     "E0302",
                                     format!(
                                         "non-derogable authority violation: `{}` ({}) cannot {kind} non-derogable rule `{target_name}` ({})",
                                         snap.name, snap.auth, t.auth
                                     ),
                                     snap.span.clone(),
+                                    format!(
+                                        "locked non_derogable `{target_name}` ({}) declared here",
+                                        t.auth
+                                    ),
+                                    t.span.clone(),
                                 );
                             }
                         }
@@ -618,13 +674,18 @@ impl<'a> Checker<'a> {
             } else {
                 for t in targets {
                     if t.non_derogable && auth.rank() < t.auth.rank() {
-                        self.err(
+                        self.err_with_related(
                             "E0302",
                             format!(
                                 "non-derogable authority violation: {auth} cannot repeal non-derogable rule `{target_name}` ({})",
                                 t.auth
                             ),
                             span.clone(),
+                            format!(
+                                "locked non_derogable `{target_name}` ({}) declared here",
+                                t.auth
+                            ),
+                            t.span.clone(),
                         );
                     }
                 }
@@ -1808,13 +1869,15 @@ impl<'a> Checker<'a> {
         let mut by_name: BTreeMap<String, CheckedHolding> = BTreeMap::new();
         for h in self.holdings.clone() {
             if let Some(prev) = by_name.insert(h.name.clone(), h.clone()) {
-                self.err(
+                self.err_with_related(
                     "E0705",
                     format!(
                         "duplicate holding `{}` (already declared in `{}`)",
                         h.name, prev.source_file
                     ),
                     h.decl.span,
+                    format!("previous declaration of holding `{}` here", h.name),
+                    prev.decl.span,
                 );
             }
         }
@@ -1843,25 +1906,32 @@ impl<'a> Checker<'a> {
                     continue;
                 };
                 if !h.court.can_overrule(&target.court) {
-                    self.err(
+                    self.err_with_related(
                         "E0701",
                         format!(
                             "court hierarchy violation: `{}` ({}) lacks authority to overrule `{target_name}` ({})",
                             h.name, h.court, target.court
                         ),
                         h.decl.span.clone(),
+                        format!(
+                            "governing holding `{target_name}` ({}) declared here",
+                            target.court
+                        ),
+                        target.decl.span.clone(),
                     );
                 }
                 if let (Some(d_new), Some(d_old)) = (h.decided, target.decided)
                     && d_new < d_old
                 {
-                    self.err(
+                    self.err_with_related(
                         "E0703",
                         format!(
                             "anachronistic overrule: `{}` (decided {d_new}) cannot overrule `{target_name}` (decided {d_old})",
                             h.name
                         ),
                         h.decl.span.clone(),
+                        format!("later holding `{target_name}` (decided {d_old}) declared here"),
+                        target.decl.span.clone(),
                     );
                 }
             }
@@ -2022,15 +2092,19 @@ impl<'a> Checker<'a> {
         for d in &deontics_copy {
             for c in &d.decl.clauses {
                 if matches!(c.kind, NormKind::Permission | NormKind::Obligation) {
-                    for (banned, ban_auth, ban_src, _) in &banned_actions {
+                    for (banned, ban_auth, ban_src, ban_span) in &banned_actions {
                         if &c.action.name == banned && d.authority.rank() < ban_auth.rank() {
-                            self.err(
+                            self.err_with_related(
                                 "E0303",
                                 format!(
                                     "non-derogable statutory floor violation: clause `{}` in `{}` ({}) attempts to permit/require `{banned}`, which is prohibited by non-derogable `{ban_src}` ({ban_auth})",
                                     c.id, d.name, d.authority
                                 ),
                                 c.span.clone(),
+                                format!(
+                                    "non_derogable prohibition of `{banned}` in `{ban_src}` ({ban_auth}) declared here"
+                                ),
+                                ban_span.clone(),
                             );
                         }
                     }

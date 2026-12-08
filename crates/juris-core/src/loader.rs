@@ -6,7 +6,7 @@ use juris_syntax::ast::{
     Stmt, TypeExpr, VerifyKind,
 };
 use juris_syntax::span::Span;
-use juris_syntax::{SyntaxError, parse_source};
+use juris_syntax::{SyntaxError, parse_source_recovering};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
@@ -26,15 +26,15 @@ pub enum LoadError {
     /// Failed to parse or validate a `juris.toml` package manifest.
     #[error(transparent)]
     Manifest(#[from] ManifestError),
-    /// Lexer or parser error in a `.law` or `.law.md` file.
-    #[error("syntax error in `{path}`: {error}")]
+    /// One or more lexer/parser errors in a `.law` or `.law.md` file.
+    #[error("syntax error in `{path}` ({} error(s))", errors.len())]
     Syntax {
         /// File path where parsing failed.
         path: String,
         /// Full source text for snippet rendering.
         source_text: String,
-        /// Underlying syntax error.
-        error: Box<SyntaxError>,
+        /// All recovered syntax errors encountered in this file.
+        errors: Vec<SyntaxError>,
     },
     /// An `import "..."` specifier could not be resolved to any file or package module.
     #[error("unresolved import `{specifier}` in `{from_file}` at {span}")]
@@ -77,8 +77,14 @@ impl LoadError {
             Self::Io { path, source } => format!("error: failed to read `{path}`: {source}"),
             Self::Manifest(e) => format!("error: {e}"),
             Self::Syntax {
-                source_text, error, ..
-            } => error.render(source_text),
+                source_text,
+                errors,
+                ..
+            } => errors
+                .iter()
+                .map(|e| e.render(source_text))
+                .collect::<Vec<_>>()
+                .join("\n"),
             Self::ImportNotFound {
                 specifier,
                 searched,
@@ -344,11 +350,15 @@ impl GraphLoader {
             path: canonical.display().to_string(),
             source,
         })?;
-        let program = parse_source(&source, &display).map_err(|error| LoadError::Syntax {
-            path: display.clone(),
-            source_text: source.clone(),
-            error: Box::new(error),
-        })?;
+        let recovery = parse_source_recovering(&source, &display);
+        if !recovery.errors.is_empty() {
+            return Err(LoadError::Syntax {
+                path: display,
+                source_text: source,
+                errors: recovery.errors,
+            });
+        }
+        let program = recovery.program;
 
         self.sources.insert(display.clone(), source.clone());
         let package_name = self

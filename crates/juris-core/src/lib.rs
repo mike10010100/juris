@@ -707,4 +707,78 @@ pure rule agency_reg(x: Bool) -> Bool follows smith { x }
             Some(PrecedentStatus::Overruled { .. })
         ));
     }
+
+    #[test]
+    fn renders_cross_file_multispan_diagnostics() {
+        let dir = make_temp_dir("multispan_diag");
+        std::fs::write(
+            dir.join("statute.law"),
+            r"
+authority Statute(State) non_derogable;
+pure rule habitability_floor(ok: Bool) -> Bool { ok }
+holding scotus_rule court SupremeCourt decided 1984-06-25;
+",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("contract.law"),
+            r#"
+import "./statute.law";
+authority Contract;
+pure rule waive_floor(ok: Bool) -> Bool overrides habitability_floor { false }
+holding rogue_trial court Trial(SDNY) decided 2025-01-01 overrules scotus_rule;
+"#,
+        )
+        .unwrap();
+
+        let err = load_and_check_path(&dir.join("contract.law"))
+            .expect_err("should fail with multi-span E0302 and E0701");
+        let rendered = err.render();
+        assert!(rendered.contains("E0302"), "missing E0302:\n{rendered}");
+        assert!(rendered.contains("E0701"), "missing E0701:\n{rendered}");
+        assert!(
+            rendered.contains("note:"),
+            "expected multi-span note snippet:\n{rendered}"
+        );
+        assert!(
+            rendered.contains("statute.law"),
+            "expected cross-file reference to statute.law:\n{rendered}"
+        );
+        assert!(
+            rendered.contains("habitability_floor") && rendered.contains("scotus_rule"),
+            "expected related source lines:\n{rendered}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn recovers_multiple_syntax_errors_in_single_pass() {
+        let dir = make_temp_dir("syntax_recovery");
+        std::fs::write(
+            dir.join("broken.law"),
+            r"
+pure rule first_broken(x: Int -> Int { x }
+pure rule good_middle(x: Int) -> Int { x + 1 }
+pure rule second_broken(y: Bool) -> { y }
+",
+        )
+        .unwrap();
+
+        let err = load_and_check_path(&dir.join("broken.law"))
+            .expect_err("should fail with multiple recovered syntax errors");
+        match &err {
+            LoadError::Syntax { errors, .. } => {
+                assert!(
+                    errors.len() >= 2,
+                    "expected >=2 recovered syntax errors, got {}: {errors:?}",
+                    errors.len()
+                );
+            }
+            other => panic!("expected LoadError::Syntax, got {other:?}"),
+        }
+        let rendered = err.render();
+        assert!(rendered.contains("first_broken"), "{rendered}");
+        assert!(rendered.contains("second_broken"), "{rendered}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
