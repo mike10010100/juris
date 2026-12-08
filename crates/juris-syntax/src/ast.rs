@@ -182,6 +182,108 @@ pub struct Attribute {
     pub span: Span,
 }
 
+/// Judicial court hierarchy tier governing stare decisis, binding scope, and overruling authority.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub enum CourtTier {
+    /// Trial / District court (`rank = 0`; e.g., `Trial(SDNY)`).
+    Trial(Option<String>),
+    /// Intermediate appellate court / Circuit (`rank = 1`; e.g., `Appellate(CA2)`, `Appellate(CA9)`).
+    Appellate(Option<String>),
+    /// Court of last resort (`rank = 2`; nationwide binding authority).
+    SupremeCourt,
+}
+
+impl CourtTier {
+    /// Numeric hierarchy rank: `SupremeCourt` (2) > `Appellate` (1) > `Trial` (0).
+    pub const fn rank(&self) -> u8 {
+        match self {
+            Self::Trial(_) => 0,
+            Self::Appellate(_) => 1,
+            Self::SupremeCourt => 2,
+        }
+    }
+
+    /// Circuit or district identifier when specified (e.g., `Some("CA2")`).
+    pub fn jurisdiction_label(&self) -> Option<&str> {
+        match self {
+            Self::Trial(j) | Self::Appellate(j) => j.as_deref(),
+            Self::SupremeCourt => None,
+        }
+    }
+
+    /// Return `true` iff a holding from `self` has judicial authority to `overrule` a holding from `other`.
+    ///
+    /// - `SupremeCourt` may overrule any prior holding (including earlier `SupremeCourt` holdings).
+    /// - `Appellate(C)` may overrule `Trial` holdings or prior holdings of the **same** circuit `C`
+    ///   (never `SupremeCourt` and never a sibling circuit `C2 != C`).
+    /// - `Trial(D)` may only revisit prior holdings of the same trial court `D`.
+    pub fn can_overrule(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::SupremeCourt, _)
+            | (Self::Appellate(_), Self::Trial(_))
+            | (Self::Appellate(None), Self::Appellate(None))
+            | (Self::Trial(None), Self::Trial(None)) => true,
+            (Self::Appellate(Some(c1)), Self::Appellate(Some(c2))) => c1 == c2,
+            (Self::Trial(Some(d1)), Self::Trial(Some(d2))) => d1 == d2,
+            _ => false,
+        }
+    }
+}
+
+impl fmt::Display for CourtTier {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::SupremeCourt => write!(f, "SupremeCourt"),
+            Self::Appellate(Some(c)) => write!(f, "Appellate({c})"),
+            Self::Appellate(None) => write!(f, "Appellate"),
+            Self::Trial(Some(d)) => write!(f, "Trial({d})"),
+            Self::Trial(None) => write!(f, "Trial"),
+        }
+    }
+}
+
+/// Statutory or legislative abrogation of a judicial holding (`abrogated_by <statute> [on YYYY-MM-DD]`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AbrogationSpec {
+    /// Name or citation of the abrogating statute or rule.
+    pub by: String,
+    /// Optional effective date on which statutory abrogation took effect.
+    pub on: Option<DateValue>,
+}
+
+/// Case-law judicial holding declaration with court hierarchy, precedent links, and optional executable ruling.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HoldingDecl {
+    /// Unique holding identifier (e.g., `loper_bright_2024`, `ca2_strict_ordinary`).
+    pub name: String,
+    /// Deciding court hierarchy tier.
+    pub court: CourtTier,
+    /// Decision date (`YYYY-MM-DD`).
+    pub decided: Option<DateValue>,
+    /// Statutory citations or rule names interpreted by this holding.
+    pub interprets: Vec<String>,
+    /// Prior holdings explicitly overruled by this decision.
+    pub overrules: Vec<String>,
+    /// Prior holdings relied upon (`follows`) by this decision.
+    pub follows: Vec<String>,
+    /// Prior holdings distinguished (narrowed without overruling).
+    pub distinguishes: Vec<String>,
+    /// Optional legislative abrogation overriding this judicial holding.
+    pub abrogated_by: Option<AbrogationSpec>,
+    /// Formal parameters when the holding carries an executable judicial test/rule.
+    pub params: Vec<Param>,
+    /// Return type when executable.
+    pub return_type: Option<TypeExpr>,
+    /// Executable judicial interpretation body (used for Z3 circuit-split proofs and precedent-aware `eval`).
+    pub body: Option<Block>,
+    /// Case reporter citation (e.g., `"603 U.S. 369 (2024)"`).
+    pub cite: Option<String>,
+    /// Verbatim opinion prose captured from literate `.law.md`.
+    pub prose: Option<String>,
+    /// Source span.
+    pub span: Span,
+}
+
 /// Top-level AST item.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Item {
@@ -201,6 +303,8 @@ pub enum Item {
     Enum(EnumDecl),
     /// Statutory or fixpoint rule declaration.
     Rule(Box<RuleDecl>),
+    /// Judicial case-law holding declaration.
+    Holding(Box<HoldingDecl>),
     /// Explicit statutory repeal directive.
     Repeal(RepealDecl),
     /// Event-driven deontic contract or normative floor.
@@ -372,6 +476,9 @@ pub struct RuleDecl {
     pub overrides: Option<String>,
     /// Optional rule amended by this revision.
     pub amends: Option<String>,
+    /// Case-law holdings relied upon (`follows`) by this statutory or regulatory rule.
+    #[serde(default)]
+    pub follows: Vec<String>,
     /// Optional runtime predicate preserving the pre-amendment rule.
     pub grandfather_if: Option<Expr>,
     /// Optional explicit integer tie-breaking priority.
@@ -538,6 +645,13 @@ pub enum VerifyKind {
     DeonticConsistent {
         /// Name of the deontic contract to verify.
         target: String,
+    },
+    /// Verify that zero live holdings or rules transitively follow an overruled or abrogated precedent.
+    NoZombiePrecedent,
+    /// Verify via Z3 that no two live appellate circuits disagree on the same interpreted statutory target.
+    NoCircuitSplit {
+        /// Optional citation or rule name filter (`on "IRC §162(a)"`).
+        target: Option<String>,
     },
 }
 

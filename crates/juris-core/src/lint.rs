@@ -78,10 +78,12 @@ pub enum LintKind {
     SilentCrossReferenceRedirect,
     /// `L011`: Transitional phase-down window overlaps a retroactive repeal/effective-date clause.
     TemporalOverlapConflict,
+    /// `L012`: Live holding or rule directly or transitively follows an overruled or abrogated precedent.
+    ZombiePrecedent,
 }
 
 impl LintKind {
-    /// Stable diagnostic code (`L001`..`L011`).
+    /// Stable diagnostic code (`L001`..`L012`).
     pub const fn code(self) -> &'static str {
         match self {
             Self::DanglingReference => "L001",
@@ -95,6 +97,7 @@ impl LintKind {
             Self::CircularDefinition => "L009",
             Self::SilentCrossReferenceRedirect => "L010",
             Self::TemporalOverlapConflict => "L011",
+            Self::ZombiePrecedent => "L012",
         }
     }
 
@@ -112,6 +115,7 @@ impl LintKind {
             Self::CircularDefinition => "circularDefinition",
             Self::SilentCrossReferenceRedirect => "silentCrossRefRedirect",
             Self::TemporalOverlapConflict => "temporalOverlapConflict",
+            Self::ZombiePrecedent => "zombiePrecedent",
         }
     }
 }
@@ -276,6 +280,7 @@ impl LintReport {
   | circularDefinition
   | silentCrossRefRedirect
   | temporalOverlapConflict
+  | zombiePrecedent
   deriving DecidableEq, Repr
 
 inductive FaultBasis where
@@ -968,9 +973,38 @@ pub fn lint_checked_program(program: &CheckedProgram) -> LintReport {
         }
     }
 
+    // Detect zombie precedent citations (`L012`): live holdings or rules following overruled/abrogated holdings
+    let zombies = crate::precedent::find_zombie_precedents(program);
+    for z in zombies {
+        references_checked += 1;
+        push_finding(
+            &mut findings,
+            LintFinding {
+                kind: LintKind::ZombiePrecedent,
+                code: LintKind::ZombiePrecedent.code().to_string(),
+                severity: LintSeverity::Error,
+                basis: LintBasis::StructuralProof,
+                site: format!("{} `{}`", z.dependent_kind, z.dependent_name),
+                target: Some(z.dead_holding.clone()),
+                message: format!(
+                    "{} `{}` transitively follows dead precedent `{}` ({}) via chain: {}",
+                    z.dependent_kind,
+                    z.dependent_name,
+                    z.dead_holding,
+                    z.dead_status,
+                    z.taint_chain.join(" -> ")
+                ),
+                suggestion: Some(format!(
+                    "update `{}` to follow controlling precedent or overrule/repeal it",
+                    z.dependent_name
+                )),
+            },
+        );
+    }
+
     LintReport {
         title: program.source_name.clone(),
-        provisions_checked: program.rules.len() + program.deontics.len(),
+        provisions_checked: program.rules.len() + program.deontics.len() + program.holdings.len(),
         references_checked,
         external_refs_skipped: 0,
         amendments_applied: 0,

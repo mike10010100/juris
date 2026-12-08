@@ -50,6 +50,8 @@ pub mod diff;
 pub mod emitter;
 /// Plain-language legal determination and Z3 counterfactual challenge report engine (`juris explain`).
 pub mod explain;
+/// Automated zero-config statutory loophole, cliff, arbitrage, and dead-law hunter (`juris hunt`).
+pub mod hunt;
 /// Z3 `MaxSMT` statutory optimization (`juris optimize`) for worst-case cliffs, penalties, and bounds.
 pub mod optimize;
 /// Pluggable SMT-LIB2 solver discovery and execution (`z3`, `cvc5`, `uv` `z3-solver`, fallback).
@@ -68,6 +70,7 @@ pub use diff::{
     VerifyRegression, diff_programs,
 };
 pub use explain::{AdjudicationSummary, ChallengePath, ExplainReport, explain_rule};
+pub use hunt::{HuntFinding, HuntFindingKind, HuntOptions, HuntReport, HuntSeverity, hunt_program};
 pub use juris_syntax::ast::OptimizeDirection;
 pub use optimize::{
     OptimizationReport, OptimizeItemResult, OptimizeOutcome, RuleOptimizeOptions, optimize_program,
@@ -956,5 +959,210 @@ verify "2029 contradiction yields ISO date counterexample" {
         );
         let memo = erep.render_plain_language();
         assert!(memo.contains("How to Challenge or Change This Outcome"));
+    }
+
+    #[test]
+    fn z3_hunt_detects_dead_branches_vacuous_guards_shadowed_discretion_cliffs_emtr_and_splitting()
+    {
+        let src = r#"
+enum Tier { Low, High }
+
+// H001 (dead else-branch) + H002 (vacuous require guard on bounded input)
+pure rule dead_and_vacuous(x: Money<USD> in $100.00..=$1_000.00) -> Money<USD> {
+    require x >= $50.00 else return $0.00;
+    if x < $10.00 {
+        $999.00
+    } else {
+        x * 10%
+    }
+}
+
+// H001 (unreachable match arm after wildcard)
+pure rule dead_match(t: Tier) -> Int {
+    match t {
+        Tier::Low => 1,
+        _ => 2,
+        Tier::High => 3,
+    }
+}
+
+// H003 (shadowed safe_harbor) + H004 (100% covered discretionary block)
+rule shadowed_discretion(area: SqFt) -> Bool ! Discretionary<ZoningBoard> {
+    discretionary("BMC § 10") adjudicator ZoningBoard returns Bool {
+        safe_harbor "Under 1000" when area <= 1000.sqft => true;
+        safe_harbor "Subsumed Under 500" when area <= 500.sqft => true;
+        safe_harbor "Over 1000" when area > 1000.sqft => false;
+        ask("Unreachable variance?")
+    }
+}
+
+// H005 (Benefit Cliff: loses $5,000 on +$1) + H007 (Splitting Arbitrage)
+pure rule subsidy_cliff(income: Money<USD>) -> Money<USD> {
+    if income <= $50_000.00 { $5_000.00 } else { $0.00 }
+}
+
+// H006 (Extreme Marginal Tax Spike: +$4,000 surtax notch on +$1) + H007 (Super-additive splitting)
+pure rule surtax_notch(income: Money<USD>) -> Money<USD> {
+    if income > $100_000.00 { income * 20% + $4_000.00 } else { income * 10% }
+}
+
+// Clean linear proportional rule: 0 findings!
+pure rule clean_flat_tax(income: Money<USD>) -> Money<USD> {
+    income * 15%
+}
+
+// Clean multi-argument affine rule: 0 findings (4-point Cauchy check ignores unrelated constant offset)!
+pure rule clean_multi_arg_linear(income: Money<USD>, flat_fee: Money<USD>) -> Money<USD> {
+    income * 10% + flat_fee
+}
+"#;
+        let prog = check_program(&parse_source(src, "hunt_suite.law").unwrap()).unwrap();
+        let report = hunt_program(&prog, &HuntOptions::default());
+
+        let has = |rule: &str, kind: HuntFindingKind| {
+            report
+                .findings
+                .iter()
+                .any(|f| f.rule_name == rule && f.kind == kind)
+        };
+
+        assert!(
+            has("dead_and_vacuous", HuntFindingKind::VacuousCondition),
+            "expected H002 VacuousCondition on dead_and_vacuous: {:?}",
+            report.findings
+        );
+        assert!(
+            has("dead_and_vacuous", HuntFindingKind::DeadBranch),
+            "expected H001 DeadBranch on dead_and_vacuous: {:?}",
+            report.findings
+        );
+        assert!(
+            has("dead_match", HuntFindingKind::DeadBranch),
+            "expected H001 DeadBranch on dead_match: {:?}",
+            report.findings
+        );
+        assert!(
+            has("shadowed_discretion", HuntFindingKind::ShadowedSafeHarbor),
+            "expected H003 ShadowedSafeHarbor: {:?}",
+            report.findings
+        );
+        assert!(
+            has(
+                "shadowed_discretion",
+                HuntFindingKind::ShadowedDiscretionary
+            ),
+            "expected H004 ShadowedDiscretionary: {:?}",
+            report.findings
+        );
+        assert!(
+            has(
+                "subsidy_cliff",
+                HuntFindingKind::BenefitCliffOrNonMonotonicity
+            ),
+            "expected H005 BenefitCliff on subsidy_cliff: {:?}",
+            report.findings
+        );
+        assert!(
+            has("subsidy_cliff", HuntFindingKind::SplittingArbitrage),
+            "expected H007 SplittingArbitrage on subsidy_cliff: {:?}",
+            report.findings
+        );
+        assert!(
+            has("surtax_notch", HuntFindingKind::ExtremeMarginalRate),
+            "expected H006 ExtremeMarginalRate on surtax_notch: {:?}",
+            report.findings
+        );
+        assert!(
+            has("surtax_notch", HuntFindingKind::SplittingArbitrage),
+            "expected H007 SplittingArbitrage on surtax_notch: {:?}",
+            report.findings
+        );
+        assert!(
+            !report
+                .findings
+                .iter()
+                .any(|f| f.rule_name == "clean_flat_tax" || f.rule_name == "clean_multi_arg_linear"),
+            "clean affine/proportional rules must yield 0 findings: {:?}",
+            report.findings
+        );
+    }
+
+    #[test]
+    fn z3_verifies_circuit_split_synthesis_harmonization_and_zombie_precedent() {
+        let split_src = r#"
+holding old_scotus court SupremeCourt decided 1984-06-25;
+holding new_scotus court SupremeCourt decided 2024-06-28 overrules old_scotus;
+holding zombie_trial court Trial(SDNY) decided 2025-01-01 follows old_scotus;
+
+holding ca2_test
+  court Appellate(CA2)
+  decided 2024-09-01
+  interprets "IRC §162(a)"
+  (x: Money<USD>, remote: Bool) -> Bool
+{
+    !remote && x <= $10_000.00
+}
+
+holding ca9_test
+  court Appellate(CA9)
+  decided 2024-10-01
+  interprets "IRC §162(a)"
+  (x: Money<USD>, remote: Bool) -> Bool
+{
+    x <= $20_000.00
+}
+
+verify "Detect zombie precedent" { no_zombie_precedent }
+verify "Synthesize circuit split witness" { no_circuit_split on "IRC §162(a)" }
+"#;
+        let prog = check_program(&parse_source(split_src, "split.law").unwrap()).unwrap();
+        let rep = verify_program(&prog);
+        assert_eq!(rep.failed, 2);
+        assert_eq!(rep.results[0].outcome, VerifyOutcome::FailedStatic);
+        assert!(
+            rep.results[0]
+                .counterexample
+                .as_ref()
+                .unwrap()
+                .contains_key("holding::zombie_trial")
+        );
+        assert_eq!(rep.results[1].outcome, VerifyOutcome::CounterexampleFound);
+        let ce = rep.results[1].counterexample.as_ref().unwrap();
+        assert!(ce.contains_key("ruling[CA2]"));
+        assert!(ce.contains_key("ruling[CA9]"));
+        assert_ne!(ce.get("ruling[CA2]"), ce.get("ruling[CA9]"));
+
+        // Clean harmonized circuits -> both properties PROVED!
+        let clean_src = r#"
+holding old_scotus court SupremeCourt decided 1984-06-25;
+holding new_scotus court SupremeCourt decided 2024-06-28 overrules old_scotus;
+
+holding ca2_clean
+  court Appellate(CA2)
+  decided 2025-01-01
+  interprets "IRC §162(a)"
+  follows new_scotus
+  (x: Money<USD>, ok: Bool) -> Bool
+{
+    ok && x <= $10_000.00
+}
+
+holding ca9_clean
+  court Appellate(CA9)
+  decided 2025-01-15
+  interprets "IRC §162(a)"
+  follows new_scotus
+  (x: Money<USD>, ok: Bool) -> Bool
+{
+    if x > $10_000.00 { false } else { ok }
+}
+
+verify "Zero zombies" { no_zombie_precedent }
+verify "Harmonized circuits" { no_circuit_split on "IRC §162(a)" }
+"#;
+        let cprog = check_program(&parse_source(clean_src, "clean_split.law").unwrap()).unwrap();
+        let crep = verify_program(&cprog);
+        assert!(crep.all_passed(), "expected all passed, got: {crep:?}");
+        assert_eq!(crep.proved, 2);
     }
 }

@@ -27,6 +27,8 @@ pub enum TraceKind {
     SafeHarborMatched,
     /// Supplied human/agency Oracle ruling resolved a `discretionary` block.
     DiscretionaryOracleUsed,
+    /// Binding live case-law holding resolved a `discretionary` block for the active forum court.
+    PrecedentApplied,
     /// Evaluation suspended at a `discretionary` block awaiting human adjudication.
     DiscretionarySuspended,
     /// Rebuttable presumption held by default.
@@ -98,6 +100,19 @@ impl ProofTrace {
                 out,
                 "Safe Harbors Bypassed Discretion: {}",
                 self.safe_harbors_used.join(", ")
+            );
+        }
+        let precedents_used: Vec<&str> = self
+            .entries
+            .iter()
+            .filter(|e| e.kind == TraceKind::PrecedentApplied)
+            .map(|e| e.rule.as_str())
+            .collect();
+        if !precedents_used.is_empty() {
+            let _ = writeln!(
+                out,
+                "Binding Precedent Applied: {}",
+                precedents_used.join(", ")
             );
         }
         if !self.citations_touched.is_empty() {

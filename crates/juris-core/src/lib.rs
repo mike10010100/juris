@@ -58,6 +58,8 @@ pub mod lint;
 pub mod loader;
 /// `juris.toml` legal package manifest parser and discovery utilities.
 pub mod manifest;
+/// Judicial precedent hierarchy, zombie-precedent tainting, and circuit-split analysis.
+pub mod precedent;
 /// Canonical resolved type representation and evidentiary lattice subtyping.
 pub mod types;
 /// Streaming official legislative XML ingester (OLRC USLM, Congress.gov Bill DTD, and eCFR).
@@ -67,13 +69,18 @@ pub use audit::{AuditReport, audit_program};
 pub use checker::{CheckDiagnostic, ModuleCheckInput, check_program, check_program_units};
 pub use decimal::ExactDecimal;
 pub use graph::StatuteGraph;
-pub use ir::CheckedProgram;
+pub use ir::{CheckedHolding, CheckedProgram, PrecedentStatus};
 pub use lint::{
     LintBasis, LintFinding, LintKind, LintReport, LintSeverity, lint_bill_against_corpus,
     lint_checked_program, lint_corpus,
 };
 pub use loader::{LoadError, LoadedWorkspace, load_and_check_path};
 pub use manifest::{JurisManifest, ManifestError, PackageSummary, discover_manifest};
+pub use precedent::{
+    CircuitSplitCandidate, ZombiePrecedentFinding, compute_holding_statuses, court_binds_forum,
+    find_appellate_split_candidates, find_zombie_precedents, holding_status_as_of,
+    resolve_binding_holding_for_court,
+};
 pub use types::Ty;
 pub use xml_ingest::{
     CrossRef, CrossRefKind, IngestOptions, ProvisionNode, ProvisionStatus, QuotedInsertion,
@@ -612,5 +619,92 @@ pure rule b(x: Int) -> Int { a(x) }
         );
         let lean_clean = rev_rep.to_lean4_certificate("HR930Revised");
         assert!(lean_clean.contains("theorem structural_lint_clean : lintFaults = [] := by"));
+    }
+
+    #[test]
+    fn enforces_court_hierarchy_anachronism_cycles_zombies_and_bitemporal_precedent() {
+        // 1. E0701: Lower court / sibling circuit cannot overrule SupremeCourt or another circuit
+        let bad_hier = r"
+holding scotus_base court SupremeCourt decided 1984-06-25;
+holding rogue_trial court Trial(SDNY) decided 2025-01-01 overrules scotus_base;
+holding ca2_rule court Appellate(CA2) decided 2020-01-01;
+holding rogue_ca9 court Appellate(CA9) decided 2024-01-01 overrules ca2_rule;
+";
+        let errs = check_program(&parse_source(bad_hier, "bad_hier.law").unwrap())
+            .expect_err("lower court and sibling circuit overrides must fail E0701");
+        let e701_count = errs.iter().filter(|e| e.code == "E0701").count();
+        assert_eq!(e701_count, 2, "expected 2 E0701 errors, got: {errs:?}");
+
+        // 2. E0702 unknown holding, E0703 anachronistic overrule, E0704 cycle
+        let bad_refs = r"
+holding future_case court SupremeCourt decided 2025-01-01;
+holding past_case court SupremeCourt decided 2020-01-01 overrules future_case follows missing_h;
+holding cyc_a court Appellate(CA2) decided 2021-01-01 follows cyc_b;
+holding cyc_b court Appellate(CA2) decided 2022-01-01 follows cyc_a;
+";
+        let errs2 = check_program(&parse_source(bad_refs, "bad_refs.law").unwrap())
+            .expect_err("unknown/anachronistic/cyclic holdings must fail");
+        assert!(errs2.iter().any(|e| e.code == "E0702"), "{errs2:?}");
+        assert!(errs2.iter().any(|e| e.code == "E0703"), "{errs2:?}");
+        assert!(errs2.iter().any(|e| e.code == "E0704"), "{errs2:?}");
+
+        // 3. Valid overruling, statutory abrogation, transitive zombie taint (L012), graph edges & bitemporal lookup
+        let valid_src = r#"
+holding chevron court SupremeCourt decided 1984-06-25;
+holding loper court SupremeCourt decided 2024-06-28 overrules chevron;
+holding smith court SupremeCourt decided 1990-04-17 abrogated_by "RFRA" on 1993-11-16;
+holding hop1 court Trial(SDNY) decided 2025-01-01 follows chevron;
+holding hop2 court Trial(EDNY) decided 2025-02-01 follows hop1;
+pure rule agency_reg(x: Bool) -> Bool follows smith { x }
+"#;
+        let prog = check_program(&parse_source(valid_src, "prec.law").unwrap()).unwrap();
+        let audit = audit_program(&prog);
+        assert_eq!(audit.total_holdings, 5);
+        assert_eq!(audit.overruled_holdings.len(), 1);
+        assert_eq!(audit.abrogated_holdings.len(), 1);
+        assert_eq!(audit.zombie_precedents.len(), 3);
+
+        let lint = lint_checked_program(&prog);
+        assert_eq!(
+            lint.findings
+                .iter()
+                .filter(|f| f.kind == LintKind::ZombiePrecedent)
+                .count(),
+            3
+        );
+
+        let graph = StatuteGraph::from_program(&prog);
+        assert!(
+            graph
+                .normative_edges
+                .iter()
+                .any(|e| e.kind == crate::graph::NormativeEdgeKind::Overrules)
+        );
+        assert!(
+            graph
+                .normative_edges
+                .iter()
+                .any(|e| e.kind == crate::graph::NormativeEdgeKind::Abrogates)
+        );
+
+        let chev = prog.find_holding("chevron").unwrap();
+        let d2020 = juris_syntax::ast::DateValue {
+            year: 2020,
+            month: 1,
+            day: 1,
+        };
+        let d2025 = juris_syntax::ast::DateValue {
+            year: 2025,
+            month: 1,
+            day: 1,
+        };
+        assert_eq!(
+            holding_status_as_of(&prog, chev, d2020),
+            Some(PrecedentStatus::GoodLaw)
+        );
+        assert!(matches!(
+            holding_status_as_of(&prog, chev, d2025),
+            Some(PrecedentStatus::Overruled { .. })
+        ));
     }
 }

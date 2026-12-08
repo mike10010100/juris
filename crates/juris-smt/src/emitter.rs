@@ -1,14 +1,66 @@
 use juris_core::bitemporal::resolve_rule_family;
 use juris_core::date::duration_to_hours;
 use juris_core::decimal::ExactDecimal;
-use juris_core::ir::{CheckedProgram, CheckedRule};
+use juris_core::ir::{CheckedHolding, CheckedProgram, CheckedRule};
 use juris_core::types::Ty;
 use juris_syntax::ast::{
     BinaryOp, Block, DateValue, Expr, ExprKind, MatchArm, Pattern, PhysicalUnit, Stmt, TypeExpr,
     UnaryOp,
 };
+use juris_syntax::span::Span;
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
+
+/// Classification of a structural branch or guard site recorded for dead-law hunting.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ProbeKind {
+    /// `if cond { ... }` then-branch reachability.
+    IfThen,
+    /// `if cond { ... } else { ... }` else-branch reachability.
+    IfElse,
+    /// `if cond { ... }` (without else) tautology check.
+    IfNoElseVacuous,
+    /// `require cond else ...` early-return reachability (if unsat, guard is vacuous).
+    RequireElse,
+    /// `require cond else ...` continuation reachability (if unsat, everything after `require` is dead).
+    RequireContinue,
+    /// Individual `match` arm reachability (`arm_index` is 1-based).
+    MatchArm {
+        /// 1-based arm index.
+        arm_index: usize,
+        /// Rendered pattern text.
+        pattern_label: String,
+    },
+    /// Individual `safe_harbor` reachability inside a `discretionary` block.
+    SafeHarbor {
+        /// Enclosing discretionary citation.
+        citation: String,
+        /// Safe-harbor label.
+        harbor_name: String,
+    },
+    /// Fallthrough (`ask(...)`) reachability of a `discretionary` block past all safe harbors.
+    DiscretionaryFallthrough {
+        /// Discretionary citation.
+        citation: String,
+        /// Owning adjudicator.
+        adjudicator: String,
+    },
+}
+
+/// Self-contained SMT reachability probe recorded at a rule branch, guard, match arm, or safe harbor.
+#[derive(Debug, Clone)]
+pub struct ReachabilityProbe {
+    /// Probe classification.
+    pub kind: ProbeKind,
+    /// Human-readable site label.
+    pub label: String,
+    /// Source span of the site.
+    pub span: Span,
+    /// Closed SMT-LIB2 boolean formula for the enclosing path condition (parent reachability).
+    pub parent_path_smt: String,
+    /// Closed SMT-LIB2 boolean formula for reaching this specific site.
+    pub reach_smt: String,
+}
 
 /// Default maximum length for quantified symbolic `List<T>` / `Map<K, V>` variables in SMT lowering.
 pub const DEFAULT_SMT_LIST_BOUND: usize = 4;
@@ -43,6 +95,12 @@ pub struct SmtEmitter<'a> {
     pub shared_discretionary: BTreeMap<String, String>,
     /// Path-guarded SMT boolean formulas indicating when a `discretionary` block falls through past all safe harbors.
     pub discretionary_triggers: Vec<String>,
+    /// When `true`, records top-level branch/guard/safe-harbor [`ReachabilityProbe`]s for `juris hunt`.
+    pub record_probes: bool,
+    /// Recorded reachability probes captured when `record_probes` is enabled.
+    pub probes: Vec<ReachabilityProbe>,
+    /// Nesting depth of inlined helper rules (`0` = root rule being analyzed).
+    inline_depth: usize,
     path_cond: Vec<String>,
     /// Active SMT `(let ...)` stack so top-level `discretionary_triggers` remain self-contained.
     let_stack: Vec<(String, String)>,
@@ -70,6 +128,9 @@ impl<'a> SmtEmitter<'a> {
             temporal_snapshot: None,
             shared_discretionary: BTreeMap::new(),
             discretionary_triggers: Vec::new(),
+            record_probes: false,
+            probes: Vec::new(),
+            inline_depth: 0,
             path_cond: Vec::new(),
             let_stack: Vec::new(),
             fixpoint_depth: BTreeMap::new(),
@@ -98,6 +159,9 @@ impl<'a> SmtEmitter<'a> {
             temporal_snapshot,
             shared_discretionary,
             discretionary_triggers: Vec::new(),
+            record_probes: false,
+            probes: Vec::new(),
+            inline_depth: 0,
             path_cond: Vec::new(),
             let_stack: Vec::new(),
             fixpoint_depth: BTreeMap::new(),
@@ -195,6 +259,38 @@ impl<'a> SmtEmitter<'a> {
             }
         }
         expr
+    }
+
+    fn current_path_formula(&self) -> String {
+        let raw = match self.path_cond.len() {
+            0 => "true".to_string(),
+            1 => self.path_cond[0].clone(),
+            _ => format!("(and {})", self.path_cond.join(" ")),
+        };
+        self.wrap_active_lets(raw)
+    }
+
+    fn push_probe(&mut self, kind: ProbeKind, label: String, span: Span, extra_conds: &[String]) {
+        if !self.record_probes || self.inline_depth > 0 {
+            return;
+        }
+        let parent_path_smt = self.current_path_formula();
+        let mut all = Vec::with_capacity(self.path_cond.len() + extra_conds.len());
+        all.extend(self.path_cond.iter().cloned());
+        all.extend(extra_conds.iter().cloned());
+        let raw_reach = match all.len() {
+            0 => "true".to_string(),
+            1 => all[0].clone(),
+            _ => format!("(and {})", all.join(" ")),
+        };
+        let reach_smt = self.wrap_active_lets(raw_reach);
+        self.probes.push(ReachabilityProbe {
+            kind,
+            label,
+            span,
+            parent_path_smt,
+            reach_smt,
+        });
     }
 
     /// Return an SMT boolean formula that holds iff execution falls through into at least one
@@ -600,17 +696,35 @@ impl<'a> SmtEmitter<'a> {
                 else_branch,
             } => {
                 let c = self.emit_expr(cond, env)?.as_atom()?;
+                self.push_probe(
+                    ProbeKind::IfThen,
+                    "if then-branch".to_string(),
+                    then_branch.span.clone(),
+                    std::slice::from_ref(&c),
+                );
                 self.path_cond.push(c.clone());
                 let t = self.emit_block(then_branch, env)?;
                 self.path_cond.pop();
-                let e = match else_branch {
-                    Some(eb) => {
-                        self.path_cond.push(format!("(not {c})"));
-                        let ev = self.emit_expr(eb, env)?;
-                        self.path_cond.pop();
-                        ev
-                    }
-                    None => SmtVal::Atom("0.0".to_string()),
+                let not_c = format!("(not {c})");
+                let e = if let Some(eb) = else_branch {
+                    self.push_probe(
+                        ProbeKind::IfElse,
+                        "if else-branch".to_string(),
+                        eb.span.clone(),
+                        std::slice::from_ref(&not_c),
+                    );
+                    self.path_cond.push(not_c);
+                    let ev = self.emit_expr(eb, env)?;
+                    self.path_cond.pop();
+                    ev
+                } else {
+                    self.push_probe(
+                        ProbeKind::IfNoElseVacuous,
+                        "if condition (no else)".to_string(),
+                        cond.span.clone(),
+                        std::slice::from_ref(&not_c),
+                    );
+                    SmtVal::Atom("0.0".to_string())
                 };
                 ite_smt_val(&c, t, e)
             }
@@ -638,15 +752,37 @@ impl<'a> SmtEmitter<'a> {
 
                 let mut sh_conds = Vec::with_capacity(d.safe_harbors.len());
                 let mut sh_pairs = Vec::with_capacity(d.safe_harbors.len());
+                let mut prior_negated: Vec<String> = Vec::with_capacity(d.safe_harbors.len());
                 for sh in &d.safe_harbors {
                     let cond = self.emit_expr(&sh.condition, env)?.as_atom()?;
+                    let mut sh_extra = prior_negated.clone();
+                    sh_extra.push(cond.clone());
+                    self.push_probe(
+                        ProbeKind::SafeHarbor {
+                            citation: d.citation.clone(),
+                            harbor_name: sh.name.clone(),
+                        },
+                        format!("safe_harbor \"{}\"", sh.name),
+                        sh.span.clone(),
+                        &sh_extra,
+                    );
                     let res = self.emit_expr(&sh.result, env)?.as_atom()?;
+                    prior_negated.push(format!("(not {cond})"));
                     sh_conds.push(cond.clone());
                     sh_pairs.push((cond, res));
                 }
 
                 // Path-sensitive discretionary fallthrough condition:
                 // all enclosing branch guards hold AND none of the safe harbors matched.
+                self.push_probe(
+                    ProbeKind::DiscretionaryFallthrough {
+                        citation: d.citation.clone(),
+                        adjudicator: d.adjudicator.clone(),
+                    },
+                    format!("discretionary(\"{}\") fallthrough", d.citation),
+                    expr.span.clone(),
+                    &prior_negated,
+                );
                 let mut trigger_parts = self.path_cond.clone();
                 for c in &sh_conds {
                     trigger_parts.push(format!("(not {c})"));
@@ -853,10 +989,17 @@ impl<'a> SmtEmitter<'a> {
                     }
                     "evidence" if !args.is_empty() => self.emit_expr(&args[0], env),
                     _ => {
-                        let rule = self
-                            .resolve_called_rule(name)
-                            .ok_or_else(|| format!("undefined rule `{name}` in SMT"))?;
-                        self.inline_rule(rule, args, env)
+                        if let Some(rule) = self.resolve_called_rule(name) {
+                            self.inline_rule(rule, args, env)
+                        } else if let Some(holding) = self
+                            .program
+                            .find_holding(name)
+                            .filter(|h| h.decl.body.is_some())
+                        {
+                            self.inline_holding(holding, args, env)
+                        } else {
+                            Err(format!("undefined rule or holding `{name}` in SMT"))
+                        }
                     }
                 }
             }
@@ -929,7 +1072,9 @@ impl<'a> SmtEmitter<'a> {
         }
         let stack_mark = self.let_stack.len();
         self.let_stack.extend(bindings.iter().cloned());
+        self.inline_depth += 1;
         let body = self.emit_block(&rule.decl.body, &rule_env);
+        self.inline_depth = self.inline_depth.saturating_sub(1);
         self.let_stack.truncate(stack_mark);
         for (pname, old) in prev_types {
             if let Some(t) = old {
@@ -966,6 +1111,80 @@ impl<'a> SmtEmitter<'a> {
         if rule.decl.is_fixpoint {
             self.fixpoint_depth.remove(&rule.name);
         }
+        for (pname, old) in prev_types {
+            if let Some(t) = old {
+                self.var_types.insert(pname, t);
+            } else {
+                self.var_types.remove(&pname);
+            }
+        }
+        Ok(wrap_val_with_lets(body?, &bindings))
+    }
+
+    /// Inline an executable judicial [`CheckedHolding`]'s body into the current SMT formula.
+    pub fn inline_holding(
+        &mut self,
+        holding: &CheckedHolding,
+        args: &[Expr],
+        caller_env: &BTreeMap<String, SmtVal>,
+    ) -> Result<SmtVal, String> {
+        let body_block = holding
+            .decl
+            .body
+            .as_ref()
+            .ok_or_else(|| format!("holding `{}` has no executable body", holding.name))?;
+        let mut h_env = BTreeMap::new();
+        let mut bindings: Vec<(String, String)> = Vec::new();
+        let mut prev_types = Vec::new();
+        for ((pname, pty), arg) in holding.param_types.iter().zip(args.iter()) {
+            let val = self.emit_expr(arg, caller_env)?;
+            let bound = self.bind_val_ssa("harg", val, &mut bindings);
+            h_env.insert(pname.clone(), bound);
+            let old = self
+                .var_types
+                .insert(pname.clone(), pty.base_type().clone());
+            prev_types.push((pname.clone(), old));
+        }
+        let stack_mark = self.let_stack.len();
+        self.let_stack.extend(bindings.iter().cloned());
+        self.inline_depth += 1;
+        let body = self.emit_block(body_block, &h_env);
+        self.inline_depth = self.inline_depth.saturating_sub(1);
+        self.let_stack.truncate(stack_mark);
+        for (pname, old) in prev_types {
+            if let Some(t) = old {
+                self.var_types.insert(pname, t);
+            } else {
+                self.var_types.remove(&pname);
+            }
+        }
+        Ok(wrap_val_with_lets(body?, &bindings))
+    }
+
+    /// Inline an executable judicial [`CheckedHolding`]'s body with pre-bound symbolic arguments.
+    pub fn inline_holding_with_vals(
+        &mut self,
+        holding: &CheckedHolding,
+        vals: Vec<(String, SmtVal)>,
+    ) -> Result<SmtVal, String> {
+        let body_block = holding
+            .decl
+            .body
+            .as_ref()
+            .ok_or_else(|| format!("holding `{}` has no executable body", holding.name))?;
+        let mut h_env = BTreeMap::new();
+        let mut bindings: Vec<(String, String)> = Vec::new();
+        let mut prev_types = Vec::new();
+        for ((k, v), (_, pty)) in vals.into_iter().zip(holding.param_types.iter()) {
+            let bound = self.bind_val_ssa("harg", v, &mut bindings);
+            let old = self.var_types.insert(k.clone(), pty.base_type().clone());
+            prev_types.push((k.clone(), old));
+            h_env.insert(k, bound);
+        }
+        let stack_mark = self.let_stack.len();
+        self.let_stack.extend(bindings.iter().cloned());
+        let body = self.emit_block(body_block, &h_env);
+        self.let_stack.truncate(stack_mark);
         for (pname, old) in prev_types {
             if let Some(t) = old {
                 self.var_types.insert(pname, t);
@@ -1481,10 +1700,25 @@ impl<'a> SmtEmitter<'a> {
                 Ok(wrap_val_with_lets(cont?, &bindings))
             }
             Stmt::Require {
-                cond, else_expr, ..
+                cond,
+                else_expr,
+                span,
             } => {
                 let c = self.emit_expr(cond, env)?.as_atom()?;
-                self.path_cond.push(format!("(not {c})"));
+                let not_c = format!("(not {c})");
+                self.push_probe(
+                    ProbeKind::RequireElse,
+                    "require guard early-return".to_string(),
+                    span.clone(),
+                    std::slice::from_ref(&not_c),
+                );
+                self.push_probe(
+                    ProbeKind::RequireContinue,
+                    "post-require continuation".to_string(),
+                    span.clone(),
+                    std::slice::from_ref(&c),
+                );
+                self.path_cond.push(not_c);
                 let else_v = self.emit_expr(else_expr, env)?;
                 self.path_cond.pop();
                 self.path_cond.push(c.clone());
@@ -1519,8 +1753,53 @@ impl<'a> SmtEmitter<'a> {
             _ => return Err("match scrutinee must be scalar or enum in SMT".to_string()),
         };
 
-        let mut acc: Option<SmtVal> = None;
-        for arm in arms.iter().rev() {
+        let mut prior_negated: Vec<String> = Vec::with_capacity(arms.len());
+        let mut evaluated_arms: Vec<(Option<String>, SmtVal)> = Vec::with_capacity(arms.len());
+        for (idx, arm) in arms.iter().enumerate() {
+            let (arm_cond, pat_label) = match &arm.pattern {
+                Pattern::Variant { path, .. } => {
+                    let tag = if path.len() == 2 {
+                        self.program
+                            .enums
+                            .get(&path[0])
+                            .and_then(|e| e.variants.iter().position(|(v, _)| v == &path[1]))
+                            .unwrap_or(0)
+                    } else {
+                        0
+                    };
+                    (Some(format!("(= {tag_expr} {tag})")), path.join("::"))
+                }
+                Pattern::IntLit(i) => {
+                    let lit = if *i < 0 {
+                        format!("(- {})", -i)
+                    } else {
+                        i.to_string()
+                    };
+                    (Some(format!("(= {tag_expr} {lit})")), i.to_string())
+                }
+                Pattern::BoolLit(b) => (Some(format!("(= {tag_expr} {b})")), b.to_string()),
+                Pattern::StringLit(s) => {
+                    let lit = smt_string_lit(s);
+                    (Some(format!("(= {tag_expr} {lit})")), format!("\"{s}\""))
+                }
+                Pattern::Wildcard => (None, "_".to_string()),
+                Pattern::Ident(v) => (None, v.clone()),
+            };
+
+            let mut arm_extra = prior_negated.clone();
+            if let Some(c) = &arm_cond {
+                arm_extra.push(c.clone());
+            }
+            self.push_probe(
+                ProbeKind::MatchArm {
+                    arm_index: idx + 1,
+                    pattern_label: pat_label.clone(),
+                },
+                format!("match arm #{} (`{pat_label}`)", idx + 1),
+                arm.span.clone(),
+                &arm_extra,
+            );
+
             let mut arm_env = env.clone();
             let mut prev_var_ty: Option<(String, Option<Ty>)> = None;
             if let Pattern::Variant { path, binding } = &arm.pattern
@@ -1545,7 +1824,11 @@ impl<'a> SmtEmitter<'a> {
                 arm_env.insert(var.clone(), scrutinee.clone());
             }
 
+            let saved_path_len = self.path_cond.len();
+            self.path_cond.extend(arm_extra);
             let body = self.emit_expr(&arm.body, &arm_env)?;
+            self.path_cond.truncate(saved_path_len);
+
             if let Some((bvar, old)) = prev_var_ty {
                 if let Some(t) = old {
                     self.var_types.insert(bvar, t);
@@ -1554,35 +1837,18 @@ impl<'a> SmtEmitter<'a> {
                 }
             }
 
-            acc = Some(match (&arm.pattern, acc) {
-                (Pattern::Variant { path, .. }, Some(else_e)) => {
-                    let tag = if path.len() == 2 {
-                        self.program
-                            .enums
-                            .get(&path[0])
-                            .and_then(|e| e.variants.iter().position(|(v, _)| v == &path[1]))
-                            .unwrap_or(0)
-                    } else {
-                        0
-                    };
-                    ite_smt_val(&format!("(= {tag_expr} {tag})"), body, else_e)?
-                }
-                (Pattern::IntLit(i), Some(else_e)) => {
-                    let lit = if *i < 0 {
-                        format!("(- {})", -i)
-                    } else {
-                        i.to_string()
-                    };
-                    ite_smt_val(&format!("(= {tag_expr} {lit})"), body, else_e)?
-                }
-                (Pattern::BoolLit(b), Some(else_e)) => {
-                    ite_smt_val(&format!("(= {tag_expr} {b})"), body, else_e)?
-                }
-                (Pattern::StringLit(s), Some(else_e)) => {
-                    let lit = smt_string_lit(s);
-                    ite_smt_val(&format!("(= {tag_expr} {lit})"), body, else_e)?
-                }
-                _ => body,
+            match &arm_cond {
+                Some(c) => prior_negated.push(format!("(not {c})")),
+                None => prior_negated.push("false".to_string()),
+            }
+            evaluated_arms.push((arm_cond, body));
+        }
+
+        let mut acc: Option<SmtVal> = None;
+        for (cond_opt, body) in evaluated_arms.into_iter().rev() {
+            acc = Some(match (cond_opt, acc) {
+                (Some(c), Some(else_e)) => ite_smt_val(&c, body, else_e)?,
+                (_, _) => body,
             });
         }
         acc.ok_or_else(|| "empty match in SMT".to_string())
@@ -1761,7 +2027,8 @@ fn smt_string_lit(s: &str) -> String {
     format!("\"{}\"", s.replace('"', "\"\""))
 }
 
-fn smt_val_eq(program: &CheckedProgram, a: &SmtVal, b: &SmtVal) -> Result<String, String> {
+/// Emit an SMT-LIB2 boolean equality formula comparing two [`SmtVal`] values.
+pub fn smt_val_eq(program: &CheckedProgram, a: &SmtVal, b: &SmtVal) -> Result<String, String> {
     match (a, b) {
         (SmtVal::Atom(x), SmtVal::Atom(y)) => Ok(format!("(= {x} {y})")),
         (SmtVal::Struct { fields: fa, .. }, SmtVal::Struct { fields: fb, .. }) => {

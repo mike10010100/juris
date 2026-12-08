@@ -1,11 +1,11 @@
 use crate::ast::{
-    ActionPattern, AdjudicatorDecl, Attribute, AuthorityDecl, AuthorityTier, BinaryOp, Block,
-    BreachHandler, BurdenSpec, DateValue, DeadlineSpec, DeonticClause, DeonticDecl,
-    DiscretionaryExpr, DomainDecl, DurationUnit, EffectSpec, EnumDecl, EnumVariant,
-    EvidenceStandard, Expr, ExprKind, FieldDef, FixpointSpec, ImportDecl, Item, MatchArm, NormKind,
-    OptimizeDecl, OptimizeDirection, Param, PartyDecl, Pattern, PhysicalUnit, QuantVar, RepealDecl,
-    RuleDecl, SafeHarbor, Stmt, StructDecl, TemporalSpec, TestDecl, TypeExpr, UnaryOp, VerifyDecl,
-    VerifyKind,
+    AbrogationSpec, ActionPattern, AdjudicatorDecl, Attribute, AuthorityDecl, AuthorityTier,
+    BinaryOp, Block, BreachHandler, BurdenSpec, CourtTier, DateValue, DeadlineSpec, DeonticClause,
+    DeonticDecl, DiscretionaryExpr, DomainDecl, DurationUnit, EffectSpec, EnumDecl, EnumVariant,
+    EvidenceStandard, Expr, ExprKind, FieldDef, FixpointSpec, HoldingDecl, ImportDecl, Item,
+    MatchArm, NormKind, OptimizeDecl, OptimizeDirection, Param, PartyDecl, Pattern, PhysicalUnit,
+    QuantVar, RepealDecl, RuleDecl, SafeHarbor, Stmt, StructDecl, TemporalSpec, TestDecl, TypeExpr,
+    UnaryOp, VerifyDecl, VerifyKind,
 };
 use crate::span::Span;
 use crate::token::{Token, TokenKind};
@@ -247,6 +247,9 @@ impl Parser {
             TokenKind::Pure | TokenKind::Rule | TokenKind::Fixpoint => {
                 self.parse_rule_decl(attrs).map(|r| Item::Rule(Box::new(r)))
             }
+            TokenKind::Ident(s) if s == "holding" => self
+                .parse_holding_decl(attrs)
+                .map(|h| Item::Holding(Box::new(h))),
             TokenKind::Repeals => self.parse_repeal_decl(attrs).map(Item::Repeal),
             TokenKind::Deontic => self.parse_deontic_decl(attrs).map(Item::Deontic),
             TokenKind::Verify => self.parse_verify_decl(attrs).map(Item::Verify),
@@ -570,6 +573,7 @@ impl Parser {
         let mut domain = None;
         let mut overrides = None;
         let mut amends = None;
+        let mut follows = Vec::new();
         let mut grandfather_if = None;
         let mut priority = None;
         let mut max_iters = 100usize;
@@ -599,6 +603,16 @@ impl Parser {
                     self.bump();
                     let (target, _) = self.parse_qualified_ident("amended rule name")?;
                     amends = Some(target);
+                }
+                TokenKind::Ident(kw) if kw == "follows" => {
+                    self.bump();
+                    loop {
+                        let (target, _) = self.parse_qualified_ident("holding name")?;
+                        follows.push(target);
+                        if !self.eat(&TokenKind::Comma) {
+                            break;
+                        }
+                    }
                 }
                 TokenKind::GrandfatherIf => {
                     self.bump();
@@ -694,10 +708,190 @@ impl Parser {
             temporal,
             overrides,
             amends,
+            follows,
             grandfather_if,
             priority,
             body,
             cite: self.resolve_cite(attrs),
+            prose: self.default_prose.clone(),
+            span: start.merge(&end),
+        })
+    }
+
+    fn parse_court_tier(&mut self) -> Result<(CourtTier, Span), ParseError> {
+        let (name, start) = self.expect_ident("court tier (SupremeCourt, Appellate, or Trial)")?;
+        let mut end = start.clone();
+        let tier = match name.as_str() {
+            "SupremeCourt" => CourtTier::SupremeCourt,
+            "Appellate" => {
+                let circuit = if self.eat(&TokenKind::LParen) {
+                    let (c, _) = self.expect_ident("appellate circuit identifier")?;
+                    end = self.expect(&TokenKind::RParen, "')'")?.span;
+                    Some(c)
+                } else {
+                    None
+                };
+                CourtTier::Appellate(circuit)
+            }
+            "Trial" => {
+                let district = if self.eat(&TokenKind::LParen) {
+                    let (d, _) = self.expect_ident("trial court district identifier")?;
+                    end = self.expect(&TokenKind::RParen, "')'")?.span;
+                    Some(d)
+                } else {
+                    None
+                };
+                CourtTier::Trial(district)
+            }
+            other => {
+                return Err(ParseError {
+                    message: format!(
+                        "unknown court tier '{other}' (expected SupremeCourt, Appellate, or Trial)"
+                    ),
+                    span: start,
+                });
+            }
+        };
+        Ok((tier, start.merge(&end)))
+    }
+
+    fn parse_holding_decl(&mut self, attrs: &[Attribute]) -> Result<HoldingDecl, ParseError> {
+        let start = self.bump().span; // contextual `holding`
+        let (name, _) = self.expect_ident("holding name")?;
+
+        let mut court: Option<CourtTier> = None;
+        let mut decided: Option<DateValue> = None;
+        let mut cite = self.resolve_cite(attrs);
+        let mut interprets: Vec<String> = Vec::new();
+        let mut overrules: Vec<String> = Vec::new();
+        let mut follows: Vec<String> = Vec::new();
+        let mut distinguishes: Vec<String> = Vec::new();
+        let mut abrogated_by: Option<AbrogationSpec> = None;
+
+        while !self.check(&TokenKind::LParen)
+            && !self.check(&TokenKind::Semi)
+            && !self.check(&TokenKind::LBrace)
+            && !self.check(&TokenKind::Eof)
+        {
+            let kw_tok = self.peek().clone();
+            let TokenKind::Ident(kw) = kw_tok.kind else {
+                return Err(ParseError {
+                    message: format!(
+                        "unexpected token in holding `{name}` header: {:?}",
+                        kw_tok.kind
+                    ),
+                    span: kw_tok.span,
+                });
+            };
+            self.bump();
+            match kw.as_str() {
+                "court" => {
+                    let (tier, _) = self.parse_court_tier()?;
+                    court = Some(tier);
+                }
+                "decided" => {
+                    let (d, _) = self.expect_date("holding decision date")?;
+                    decided = Some(d);
+                }
+                "cite" => {
+                    let (c, _) = self.expect_string("case reporter citation")?;
+                    cite = Some(c);
+                }
+                "interprets" => loop {
+                    if let TokenKind::StringLit(s) = self.peek_kind().clone() {
+                        self.bump();
+                        interprets.push(s);
+                    } else {
+                        let (t, _) = self.parse_qualified_ident("interpreted rule or citation")?;
+                        interprets.push(t);
+                    }
+                    if !self.eat(&TokenKind::Comma) {
+                        break;
+                    }
+                },
+                "overrules" => loop {
+                    let (t, _) = self.parse_qualified_ident("overruled holding name")?;
+                    overrules.push(t);
+                    if !self.eat(&TokenKind::Comma) {
+                        break;
+                    }
+                },
+                "follows" => loop {
+                    let (t, _) = self.parse_qualified_ident("followed holding name")?;
+                    follows.push(t);
+                    if !self.eat(&TokenKind::Comma) {
+                        break;
+                    }
+                },
+                "distinguishes" => loop {
+                    let (t, _) = self.parse_qualified_ident("distinguished holding name")?;
+                    distinguishes.push(t);
+                    if !self.eat(&TokenKind::Comma) {
+                        break;
+                    }
+                },
+                "abrogated_by" => {
+                    let by = if let TokenKind::StringLit(s) = self.peek_kind().clone() {
+                        self.bump();
+                        s
+                    } else {
+                        let (t, _) = self.parse_qualified_ident("abrogating statute/rule name")?;
+                        t
+                    };
+                    let on = if matches!(self.peek_kind(), TokenKind::Ident(w) if w == "on") {
+                        self.bump();
+                        let (d, _) = self.expect_date("abrogation date")?;
+                        Some(d)
+                    } else {
+                        None
+                    };
+                    abrogated_by = Some(AbrogationSpec { by, on });
+                }
+                other => {
+                    return Err(ParseError {
+                        message: format!(
+                            "unknown clause '{other}' in holding `{name}` (expected court, decided, cite, interprets, overrules, follows, distinguishes, or abrogated_by)"
+                        ),
+                        span: kw_tok.span,
+                    });
+                }
+            }
+        }
+
+        let court = court.ok_or_else(|| ParseError {
+            message: format!(
+                "holding `{name}` must specify `court SupremeCourt | Appellate(...) | Trial(...)`"
+            ),
+            span: start.clone(),
+        })?;
+
+        let (params, return_type, body, end) = if self.check(&TokenKind::LParen) {
+            let params = self.parse_params()?;
+            self.expect(&TokenKind::Arrow, "'->'")?;
+            let ret = self.parse_type()?;
+            let blk = self.parse_block()?;
+            let end = blk.span.clone();
+            (params, Some(ret), Some(blk), end)
+        } else {
+            let end = self
+                .expect(&TokenKind::Semi, "';' or '(params) -> ReturnType { ... }'")?
+                .span;
+            (Vec::new(), None, None, end)
+        };
+
+        Ok(HoldingDecl {
+            name,
+            court,
+            decided,
+            interprets,
+            overrules,
+            follows,
+            distinguishes,
+            abrogated_by,
+            params,
+            return_type,
+            body,
+            cite,
             prose: self.default_prose.clone(),
             span: start.merge(&end),
         })
@@ -1035,10 +1229,32 @@ impl Parser {
                 self.eat(&TokenKind::Semi);
                 VerifyKind::DeonticConsistent { target }
             }
+            TokenKind::Ident(kw) if kw == "no_zombie_precedent" => {
+                self.bump();
+                self.eat(&TokenKind::Semi);
+                VerifyKind::NoZombiePrecedent
+            }
+            TokenKind::Ident(kw) if kw == "no_circuit_split" => {
+                self.bump();
+                let target = if matches!(self.peek_kind(), TokenKind::Ident(w) if w == "on") {
+                    self.bump();
+                    if let TokenKind::StringLit(s) = self.peek_kind().clone() {
+                        self.bump();
+                        Some(s)
+                    } else {
+                        let (t, _) = self.parse_qualified_ident("target citation or rule")?;
+                        Some(t)
+                    }
+                } else {
+                    None
+                };
+                self.eat(&TokenKind::Semi);
+                VerifyKind::NoCircuitSplit { target }
+            }
             other => {
                 return Err(ParseError {
                     message: format!(
-                        "expected 'forall', 'forbid_retroactive', 'no_conflicts', or 'deontic_consistent', found {other:?}"
+                        "expected 'forall', 'forbid_retroactive', 'no_conflicts', 'deontic_consistent', 'no_zombie_precedent', or 'no_circuit_split', found {other:?}"
                     ),
                     span: self.peek().span.clone(),
                 });

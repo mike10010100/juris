@@ -28,8 +28,8 @@ use juris_eval::{
 };
 use juris_lean::{export_lean4, verify_lean4};
 use juris_smt::{
-    DiffOptions, OptimizeDirection, OptimizeOutcome, RuleOptimizeOptions, abduce_rule,
-    diff_programs, explain_rule, optimize_program, optimize_rule, verify_program,
+    DiffOptions, HuntOptions, OptimizeDirection, OptimizeOutcome, RuleOptimizeOptions, abduce_rule,
+    diff_programs, explain_rule, hunt_program, optimize_program, optimize_rule, verify_program,
 };
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -77,6 +77,9 @@ enum Commands {
         /// Supply a judicial/agency oracle ruling as "citation=value" (repeatable)
         #[arg(long = "oracle")]
         oracles: Vec<String>,
+        /// Optional forum court (`SupremeCourt`, `CA2`, `CA9`, `SDNY`, etc.) for binding precedent resolution
+        #[arg(long)]
+        court: Option<String>,
         /// Print full citation & reasoning trace
         #[arg(long)]
         explain: bool,
@@ -266,6 +269,49 @@ enum Commands {
         /// Supply a judicial/agency oracle ruling as "citation=value" (repeatable)
         #[arg(long = "oracle")]
         oracles: Vec<String>,
+        /// Optional forum court (`SupremeCourt`, `CA2`, `CA9`, etc.) for binding precedent resolution
+        #[arg(long)]
+        court: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Automatically hunt for dead clauses, vacuous guards, benefit cliffs, EMTR spikes, and splitting loopholes via Z3
+    Hunt {
+        /// `.law`/`.law.md` file, `juris.toml` manifest, or package directory
+        file: PathBuf,
+        /// Optional single rule name to focus hunting on
+        #[arg(long)]
+        rule: Option<String>,
+        /// Upper numeric domain bound for unbounded parameters (e.g. `1000000` or `$500_000.00`)
+        #[arg(long, default_value = "1000000")]
+        max_domain: String,
+        /// Minimum marginal drop/jump percentage threshold for cliff & EMTR spike alerts
+        #[arg(long, default_value_t = 100.0)]
+        emtr_threshold: f64,
+        /// Minimum dollar/unit splitting arbitrage discrepancy to report
+        #[arg(long, default_value = "1.00")]
+        min_arbitrage: String,
+        /// Skip dead-branch / vacuous-condition / shadowed-discretion checks (`H001`-`H004`)
+        #[arg(long)]
+        no_dead_code: bool,
+        /// Skip benefit-cliff and EMTR-spike checks (`H005`-`H006`)
+        #[arg(long)]
+        no_cliffs: bool,
+        /// Skip entity/income-splitting arbitrage checks (`H007`)
+        #[arg(long)]
+        no_arbitrage: bool,
+        /// Event date YYYY-MM-DD (valid time) for bitemporal rule resolution
+        #[arg(long)]
+        event_date: Option<String>,
+        /// Governing law snapshot date YYYY-MM-DD (enactment time) for bitemporal rule resolution
+        #[arg(long)]
+        as_of: Option<String>,
+        /// Exit with non-zero status (2) if any findings are discovered
+        #[arg(long)]
+        fail_on_findings: bool,
+        /// Print generated SMT-LIB2 scripts for each finding
+        #[arg(long)]
+        dump_smt: bool,
         #[arg(long)]
         json: bool,
     },
@@ -351,6 +397,7 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
                     "modules": checked.modules.len(),
                     "is_literate": checked.is_literate,
                     "rules": checked.rules.len(),
+                    "holdings": checked.holdings.len(),
                     "deontics": checked.deontics.len(),
                     "verifies": checked.verifies.len(),
                     "optimizes": checked.optimizes.len(),
@@ -359,10 +406,11 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
                 println!("{text}");
             } else {
                 println!(
-                    "OK: `{}` checked cleanly ({} module(s), {} rules, {} deontics, {} verify properties, {} optimize objectives, {} tests)",
+                    "OK: `{}` checked cleanly ({} module(s), {} rules, {} holdings, {} deontics, {} verify properties, {} optimize objectives, {} tests)",
                     checked.source_name,
                     checked.modules.len(),
                     checked.rules.len(),
+                    checked.holdings.len(),
                     checked.deontics.len(),
                     checked.verifies.len(),
                     checked.optimizes.len(),
@@ -390,6 +438,7 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
             event_date,
             as_of,
             oracles,
+            court,
             explain,
             json,
         } => {
@@ -412,6 +461,7 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
                 omap.insert(cite, val, Some("CLI --oracle flag".to_string()));
             }
             opts.oracles = omap;
+            opts.court = court;
 
             let output =
                 eval_rule_from_json(&checked, &rule, input_map, opts).map_err(|e| e.to_string())?;
@@ -934,6 +984,7 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
             event_date,
             as_of,
             oracles,
+            court,
             json,
         } => {
             let checked = load_program(&file)?;
@@ -958,6 +1009,7 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
                 event_date: ev_date,
                 as_of: as_of_date,
                 oracles: oracle_map,
+                court,
             };
 
             let report = explain_rule(&checked, &rule, &input_map, opts, flip_to.as_deref())?;
@@ -967,6 +1019,80 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
                 print!("{}", report.render_plain_language());
             }
             Ok(ExitCode::SUCCESS)
+        }
+
+        Commands::Hunt {
+            file,
+            rule,
+            max_domain,
+            emtr_threshold,
+            min_arbitrage,
+            no_dead_code,
+            no_cliffs,
+            no_arbitrage,
+            event_date,
+            as_of,
+            fail_on_findings,
+            dump_smt,
+            json,
+        } => {
+            let checked = load_program(&file)?;
+            let max_dom = ExactDecimal::parse(
+                &max_domain
+                    .trim()
+                    .trim_start_matches('$')
+                    .replace([',', '_'], ""),
+            )?;
+            let min_arb = ExactDecimal::parse(
+                &min_arbitrage
+                    .trim()
+                    .trim_start_matches('$')
+                    .replace([',', '_'], ""),
+            )?;
+            let temporal_snapshot = match (event_date.as_deref(), as_of.as_deref()) {
+                (Some(ed), Some(ao)) => Some((parse_iso_date(ed)?, parse_iso_date(ao)?)),
+                (Some(ed), None) => {
+                    let d = parse_iso_date(ed)?;
+                    Some((d, d))
+                }
+                (None, Some(ao)) => {
+                    let d = parse_iso_date(ao)?;
+                    Some((d, d))
+                }
+                (None, None) => None,
+            };
+            let opts = HuntOptions {
+                rule_filter: rule,
+                max_domain: max_dom,
+                emtr_threshold_pct: emtr_threshold,
+                min_arbitrage_gain: min_arb,
+                enable_dead_code: !no_dead_code,
+                enable_cliffs: !no_cliffs,
+                enable_arbitrage: !no_arbitrage,
+                temporal_snapshot,
+                include_smt: dump_smt,
+            };
+            let report = hunt_program(&checked, &opts);
+            if json {
+                println!("{}", to_pretty_json(&report)?);
+            } else {
+                print!("{}", report.render_pretty());
+                if dump_smt {
+                    for f in &report.findings {
+                        if let Some(smt) = &f.smt2_script {
+                            println!(
+                                "\n--- SMT-LIB2: {} `{}` ({}) ---\n{}",
+                                f.code, f.rule_name, f.target, smt
+                            );
+                        }
+                    }
+                }
+            }
+            Ok(if fail_on_findings && !report.is_clean() {
+                ExitCode::from(2)
+            } else {
+                ExitCode::SUCCESS
+            })
         }
 
         Commands::Mcp => {

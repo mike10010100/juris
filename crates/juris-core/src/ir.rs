@@ -1,8 +1,8 @@
 use crate::manifest::PackageSummary;
 use crate::types::Ty;
 use juris_syntax::ast::{
-    AuthorityTier, DeonticDecl, EnumDecl, OptimizeDecl, RepealDecl, RuleDecl, StructDecl,
-    TemporalSpec, TestDecl, VerifyDecl,
+    AbrogationSpec, AuthorityTier, CourtTier, DateValue, DeonticDecl, EnumDecl, HoldingDecl,
+    OptimizeDecl, RepealDecl, RuleDecl, StructDecl, TemporalSpec, TestDecl, VerifyDecl,
 };
 use juris_syntax::span::Span;
 use serde::{Deserialize, Serialize};
@@ -55,6 +55,9 @@ pub struct CheckedProgram {
     pub parties: BTreeSet<String>,
     /// Checked statutory and fixpoint rules.
     pub rules: Vec<CheckedRule>,
+    /// Checked judicial case-law holdings.
+    #[serde(default)]
+    pub holdings: Vec<CheckedHolding>,
     /// Checked statutory repeal directives.
     pub repeals: Vec<CheckedRepeal>,
     /// Checked deontic contracts and statutory floors.
@@ -170,6 +173,82 @@ pub struct CheckedRule {
     pub decl: RuleDecl,
 }
 
+/// Effective doctrinal status of a judicial [`CheckedHolding`] in the current corpus.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum PrecedentStatus {
+    /// Controlling / live precedent (neither overruled nor statutorily abrogated).
+    GoodLaw,
+    /// Explicitly overruled by a higher or en-banc court holding.
+    Overruled {
+        /// Overruling holding identifier.
+        by: String,
+        /// Date on which the overruling holding was decided, if recorded.
+        on: Option<DateValue>,
+    },
+    /// Superseded by subsequent legislation (`abrogated_by`).
+    AbrogatedByStatute {
+        /// Name or citation of the abrogating statute or rule.
+        by: String,
+        /// Effective date of legislative abrogation, if recorded.
+        on: Option<DateValue>,
+    },
+}
+
+impl PrecedentStatus {
+    /// Return `true` iff this holding is still live (`GoodLaw`).
+    pub const fn is_good_law(&self) -> bool {
+        matches!(self, Self::GoodLaw)
+    }
+}
+
+impl std::fmt::Display for PrecedentStatus {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::GoodLaw => write!(f, "GoodLaw"),
+            Self::Overruled { by, on } => match on {
+                Some(d) => write!(f, "Overruled by `{by}` on {d}"),
+                None => write!(f, "Overruled by `{by}`"),
+            },
+            Self::AbrogatedByStatute { by, on } => match on {
+                Some(d) => write!(f, "Abrogated by `{by}` on {d}"),
+                None => write!(f, "Abrogated by `{by}`"),
+            },
+        }
+    }
+}
+
+/// Checked judicial case-law holding in [`CheckedProgram`].
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CheckedHolding {
+    /// Holding identifier.
+    pub name: String,
+    /// Source file that declared this holding.
+    #[serde(default)]
+    pub source_file: String,
+    /// Deciding court hierarchy tier.
+    pub court: CourtTier,
+    /// Decision date, if specified.
+    pub decided: Option<DateValue>,
+    /// Citations or rule names interpreted by this holding.
+    pub interprets: Vec<String>,
+    /// Prior holdings explicitly overruled.
+    pub overrules: Vec<String>,
+    /// Prior holdings followed (`follows`).
+    pub follows: Vec<String>,
+    /// Prior holdings distinguished.
+    pub distinguishes: Vec<String>,
+    /// Optional statutory abrogation metadata.
+    pub abrogated_by: Option<AbrogationSpec>,
+    /// Computed overall doctrinal status (`GoodLaw`, `Overruled`, or `AbrogatedByStatute`).
+    pub status: PrecedentStatus,
+    /// Resolved `(param_name, param_type)` pairs when executable.
+    pub param_types: Vec<(String, Ty)>,
+    /// Resolved return type when executable.
+    pub return_type: Option<Ty>,
+    /// Original syntax declaration.
+    pub decl: HoldingDecl,
+}
+
 /// Checked statutory repeal entry in [`CheckedProgram`].
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CheckedRepeal {
@@ -223,6 +302,11 @@ impl CheckedProgram {
     /// Look up a deontic contract or statutory floor by name.
     pub fn find_deontic(&self, name: &str) -> Option<&CheckedDeontic> {
         self.deontics.iter().find(|d| d.name == name)
+    }
+
+    /// Look up a judicial case-law holding by name.
+    pub fn find_holding(&self, name: &str) -> Option<&CheckedHolding> {
+        self.holdings.iter().find(|h| h.name == name)
     }
 
     /// Return a flat list of every `discretionary` site across all rules in the program.

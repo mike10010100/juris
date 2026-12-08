@@ -4,7 +4,8 @@ use crate::value::{AdjudicationRequest, EvalVal, Value};
 use juris_core::bitemporal::resolve_rule_family;
 use juris_core::date::{add_duration, days_between, default_today, duration_to_hours};
 use juris_core::decimal::ExactDecimal;
-use juris_core::ir::{CheckedProgram, CheckedRule};
+use juris_core::ir::{CheckedHolding, CheckedProgram, CheckedRule};
+use juris_core::precedent::resolve_binding_holding_for_court;
 use juris_core::types::Ty;
 use juris_syntax::ast::{
     BinaryOp, Block, DateValue, DiscretionaryExpr, DurationUnit, EvidenceStandard, Expr, ExprKind,
@@ -55,6 +56,10 @@ pub struct EvalOptions {
     pub as_of: DateValue,
     /// Pluggable Oracle rulings for `discretionary` blocks.
     pub oracles: OracleMap,
+    /// Optional forum court (e.g. `"SupremeCourt"`, `"CA2"`, `"CA9"`, `"SDNY"`) enabling
+    /// automatic binding-precedent resolution of `discretionary` blocks via live `GoodLaw` holdings.
+    #[serde(default)]
+    pub court: Option<String>,
 }
 
 impl Default for EvalOptions {
@@ -64,6 +69,7 @@ impl Default for EvalOptions {
             event_date: today,
             as_of: today,
             oracles: OracleMap::new(),
+            court: None,
         }
     }
 }
@@ -113,10 +119,15 @@ pub fn eval_rule_from_json(
     options: EvalOptions,
 ) -> Result<EvalOutput, EvalError> {
     let resolved = resolve_rule_family(program, rule_name, options.event_date, options.as_of);
-    let rule = if let Some(&idx) = resolved.winners.first() {
-        &program.rules[idx]
+    let param_types: &[(String, Ty)] = if let Some(&idx) = resolved.winners.first() {
+        &program.rules[idx].param_types
     } else if let Some(r) = program.rules.iter().find(|r| r.name == rule_name) {
-        r
+        &r.param_types
+    } else if let Some(h) = program
+        .find_holding(rule_name)
+        .filter(|h| h.decl.body.is_some())
+    {
+        &h.param_types
     } else {
         return Err(EvalError::NoActiveRule {
             rule: rule_name.to_string(),
@@ -125,8 +136,8 @@ pub fn eval_rule_from_json(
         });
     };
 
-    let mut args = Vec::with_capacity(rule.param_types.len());
-    for (pname, pty) in &rule.param_types {
+    let mut args = Vec::with_capacity(param_types.len());
+    for (pname, pty) in param_types {
         let val = match inputs.get(pname) {
             Some(j) => {
                 Value::from_json_with_program(program, j, pty, pname).map_err(EvalError::Runtime)?
@@ -270,6 +281,13 @@ impl<'a> Evaluator<'a> {
         }
 
         if selected_indices.is_empty() {
+            if let Some(holding) = self
+                .program
+                .find_holding(rule_name)
+                .filter(|h| h.decl.body.is_some())
+            {
+                return self.eval_holding(holding, &args);
+            }
             return Err(EvalError::NoActiveRule {
                 rule: rule_name.to_string(),
                 event_date: self.options.event_date,
@@ -302,6 +320,32 @@ impl<'a> Evaluator<'a> {
         }
 
         self.eval_single_rule(rule, &args)
+    }
+
+    fn eval_holding(
+        &mut self,
+        holding: &CheckedHolding,
+        args: &[EvalVal],
+    ) -> Result<EvalVal, EvalError> {
+        let Some(body) = &holding.decl.body else {
+            return Err(EvalError::Runtime(format!(
+                "holding `{}` has no executable body",
+                holding.name
+            )));
+        };
+        let mut env = BTreeMap::new();
+        for p in &self.program.parties {
+            env.insert(p.clone(), EvalVal::known(Value::Party(p.clone())));
+        }
+        for ((pname, _), arg) in holding.param_types.iter().zip(args.iter()) {
+            env.insert(pname.clone(), arg.clone());
+        }
+        self.depth += 1;
+        let result = match self.eval_block(body, &env)? {
+            ControlFlow::Value(v) | ControlFlow::Return(v) => v,
+        };
+        self.depth = self.depth.saturating_sub(1);
+        Ok(result)
     }
 
     fn eval_single_rule(
@@ -1157,6 +1201,50 @@ impl<'a> Evaluator<'a> {
                 ),
             );
             return Ok(EvalVal::known(ruling.value));
+        }
+
+        // 2.5. Binding case-law precedent resolution when evaluating in an explicit `--court` forum!
+        // Only live (`GoodLaw` as of `as_of`), hierarchy-binding executable holdings apply;
+        // overruled/abrogated zombie holdings and out-of-circuit persuasive holdings never bind.
+        if let Some(forum_court) = self.options.court.clone()
+            && let Some(holding) = resolve_binding_holding_for_court(
+                self.program,
+                &d.citation,
+                &forum_court,
+                self.options.as_of,
+            )
+            && holding
+                .param_types
+                .iter()
+                .all(|(pname, _)| env.contains_key(pname))
+        {
+            let h_args: Vec<EvalVal> = holding
+                .param_types
+                .iter()
+                .filter_map(|(pname, _)| env.get(pname).cloned())
+                .collect();
+            let ruling_val = self.eval_holding(holding, &h_args)?;
+            if let EvalVal::Known { value, .. } = &ruling_val {
+                let expected_ty = resolve_simple_bound_type(&d.return_type);
+                validate_ruling_bounds(value, &expected_ty, &d.citation)
+                    .map_err(EvalError::OracleBoundsViolation)?;
+            }
+            let cite_label = holding
+                .decl
+                .cite
+                .clone()
+                .unwrap_or_else(|| d.citation.clone());
+            self.trace.push(
+                self.depth,
+                TraceKind::PrecedentApplied,
+                &holding.name,
+                Some(cite_label),
+                format!(
+                    "binding {} precedent `{}` (GoodLaw as of {}) resolved `{}` -> {ruling_val}",
+                    holding.court, holding.name, self.options.as_of, d.citation
+                ),
+            );
+            return Ok(ruling_val);
         }
 
         // 3. No safe harbor and no Oracle -> explicitly suspend with structured `NeedsAdjudication`!
