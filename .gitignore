@@ -5,3 +5,6 @@ lcov.info
 **/*.rs.bk
 *.smt2
 .DS_Store
+/playground/pkg
+/editors/vscode/node_modules
+/editors/vscode/*.vsix

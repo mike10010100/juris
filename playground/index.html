@@ -1,0 +1,162 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Juris Playground — Formally Verified Legal Programming Language</title>
+  <meta name="description" content="Zero-install WebAssembly playground for Juris: live type/authority/precedent checking, Kleene 3-valued evaluation, deontic simulation, federal XML linting, and Lean 4.36 export.">
+  <link rel="stylesheet" href="./style.css">
+</head>
+<body>
+  <div class="app-shell">
+    <header class="topbar">
+      <div class="brand">
+        <h1>Juris Playground</h1>
+        <span id="wasm-status" class="status-pill" data-state="loading">Loading WebAssembly…</span>
+      </div>
+      <div class="toolbar" role="toolbar" aria-label="Playground actions">
+        <label class="preset-label" for="preset-select">Preset</label>
+        <select id="preset-select" aria-label="Load legal preset"></select>
+        <button type="button" id="btn-run" class="btn-primary">Run All</button>
+        <button type="button" id="btn-format">Format</button>
+        <a class="repo-link" href="https://github.com/mike10010100/juris" target="_blank" rel="noopener noreferrer">GitHub</a>
+      </div>
+    </header>
+
+    <main class="workspace">
+      <section class="pane editor-pane" aria-labelledby="editor-heading">
+        <div class="pane-header">
+          <h2 id="editor-heading">Source</h2>
+          <div class="file-meta">
+            <label for="filename-input" class="visually-hidden">Filename</label>
+            <input id="filename-input" type="text" value="irc_tax.law.md" spellcheck="false" aria-label="Virtual filename">
+            <span id="mode-badge" class="badge">.law.md</span>
+          </div>
+        </div>
+
+        <label for="source-editor" class="visually-hidden">Juris or XML source code</label>
+        <textarea id="source-editor" class="code-editor" spellcheck="false" autocomplete="off" autocapitalize="off"></textarea>
+
+        <details id="params-drawer" class="drawer" open>
+          <summary>Evaluation &amp; Simulation Inputs</summary>
+          <div class="drawer-body">
+            <div class="input-row">
+              <div class="field">
+                <label for="rule-input">Rule / Contract</label>
+                <input id="rule-input" type="text" spellcheck="false">
+              </div>
+              <div class="field">
+                <label for="asof-input">As-Of / Horizon Date</label>
+                <input id="asof-input" type="text" value="2026-01-01" spellcheck="false">
+              </div>
+              <div class="field">
+                <label for="court-input">Forum Court (optional)</label>
+                <input id="court-input" type="text" placeholder="e.g. CA2, SupremeCourt" spellcheck="false">
+              </div>
+            </div>
+            <div class="input-grid">
+              <div class="field">
+                <label for="facts-input">Inputs / Params (JSON)</label>
+                <textarea id="facts-input" class="mini-editor" rows="3" spellcheck="false"></textarea>
+              </div>
+              <div class="field">
+                <label for="events-input">Deontic Timeline Events (JSON array)</label>
+                <textarea id="events-input" class="mini-editor" rows="3" spellcheck="false"></textarea>
+              </div>
+            </div>
+          </div>
+        </details>
+      </section>
+
+      <section class="pane output-pane" aria-labelledby="output-heading">
+        <div class="pane-header">
+          <h2 id="output-heading">Verification &amp; Execution</h2>
+          <span id="diag-summary" class="badge">Ready</span>
+        </div>
+
+        <div class="tabs-container">
+          <div class="tablist" role="tablist" aria-label="Output views">
+            <button type="button" role="tab" id="tab-check" aria-selected="true">Check &amp; Lint</button>
+            <button type="button" role="tab" id="tab-eval" aria-selected="false" tabindex="-1">Eval (Kleene)</button>
+            <button type="button" role="tab" id="tab-tests" aria-selected="false" tabindex="-1">Tests</button>
+            <button type="button" role="tab" id="tab-simulate" aria-selected="false" tabindex="-1">Deontic Sim</button>
+            <button type="button" role="tab" id="tab-audit" aria-selected="false" tabindex="-1">Audit</button>
+            <button type="button" role="tab" id="tab-graph" aria-selected="false" tabindex="-1">Graph</button>
+            <button type="button" role="tab" id="tab-lean" aria-selected="false" tabindex="-1">Lean 4.36</button>
+          </div>
+
+          <div class="panels-stack">
+            <div role="tabpanel" id="panel-check" aria-labelledby="tab-check" tabindex="0">
+              <div class="panel-body">
+                <div id="check-cards" class="diag-list"></div>
+                <pre role="region" aria-label="Check and lint output" tabindex="0"><code id="out-check"></code></pre>
+              </div>
+            </div>
+
+            <div role="tabpanel" id="panel-eval" aria-labelledby="tab-eval" hidden="until-found">
+              <div class="panel-body">
+                <div class="panel-actions">
+                  <button type="button" id="btn-eval">Evaluate Rule</button>
+                  <span id="eval-badge" class="badge">—</span>
+                </div>
+                <pre role="region" aria-label="Kleene evaluation trace" tabindex="0"><code id="out-eval"></code></pre>
+              </div>
+            </div>
+
+            <div role="tabpanel" id="panel-tests" aria-labelledby="tab-tests" hidden="until-found">
+              <div class="panel-body">
+                <div class="panel-actions">
+                  <button type="button" id="btn-tests">Run In-File Tests</button>
+                  <span id="tests-badge" class="badge">—</span>
+                </div>
+                <pre role="region" aria-label="In-file test results" tabindex="0"><code id="out-tests"></code></pre>
+              </div>
+            </div>
+
+            <div role="tabpanel" id="panel-simulate" aria-labelledby="tab-simulate" hidden="until-found">
+              <div class="panel-body">
+                <div class="panel-actions">
+                  <button type="button" id="btn-simulate">Simulate Deontic Timeline</button>
+                </div>
+                <pre role="region" aria-label="Deontic simulation output" tabindex="0"><code id="out-simulate"></code></pre>
+              </div>
+            </div>
+
+            <div role="tabpanel" id="panel-audit" aria-labelledby="tab-audit" hidden="until-found">
+              <div class="panel-body">
+                <pre role="region" aria-label="Legal soundness audit report" tabindex="0"><code id="out-audit"></code></pre>
+              </div>
+            </div>
+
+            <div role="tabpanel" id="panel-graph" aria-labelledby="tab-graph" hidden="until-found">
+              <div class="panel-body">
+                <div class="panel-actions">
+                  <label for="graph-format">Format</label>
+                  <select id="graph-format">
+                    <option value="text">Text</option>
+                    <option value="mermaid">Mermaid</option>
+                    <option value="dot">Graphviz DOT</option>
+                  </select>
+                </div>
+                <pre role="region" aria-label="Statute and precedent graph" tabindex="0"><code id="out-graph"></code></pre>
+              </div>
+            </div>
+
+            <div role="tabpanel" id="panel-lean" aria-labelledby="tab-lean" hidden="until-found">
+              <div class="panel-body">
+                <pre role="region" aria-label="Exported Lean 4.36 formalization" tabindex="0"><code id="out-lean"></code></pre>
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>
+    </main>
+
+    <footer class="footer">
+      <p>Runs 100% locally in your browser via <code>juris-wasm</code> (zero server calls). For Z3 SMT universal proofs, loophole hunting, and Lean 4 kernel checking, install the native <code>juris</code> CLI.</p>
+    </footer>
+  </div>
+
+  <script type="module" src="./app.js"></script>
+</body>
+</html>

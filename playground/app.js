@@ -1,0 +1,361 @@
+import { PRESETS } from "./presets.js";
+
+const el = {
+  status: document.getElementById("wasm-status"),
+  presetSelect: document.getElementById("preset-select"),
+  btnRun: document.getElementById("btn-run"),
+  btnFormat: document.getElementById("btn-format"),
+  btnEval: document.getElementById("btn-eval"),
+  btnTests: document.getElementById("btn-tests"),
+  btnSimulate: document.getElementById("btn-simulate"),
+  filename: document.getElementById("filename-input"),
+  modeBadge: document.getElementById("mode-badge"),
+  source: document.getElementById("source-editor"),
+  rule: document.getElementById("rule-input"),
+  asOf: document.getElementById("asof-input"),
+  court: document.getElementById("court-input"),
+  facts: document.getElementById("facts-input"),
+  events: document.getElementById("events-input"),
+  diagSummary: document.getElementById("diag-summary"),
+  checkCards: document.getElementById("check-cards"),
+  outCheck: document.getElementById("out-check"),
+  outEval: document.getElementById("out-eval"),
+  evalBadge: document.getElementById("eval-badge"),
+  outTests: document.getElementById("out-tests"),
+  testsBadge: document.getElementById("tests-badge"),
+  outSimulate: document.getElementById("out-simulate"),
+  outAudit: document.getElementById("out-audit"),
+  outGraph: document.getElementById("out-graph"),
+  graphFormat: document.getElementById("graph-format"),
+  outLean: document.getElementById("out-lean"),
+  tablist: document.querySelector('[role="tablist"]'),
+  tabs: Array.from(document.querySelectorAll('[role="tab"]')),
+  panels: Array.from(document.querySelectorAll('[role="tabpanel"]')),
+};
+
+let wasm = null;
+let debounceTimer = null;
+
+function selectTab(targetTab, moveFocus = false) {
+  for (const tab of el.tabs) {
+    const active = tab === targetTab;
+    tab.setAttribute("aria-selected", active ? "true" : "false");
+    tab.tabIndex = active ? 0 : -1;
+    const panelId = tab.id.replace("tab-", "panel-");
+    const panel = document.getElementById(panelId);
+    if (panel) {
+      if (active) {
+        panel.removeAttribute("hidden");
+        panel.tabIndex = 0;
+      } else {
+        panel.setAttribute("hidden", "until-found");
+        panel.removeAttribute("tabindex");
+      }
+    }
+  }
+  targetTab.scrollIntoView({ block: "nearest", inline: "nearest" });
+  if (moveFocus) {
+    targetTab.focus();
+  }
+}
+
+el.tablist.addEventListener("click", (ev) => {
+  const tab = ev.target.closest('[role="tab"]');
+  if (tab) {
+    selectTab(tab);
+  }
+});
+
+el.tablist.addEventListener("keydown", (ev) => {
+  const idx = el.tabs.indexOf(document.activeElement);
+  if (idx === -1) return;
+  let nextIdx = null;
+  if (ev.key === "ArrowRight") nextIdx = (idx + 1) % el.tabs.length;
+  else if (ev.key === "ArrowLeft") nextIdx = (idx - 1 + el.tabs.length) % el.tabs.length;
+  else if (ev.key === "Home") nextIdx = 0;
+  else if (ev.key === "End") nextIdx = el.tabs.length - 1;
+  if (nextIdx !== null) {
+    ev.preventDefault();
+    selectTab(el.tabs[nextIdx], true);
+  }
+});
+
+for (const panel of el.panels) {
+  panel.addEventListener("beforematch", () => {
+    const tabId = panel.id.replace("panel-", "tab-");
+    const tab = document.getElementById(tabId);
+    if (tab) selectTab(tab);
+  });
+}
+
+function isXmlFile(name) {
+  return name.trim().toLowerCase().endsWith(".xml");
+}
+
+function updateModeBadge() {
+  const name = el.filename.value.trim();
+  if (isXmlFile(name)) {
+    el.modeBadge.textContent = "XML";
+  } else if (name.endsWith(".law.md")) {
+    el.modeBadge.textContent = ".law.md";
+  } else {
+    el.modeBadge.textContent = ".law";
+  }
+}
+
+function renderCards(cards) {
+  el.checkCards.replaceChildren();
+  for (const card of cards) {
+    const box = document.createElement("div");
+    box.className = "diag-card";
+    box.dataset.kind = card.kind;
+    const title = document.createElement("strong");
+    title.textContent = card.title;
+    const body = document.createElement("p");
+    body.textContent = card.body;
+    box.append(title, body);
+    el.checkCards.append(box);
+  }
+}
+
+function runCheckAndDerived() {
+  if (!wasm) return;
+  const src = el.source.value;
+  const fname = el.filename.value.trim() || "playground.law";
+  updateModeBadge();
+
+  if (isXmlFile(fname)) {
+    const res = JSON.parse(wasm.lint_xml_source(src, fname));
+    if (!res.ok) {
+      el.diagSummary.textContent = "XML Error";
+      el.diagSummary.dataset.state = "error";
+      renderCards([{ kind: "error", title: "XML Parse Error", body: res.error || "Unknown error" }]);
+      el.outCheck.textContent = res.error || "";
+      return;
+    }
+    const findings = res.report?.findings || [];
+    el.diagSummary.textContent =
+      findings.length === 0
+        ? `${res.schema} — 0 findings`
+        : `${res.schema} — ${findings.length} finding(s)`;
+    el.diagSummary.dataset.state = findings.length === 0 ? "ok" : "warn";
+    renderCards(
+      findings.length === 0
+        ? [{ kind: "ok", title: `${res.schema} Clean`, body: "0 structural or drafting defects found." }]
+        : findings.map((f) => ({
+            kind: "warn",
+            title: `[${f.code}] @ ${f.site}`,
+            body: `${f.message}${f.suggestion ? ` — Fix: ${f.suggestion}` : ""}`,
+          }))
+    );
+    el.outCheck.textContent = res.text || "";
+    el.outLean.textContent = res.lean4_certificate || "";
+    el.outAudit.textContent = "XML corpus mode — see Check & Lint and Lean 4.36 certificate tabs.";
+    el.outGraph.textContent = "XML corpus mode — switch to a .law or .law.md file for statute graphs.";
+    el.outEval.textContent = "XML corpus mode — switch to a .law or .law.md file to evaluate rules.";
+    el.outTests.textContent = "XML corpus mode — no in-file Juris tests.";
+    el.outSimulate.textContent = "XML corpus mode — switch to a .law file with deontic clauses.";
+    return;
+  }
+
+  const chk = JSON.parse(wasm.check_source(src, fname));
+  if (!chk.ok) {
+    const count = chk.diagnostics.length;
+    el.diagSummary.textContent = `${count} error(s)`;
+    el.diagSummary.dataset.state = "error";
+    renderCards(
+      chk.diagnostics.map((d) => ({
+        kind: "error",
+        title: `[${d.code}] ${d.file}:${d.line}:${d.col}`,
+        body: `${d.message}${d.help ? ` (Help: ${d.help})` : ""}`,
+      }))
+    );
+    el.outCheck.textContent = JSON.stringify(chk.diagnostics, null, 2);
+    return;
+  }
+
+  const lintFindings = chk.lint?.findings || [];
+  const summary = chk.summary;
+  el.diagSummary.textContent =
+    lintFindings.length === 0
+      ? `OK (${summary.rules.length} rules, ${summary.holdings.length} holdings)`
+      : `Checked — ${lintFindings.length} lint finding(s)`;
+  el.diagSummary.dataset.state = lintFindings.length === 0 ? "ok" : "warn";
+
+  const cards = [
+    {
+      kind: "ok",
+      title: "Static Check Passed",
+      body: `Rules: ${summary.rules.length} | Holdings: ${summary.holdings.length} | Deontics: ${summary.deontics.length} | Verifies: ${summary.verify_count} | Tests: ${summary.test_count}`,
+    },
+    ...lintFindings.map((f) => ({
+      kind: "warn",
+      title: `[${f.code}] @ ${f.site}`,
+      body: f.message,
+    })),
+  ];
+  renderCards(cards);
+  el.outCheck.textContent = JSON.stringify({ summary, lint_findings: lintFindings }, null, 2);
+
+  const audit = JSON.parse(wasm.audit_source(src, fname));
+  el.outAudit.textContent = audit.ok ? audit.text : audit.error || "";
+
+  const graph = JSON.parse(wasm.graph_source(src, fname, el.graphFormat.value));
+  el.outGraph.textContent = graph.ok ? graph.content : graph.error || "";
+
+  const lean = JSON.parse(wasm.export_lean4_source(src, fname));
+  el.outLean.textContent = lean.ok ? lean.lean4 : lean.error || "";
+}
+
+function runEval() {
+  if (!wasm || isXmlFile(el.filename.value)) return;
+  const res = JSON.parse(
+    wasm.eval_source(
+      el.source.value,
+      el.filename.value.trim() || "playground.law",
+      el.rule.value.trim(),
+      el.facts.value,
+      el.asOf.value.trim(),
+      el.court.value.trim()
+    )
+  );
+  if (res.ok) {
+    el.evalBadge.textContent = res.rendered_value || "OK";
+    el.evalBadge.dataset.state = "ok";
+    el.outEval.textContent = `Result: ${res.rendered_value}\n\n${res.rendered_trace || ""}`;
+  } else {
+    el.evalBadge.textContent = "Error";
+    el.evalBadge.dataset.state = "error";
+    el.outEval.textContent = res.error || "Evaluation failed";
+  }
+}
+
+function runTests() {
+  if (!wasm || isXmlFile(el.filename.value)) return;
+  const res = JSON.parse(wasm.run_tests_source(el.source.value, el.filename.value.trim() || "playground.law"));
+  if (res.error) {
+    el.testsBadge.textContent = "Error";
+    el.testsBadge.dataset.state = "error";
+    el.outTests.textContent = res.error;
+    return;
+  }
+  const total = res.passed + res.failed;
+  el.testsBadge.textContent = `${res.passed}/${total} passed`;
+  el.testsBadge.dataset.state = res.failed === 0 ? "ok" : "error";
+  el.outTests.textContent =
+    total === 0
+      ? "No in-file `test \"...\" { ... }` blocks declared."
+      : res.results
+          .map((r) => `${r.passed ? "PASS" : "FAIL"} — ${r.name}${r.error ? `\n  ${r.error}` : ""}`)
+          .join("\n");
+}
+
+function runSimulate() {
+  if (!wasm || isXmlFile(el.filename.value)) return;
+  const res = JSON.parse(
+    wasm.simulate_deontic_source(
+      el.source.value,
+      el.filename.value.trim() || "playground.law",
+      el.rule.value.trim(),
+      el.facts.value,
+      el.events.value,
+      el.asOf.value.trim()
+    )
+  );
+  el.outSimulate.textContent = res.ok ? res.text : res.error || "Simulation failed";
+}
+
+function runAll() {
+  runCheckAndDerived();
+  if (!isXmlFile(el.filename.value)) {
+    runTests();
+    if (el.events.value.trim() && el.events.value.trim() !== "[]") {
+      runSimulate();
+    } else if (el.rule.value.trim()) {
+      runEval();
+    }
+  }
+}
+
+function loadPreset(presetId) {
+  const preset = PRESETS.find((p) => p.id === presetId) || PRESETS[0];
+  el.filename.value = preset.filename;
+  el.source.value = preset.source;
+  el.rule.value = preset.rule;
+  el.asOf.value = preset.asOf;
+  el.court.value = preset.court;
+  el.facts.value = preset.facts;
+  el.events.value = preset.events;
+  const tab = document.getElementById(preset.defaultTab);
+  if (tab) selectTab(tab);
+  runAll();
+}
+
+for (const preset of PRESETS) {
+  const opt = document.createElement("option");
+  opt.value = preset.id;
+  opt.textContent = preset.label;
+  el.presetSelect.append(opt);
+}
+
+el.presetSelect.addEventListener("change", () => loadPreset(el.presetSelect.value));
+el.btnRun.addEventListener("click", runAll);
+el.btnEval.addEventListener("click", () => {
+  runEval();
+  selectTab(document.getElementById("tab-eval"));
+});
+el.btnTests.addEventListener("click", () => {
+  runTests();
+  selectTab(document.getElementById("tab-tests"));
+});
+el.btnSimulate.addEventListener("click", () => {
+  runSimulate();
+  selectTab(document.getElementById("tab-simulate"));
+});
+el.graphFormat.addEventListener("change", runCheckAndDerived);
+el.btnFormat.addEventListener("click", () => {
+  if (!wasm || isXmlFile(el.filename.value)) return;
+  const res = JSON.parse(wasm.format_source(el.source.value, el.filename.value.trim() || "playground.law"));
+  if (res.ok && typeof res.formatted === "string") {
+    el.source.value = res.formatted;
+    runCheckAndDerived();
+  } else {
+    renderCards([{ kind: "error", title: "Format Error", body: res.error || "Unable to format source" }]);
+  }
+});
+
+el.source.addEventListener("input", () => {
+  clearTimeout(debounceTimer);
+  debounceTimer = setTimeout(runCheckAndDerived, 220);
+});
+el.filename.addEventListener("input", () => {
+  clearTimeout(debounceTimer);
+  debounceTimer = setTimeout(runCheckAndDerived, 220);
+});
+
+async function boot() {
+  loadPreset(PRESETS[0].id);
+  try {
+    const mod = await import("./pkg/juris_wasm.js");
+    await mod.default();
+    wasm = mod;
+    el.status.textContent = `WASM v${wasm.juris_version()} Ready`;
+    el.status.dataset.state = "ready";
+    runAll();
+  } catch (err) {
+    el.status.textContent = "WASM Bundle Not Built";
+    el.status.dataset.state = "error";
+    renderCards([
+      {
+        kind: "warn",
+        title: "Build the WebAssembly bundle first",
+        body:
+          "Run `./playground/build.sh` from the repository root (requires `wasm32-unknown-unknown` and `wasm-bindgen-cli`), " +
+          "then serve `./playground` over HTTP (e.g., `python3 -m http.server -d playground 8080`). " +
+          `Loader detail: ${err.message || err}`,
+      },
+    ]);
+  }
+}
+
+boot();

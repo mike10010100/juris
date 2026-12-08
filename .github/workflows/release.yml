@@ -11,26 +11,25 @@ permissions:
 
 jobs:
   build-binaries:
-    name: Build (${{ matrix.target }})
+    name: Build (${{ matrix.name }})
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
         include:
-          - os: ubuntu-latest
-            target: x86_64-unknown-linux-gnu
+          - name: linux-x86_64
+            os: ubuntu-latest
+            targets: x86_64-unknown-linux-gnu
             archive: tar.gz
             bin: juris
-          - os: macos-latest
-            target: aarch64-apple-darwin
+          - name: macos-universal
+            os: macos-latest
+            targets: aarch64-apple-darwin, x86_64-apple-darwin
             archive: tar.gz
             bin: juris
-          - os: macos-latest
-            target: x86_64-apple-darwin
-            archive: tar.gz
-            bin: juris
-          - os: windows-latest
-            target: x86_64-pc-windows-msvc
+          - name: windows-x86_64
+            os: windows-latest
+            targets: x86_64-pc-windows-msvc
             archive: zip
             bin: juris.exe
 
@@ -41,40 +40,47 @@ jobs:
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
         with:
-          targets: ${{ matrix.target }}
+          targets: ${{ matrix.targets }}
 
       - name: Cache Cargo artifacts
         uses: Swatinem/rust-cache@v2
 
-      - name: Build release binary
-        run: cargo build --release --locked --bin juris --target ${{ matrix.target }}
-
-      - name: Package Unix tarball
+      - name: Build and package Unix tarballs
         if: matrix.archive == 'tar.gz'
         shell: bash
         run: |
+          set -euo pipefail
           TAG="${GITHUB_REF_NAME:-snapshot}"
-          PKG="juris-${TAG}-${{ matrix.target }}"
-          mkdir -p "dist/${PKG}"
-          cp "target/${{ matrix.target }}/release/${{ matrix.bin }}" "dist/${PKG}/"
-          cp README.md CHANGELOG.md LICENSE-MIT LICENSE-APACHE "dist/${PKG}/"
-          tar -C dist -czf "${PKG}.tar.gz" "${PKG}"
+          for TARGET in $(printf '%s' "${{ matrix.targets }}" | tr ',' ' '); do
+            echo "Building juris for ${TARGET}..."
+            cargo build --release --locked --bin juris --target "${TARGET}"
+            PKG="juris-${TAG}-${TARGET}"
+            mkdir -p "dist/${PKG}"
+            cp "target/${TARGET}/release/${{ matrix.bin }}" "dist/${PKG}/"
+            cp README.md CHANGELOG.md LICENSE-MIT LICENSE-APACHE "dist/${PKG}/"
+            tar -C dist -czf "${PKG}.tar.gz" "${PKG}"
+          done
 
-      - name: Package Windows zip
+      - name: Build and package Windows zip
         if: matrix.archive == 'zip'
         shell: pwsh
         run: |
           $tag = if ($env:GITHUB_REF_NAME) { $env:GITHUB_REF_NAME } else { "snapshot" }
-          $pkg = "juris-$tag-${{ matrix.target }}"
-          New-Item -ItemType Directory -Force -Path "dist/$pkg" | Out-Null
-          Copy-Item "target/${{ matrix.target }}/release/${{ matrix.bin }}" "dist/$pkg/"
-          Copy-Item README.md, CHANGELOG.md, LICENSE-MIT, LICENSE-APACHE "dist/$pkg/"
-          Compress-Archive -Path "dist/$pkg" -DestinationPath "$pkg.zip" -Force
+          foreach ($target in "${{ matrix.targets }}".Split([char[]]@(',', ' '), [System.StringSplitOptions]::RemoveEmptyEntries)) {
+            Write-Host "Building juris for $target..."
+            cargo build --release --locked --bin juris --target $target
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            $pkg = "juris-$tag-$target"
+            New-Item -ItemType Directory -Force -Path "dist/$pkg" | Out-Null
+            Copy-Item "target/$target/release/${{ matrix.bin }}" "dist/$pkg/"
+            Copy-Item README.md, CHANGELOG.md, LICENSE-MIT, LICENSE-APACHE "dist/$pkg/"
+            Compress-Archive -Path "dist/$pkg" -DestinationPath "$pkg.zip" -Force
+          }
 
-      - name: Upload archive artifact
+      - name: Upload archive artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: juris-${{ matrix.target }}
+          name: juris-${{ matrix.name }}
           path: |
             juris-*.tar.gz
             juris-*.zip

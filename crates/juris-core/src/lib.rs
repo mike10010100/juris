@@ -781,4 +781,145 @@ pure rule second_broken(y: Bool) -> { y }
         assert!(rendered.contains("second_broken"), "{rendered}");
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn handles_real_world_govinfo_uslm_plaw_ecfr_multivolume_and_drafting_patterns() {
+        // 1. Multi-volume GovInfo Bulk eCFR (<DLPSTEXTCLASS>, <IDNO TYPE="title">, multiple <DIV1 N="1"/"2">)
+        //    must preserve true CFR title across volumes, check cross-volume § citations, ignore foreign CFR titles
+        //    and <NOTE> blocks, catch real [Reserved] L002, dangling L001, and missing-space/missing-of L008.
+        let ecfr_bulk = r#"<?xml version="1.0" encoding="UTF-8"?>
+<DLPSTEXTCLASS>
+  <HEADER><FILEDESC><PUBLICATIONSTMT><IDNO TYPE="title">16</IDNO></PUBLICATIONSTMT></FILEDESC></HEADER>
+  <TEXT><BODY>
+    <DIV1 N="1" NODE="16:1" TYPE="TITLE">
+      <DIV8 N="§ 1.1" TYPE="SECTION">
+        <HEAD>§ 1.1 Cross-volume valid and broken citations.</HEAD>
+        <P>Cross-volume valid ref to § 1500.20 and foreign 45 CFR 164.528(a)(2) disclosure under § 164.528(a)(2).</P>
+        <P>NEPA ref § 1508.27 of the NEPA regulations should not trigger local L001.</P>
+        <P>Genuine transposed typo cites § 1034.3 and reserved section § 1115.9.</P>
+        <NOTE><HED>Note:</HED><P>Historical editorial note citing § 302.6(c) from 1965.</P></NOTE>
+      </DIV8>
+      <DIV8 N="§ 1115.9" TYPE="SECTION">
+        <HEAD>§ 1115.9 [Reserved]</HEAD>
+      </DIV8>
+    </DIV1>
+    <DIV1 N="2" NODE="16:2" TYPE="TITLE">
+      <DIV8 N="§ 1500.20" TYPE="SECTION">
+        <HEAD>§ 1500.20 Missing space typo.</HEAD>
+        <P>Pursuant to section 24(c)of the Act.</P>
+        <P>Valid English: after section 223 the following applies, and under section 6(b)(5) the Commission may act.</P>
+      </DIV8>
+      <DIV8 N="§ 1610.40" TYPE="SECTION">
+        <HEAD>§ 1610.40 Missing word of typo.</HEAD>
+        <P>Under section 8 the Act.</P>
+      </DIV8>
+    </DIV1>
+  </BODY></TEXT>
+</DLPSTEXTCLASS>"#;
+        let ecfr = parse_xml_str(ecfr_bulk, "ECFR-title16.xml", &[]).unwrap();
+        assert_eq!(ecfr.schema, XmlSchemaKind::Ecfr);
+        assert!(ecfr.provisions.contains_key("/us/cfr/t16/s1.1"));
+        assert!(ecfr.provisions.contains_key("/us/cfr/t16/s1500.20"));
+        assert!(!ecfr.provisions.contains_key("/us/cfr/t2/s1500.20"));
+        let ecfr_rep = lint_corpus(&ecfr);
+        assert_eq!(
+            ecfr_rep.findings.len(),
+            4,
+            "expected exactly 1 L001 (§ 1034.3), 1 L002 (§ 1115.9), and 2 L008s; got: {:?}",
+            ecfr_rep.findings
+        );
+        assert!(ecfr_rep.findings.iter().any(|f| {
+            f.kind == LintKind::DanglingReference
+                && f.target.as_deref() == Some("/us/cfr/t16/s1034.3")
+        }));
+        assert!(ecfr_rep.findings.iter().any(|f| {
+            f.kind == LintKind::RepealedOrReservedReference
+                && f.target.as_deref() == Some("/us/cfr/t16/s1115.9")
+        }));
+        assert_eq!(
+            ecfr_rep
+                .findings
+                .iter()
+                .filter(|f| f.kind == LintKind::DraftingTypo)
+                .count(),
+            2
+        );
+
+        // 2. USLM 2.0 Public Law (<pLaw>) with:
+        //    - amendment clauses ("by transferring subparagraph (F)...", "by moving the margins of subparagraphs (M)...")
+        //    - qualified ranges ("subparagraph (B) or (C) of paragraph (1)", "subparagraph (A) through (E) of paragraph (1)")
+        //    - chained parens qualified elsewhere ("subparagraphs (B)(i) and (B)(ii) of such program")
+        //    - ONE genuine enacted dangling reference (paragraph (2) citing non-existent subparagraph (A))
+        let plaw_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<pLaw xmlns="http://schemas.gpo.gov/xml/uslm">
+  <main>
+    <section identifier="/us/pl/119/21/s100">
+      <num value="100">SEC. 100.</num><heading>Amendments and Ranges</heading>
+      <subsection identifier="/us/pl/119/21/s100/a">
+        <num value="a">(a)</num>
+        <paragraph identifier="/us/pl/119/21/s100/a/1">
+          <num value="1">(1)</num>
+          <subparagraph identifier="/us/pl/119/21/s100/a/1/A">
+            <num value="A">(A)</num><content>by transferring subparagraph (F) so as to appear after subparagraph (A);</content>
+          </subparagraph>
+          <subparagraph identifier="/us/pl/119/21/s100/a/1/B">
+            <num value="B">(B)</num><content>by moving the margins of subparagraphs (M) through (O) 2 ems to the left;</content>
+          </subparagraph>
+        </paragraph>
+        <paragraph identifier="/us/pl/119/21/s100/a/2">
+          <num value="2">(2)</num>
+          <content>Funds under subparagraph (A) or (B) of paragraph (1) and subparagraph (A) through (E) of paragraph (1) and subparagraphs (B)(i) and (B)(ii) of such program are available.</content>
+        </paragraph>
+      </subsection>
+    </section>
+    <section identifier="/us/pl/119/21/s100010">
+      <num value="100010">SEC. 100010.</num><heading>Genuine Phantom Subparagraph</heading>
+      <subsection identifier="/us/pl/119/21/s100010/c">
+        <num value="c">(c)</num>
+        <paragraph identifier="/us/pl/119/21/s100010/c/1">
+          <num value="1">(1)</num>
+          <subparagraph identifier="/us/pl/119/21/s100010/c/1/A">
+            <num value="A">(A)</num><content>shall be credited to USCIS;</content>
+          </subparagraph>
+        </paragraph>
+        <paragraph identifier="/us/pl/119/21/s100010/c/2">
+          <num value="2">(2)</num>
+          <content>amounts not credited pursuant to subparagraph (A) shall be deposited into the Treasury.</content>
+        </paragraph>
+      </subsection>
+    </section>
+  </main>
+</pLaw>"#;
+        let plaw = parse_xml_str(plaw_xml, "PLAW-119publ21.xml", &[]).unwrap();
+        assert_eq!(plaw.schema, XmlSchemaKind::Uslm);
+        let plaw_rep = lint_corpus(&plaw);
+        assert_eq!(
+            plaw_rep.findings.len(),
+            1,
+            "expected only the single genuine dangling ref in s100010/c/2, got: {:?}",
+            plaw_rep.findings
+        );
+        assert_eq!(plaw_rep.findings[0].site, "/us/pl/119/21/s100010/c/2");
+        assert_eq!(
+            plaw_rep.findings[0].target.as_deref(),
+            Some("/us/pl/119/21/s100010/c/2/A")
+        );
+
+        // 3. Unnumbered bill sections must get distinct IDs instead of colliding as false L004 duplicates.
+        let unnumbered_bill = r#"<?xml version="1.0" encoding="UTF-8"?>
+<bill>
+  <form><legis-num>H. R. 1968</legis-num></form>
+  <legis-body>
+    <section><header>Title I Appropriations</header><text>First proviso.</text></section>
+    <section><header>Title II Appropriations</header><text>Second proviso.</text></section>
+  </legis-body>
+</bill>"#;
+        let bill = parse_xml_str(unnumbered_bill, "hr1968.xml", &[]).unwrap();
+        let bill_rep = lint_corpus(&bill);
+        assert!(
+            bill_rep.is_clean(),
+            "unnumbered bill sections must not collide as L004 duplicates, got: {:?}",
+            bill_rep.findings
+        );
+    }
 }

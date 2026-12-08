@@ -1,0 +1,152 @@
+{
+  "$schema": "https://raw.githubusercontent.com/martinring/tmlanguage/master/tmlanguage.json",
+  "name": "Juris",
+  "scopeName": "source.juris",
+  "patterns": [
+    { "include": "#comments" },
+    { "include": "#attributes" },
+    { "include": "#strings" },
+    { "include": "#literals" },
+    { "include": "#declarations" },
+    { "include": "#keywords" },
+    { "include": "#types" },
+    { "include": "#builtins" },
+    { "include": "#operators" }
+  ],
+  "repository": {
+    "comments": {
+      "patterns": [
+        {
+          "name": "comment.line.double-slash.juris",
+          "match": "//.*$"
+        },
+        {
+          "name": "comment.block.juris",
+          "begin": "/\\*",
+          "end": "\\*/",
+          "patterns": [
+            { "include": "#comments" }
+          ]
+        }
+      ]
+    },
+    "attributes": {
+      "patterns": [
+        {
+          "name": "meta.attribute.juris",
+          "begin": "#\\[",
+          "end": "\\]",
+          "patterns": [
+            { "include": "#strings" },
+            {
+              "name": "entity.name.function.attribute.juris",
+              "match": "\\b[A-Za-z_][A-Za-z0-9_]*\\b"
+            }
+          ]
+        }
+      ]
+    },
+    "strings": {
+      "patterns": [
+        {
+          "name": "string.quoted.double.juris",
+          "begin": "\"",
+          "end": "\"",
+          "patterns": [
+            {
+              "name": "constant.character.escape.juris",
+              "match": "\\\\[nrt\\\\\"]"
+            }
+          ]
+        }
+      ]
+    },
+    "literals": {
+      "patterns": [
+        {
+          "name": "constant.numeric.date.juris",
+          "match": "\\b\\d{4}-\\d{2}-\\d{2}\\b"
+        },
+        {
+          "name": "constant.numeric.currency.juris",
+          "match": "\\$[0-9][0-9_]*(?:\\.[0-9][0-9_]*)?"
+        },
+        {
+          "name": "constant.numeric.percent.juris",
+          "match": "\\b[0-9][0-9_]*(?:\\.[0-9][0-9_]*)?%"
+        },
+        {
+          "name": "constant.numeric.duration.juris",
+          "match": "\\b[0-9][0-9_]*\\.(?:hours|days|months|years)\\b"
+        },
+        {
+          "name": "constant.numeric.decimal.juris",
+          "match": "\\b[0-9][0-9_]*\\.[0-9][0-9_]*\\b"
+        },
+        {
+          "name": "constant.numeric.integer.juris",
+          "match": "\\b[0-9][0-9_]*\\b"
+        },
+        {
+          "name": "constant.language.boolean.juris",
+          "match": "\\b(?:true|false|unknown)\\b"
+        }
+      ]
+    },
+    "declarations": {
+      "patterns": [
+        {
+          "match": "\\b(rule|fixpoint|deontic|obligation|prohibition|permission|discretionary|holding|struct|enum|party|adjudicator)\\s+([A-Za-z_][A-Za-z0-9_]*)",
+          "captures": {
+            "1": { "name": "keyword.declaration.juris" },
+            "2": { "name": "entity.name.function.juris" }
+          }
+        }
+      ]
+    },
+    "keywords": {
+      "patterns": [
+        {
+          "name": "keyword.control.juris",
+          "match": "\\b(?:if|else|match|return|require|when|where|in|forall|exists|let|as)\\b"
+        },
+        {
+          "name": "keyword.other.legal.juris",
+          "match": "\\b(?:import|authority|non_derogable|domain|struct|enum|party|adjudicator|rule|fixpoint|pure|deontic|obligation|prohibition|permission|bearer|beneficiary|must|may|must_not|within|of|on_breach|remedy|effective|enacted|sunset|overrides|amends|repeals|grandfather_if|priority|max_iters|tolerance|discretionary|returns|factors|safe_harbor|ask|verify|optimize|maximize|minimize|test|forbid_retroactive|no_conflicts|deontic_consistent|presumed|default|rebuttable_by|at|burden|holding|court|decided|overrules|follows|distinguishes|interprets|harmonizes)\\b"
+        }
+      ]
+    },
+    "types": {
+      "patterns": [
+        {
+          "name": "storage.type.primitive.juris",
+          "match": "\\b(?:Bool|Int|Decimal|Money|Percent|Date|Duration|String|List|Map|Quantity|USD|EUR|GBP)\\b"
+        },
+        {
+          "name": "support.type.authority.juris",
+          "match": "\\b(?:Constitution|Statute|Regulation|Local|Contract|Federal|State|SupremeCourt|Appellate|Trial|Preponderance|ClearAndConvincing|BeyondReasonableDoubt|Stipulated)\\b"
+        },
+        {
+          "name": "entity.name.type.juris",
+          "match": "\\b[A-Z][A-Za-z0-9_]*\\b"
+        }
+      ]
+    },
+    "builtins": {
+      "patterns": [
+        {
+          "name": "support.function.builtin.juris",
+          "match": "\\b(?:min|max|abs|len|sum|count|any|all|map|filter|contains_key|get_or|insert|round_half_up|round_half_even|round_down|round_up|days_between|effective_on)\\b"
+        }
+      ]
+    },
+    "operators": {
+      "patterns": [
+        {
+          "name": "keyword.operator.juris",
+          "match": "(?:->|=>|\\.\\.=|\\.\\.|::|==|!=|<=|>=|&&|\\|\\||[!+\\-*/<>=|])"
+        }
+      ]
+    }
+  }
+}
