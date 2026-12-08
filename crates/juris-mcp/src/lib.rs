@@ -33,15 +33,19 @@
 //! assert_eq!(resp["result"]["serverInfo"]["name"], "juris-mcp");
 //! ```
 
-use juris_core::date::parse_iso_date;
+use juris_core::date::{default_today, parse_iso_date};
 use juris_core::decimal::ExactDecimal;
-use juris_core::{CheckedProgram, StatuteGraph, audit_program, check_program, load_and_check_path};
+use juris_core::{
+    CheckedProgram, IngestOptions, StatuteGraph, StatutoryCorpus, XmlSchemaKind, audit_program,
+    check_program, corpus_to_law_md, lint_bill_against_corpus, lint_checked_program, lint_corpus,
+    load_and_check_path, parse_xml_file, parse_xml_str,
+};
 use juris_eval::{
     EvalOptions, EvalVal, OracleMap, TimelineEvent, Value, eval_rule_from_json, simulate_deontic,
 };
 use juris_lean::{export_lean4, verify_lean4};
 use juris_smt::{
-    DiffOptions, OptimizeDirection, RuleOptimizeOptions, abduce_rule, diff_programs,
+    DiffOptions, OptimizeDirection, RuleOptimizeOptions, abduce_rule, diff_programs, explain_rule,
     optimize_program, optimize_rule, verify_program,
 };
 use juris_syntax::parse_source;
@@ -288,6 +292,55 @@ fn tool_schemas() -> JsonValue {
                     "event_date": { "type": "string", "description": "ISO date YYYY-MM-DD for bitemporal rule resolution" },
                     "as_of": { "type": "string", "description": "ISO date YYYY-MM-DD for bitemporal enactment snapshot" },
                     "include_smt": { "type": "boolean" }
+                }
+            }
+        },
+        {
+            "name": "juris_ingest",
+            "description": "Ingest official legislative XML (OLRC USLM US Code, Congress.gov Bill DTD, or eCFR) from file path(s) or inline XML into Literate Markdown (.law.md) or structured StatutoryCorpus JSON.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "paths": { "type": "array", "items": { "type": "string" }, "description": "Paths to official XML file(s)" },
+                    "xml": { "type": "string", "description": "Inline XML document (alternative to paths)" },
+                    "sections": { "type": "array", "items": { "type": "string" }, "description": "Optional section URI or number filter" },
+                    "domain": { "type": "string", "description": "Legal domain header for generated .law.md (default: Statutory)" },
+                    "format": { "type": "string", "description": "Output format: markdown (default) or json" }
+                }
+            }
+        },
+        {
+            "name": "juris_lint",
+            "description": "Structurally lint official USLM/eCFR XML corpora, simulate pending Congress.gov bill amendments against US Code XML (catching dangling refs, silent cross-ref redirects, duplicate designations, gaps, wrong level words, orphaned matter, and temporal overlaps), or lint .law/.law.md programs; optionally kernel-verify a Lean 4.36 structural certificate.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "paths": { "type": "array", "items": { "type": "string" }, "description": "Base XML file(s) or a .law/.law.md/juris.toml path" },
+                    "xml": { "type": "string", "description": "Inline base XML (alternative to paths)" },
+                    "source": { "type": "string", "description": "Inline .law/.law.md source (alternative to paths/xml)" },
+                    "bill_path": { "type": "string", "description": "Optional pending Congress Bill XML path to apply against base XML" },
+                    "bill_xml": { "type": "string", "description": "Optional inline Congress Bill XML to apply against base XML" },
+                    "sections": { "type": "array", "items": { "type": "string" } },
+                    "verify_lean": { "type": "boolean", "description": "If true, export and kernel-verify a zero-sorry Lean 4.36 structural certificate" }
+                }
+            }
+        },
+        {
+            "name": "juris_explain",
+            "description": "Produce a plain-language legal determination with controlling citations, safe harbors, discretionary escalation details, and Z3 counterfactual challenge paths showing the minimal factual/evidentiary changes that flip the outcome.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["rule"],
+                "properties": {
+                    "path": { "type": "string" },
+                    "source": { "type": "string" },
+                    "filename": { "type": "string" },
+                    "rule": { "type": "string" },
+                    "inputs": { "type": "object" },
+                    "flip_to": { "type": "string", "description": "Optional desired flipped outcome (auto-flips Bool outcomes)" },
+                    "event_date": { "type": "string" },
+                    "as_of": { "type": "string" },
+                    "oracles": { "type": "object" }
                 }
             }
         }
@@ -629,6 +682,152 @@ fn handle_tool_call(params: &JsonValue) -> Result<JsonValue, (i32, String)> {
                 serde_json::to_value(report).map_err(|e| format!("serialization error: {e}"))
             }
         })(),
+        "juris_ingest" => (|| {
+            let sections: Vec<String> = args
+                .get("sections")
+                .and_then(JsonValue::as_array)
+                .map_or_default(|arr| {
+                    arr.iter()
+                        .filter_map(JsonValue::as_str)
+                        .map(ToString::to_string)
+                        .collect()
+                });
+            let corpus = load_mcp_xml_corpus(&args, &sections)?;
+            let format = args
+                .get("format")
+                .and_then(JsonValue::as_str)
+                .unwrap_or("markdown");
+            if format == "json" {
+                serde_json::to_value(&corpus).map_err(|e| format!("serialization error: {e}"))
+            } else {
+                let domain = args
+                    .get("domain")
+                    .and_then(JsonValue::as_str)
+                    .unwrap_or("Statutory")
+                    .to_string();
+                let md = corpus_to_law_md(
+                    &corpus,
+                    &IngestOptions {
+                        domain,
+                        section_filter: sections,
+                        max_heading_depth: 3,
+                        non_derogable: false,
+                    },
+                );
+                Ok(json!({
+                    "title": corpus.title,
+                    "schema": corpus.schema,
+                    "sections": corpus.section_count(),
+                    "provisions": corpus.provisions.len(),
+                    "cross_refs": corpus.cross_ref_count(),
+                    "markdown": md,
+                }))
+            }
+        })(),
+        "juris_lint" => (|| {
+            let sections: Vec<String> = args
+                .get("sections")
+                .and_then(JsonValue::as_array)
+                .map_or_default(|arr| {
+                    arr.iter()
+                        .filter_map(JsonValue::as_str)
+                        .map(ToString::to_string)
+                        .collect()
+                });
+            let is_law_source = args.get("source").is_some()
+                || args
+                    .get("paths")
+                    .and_then(JsonValue::as_array)
+                    .is_some_and(|arr| {
+                        arr.first()
+                            .and_then(JsonValue::as_str)
+                            .is_some_and(|p| !p.to_ascii_lowercase().ends_with(".xml"))
+                    });
+            let report = if is_law_source {
+                let checked = if let Some(first_path) = args
+                    .get("paths")
+                    .and_then(JsonValue::as_array)
+                    .and_then(|a| a.first())
+                    .and_then(JsonValue::as_str)
+                {
+                    load_and_check_path(Path::new(first_path))
+                        .map(|ws| ws.program)
+                        .map_err(|e| e.render())?
+                } else {
+                    load_checked(&args)?
+                };
+                lint_checked_program(&checked)
+            } else {
+                let base = load_mcp_xml_corpus(&args, &sections)?;
+                if let Some(bill_path) = args.get("bill_path").and_then(JsonValue::as_str) {
+                    let bill =
+                        parse_xml_file(Path::new(bill_path), &[]).map_err(|e| e.to_string())?;
+                    lint_bill_against_corpus(&base, &bill)
+                } else if let Some(bill_xml) = args.get("bill_xml").and_then(JsonValue::as_str) {
+                    let bill = parse_xml_str(bill_xml, "inline_bill.xml", &[])
+                        .map_err(|e| e.to_string())?;
+                    lint_bill_against_corpus(&base, &bill)
+                } else {
+                    lint_corpus(&base)
+                }
+            };
+            let mut payload =
+                serde_json::to_value(&report).map_err(|e| format!("serialization error: {e}"))?;
+            if args
+                .get("verify_lean")
+                .and_then(JsonValue::as_bool)
+                .unwrap_or(false)
+            {
+                let lean_src = report.to_lean4_certificate(&report.title);
+                let lrep = verify_lean4(&lean_src);
+                if let Some(obj) = payload.as_object_mut() {
+                    obj.insert(
+                        "lean_verification".to_string(),
+                        serde_json::to_value(&lrep)
+                            .map_err(|e| format!("serialization error: {e}"))?,
+                    );
+                }
+            }
+            Ok(payload)
+        })(),
+        "juris_explain" => (|| {
+            let checked = load_checked(&args)?;
+            let rule = args
+                .get("rule")
+                .and_then(JsonValue::as_str)
+                .ok_or("missing required `rule` argument")?;
+            let input_map = args
+                .get("inputs")
+                .and_then(JsonValue::as_object)
+                .cloned()
+                .unwrap_or_default();
+            let mut oracle_map = OracleMap::new();
+            if let Some(oracles) = args.get("oracles").and_then(JsonValue::as_object) {
+                for (k, v) in oracles {
+                    oracle_map.insert(k.clone(), json_to_oracle_value(v)?, None);
+                }
+            }
+            let opts = EvalOptions {
+                event_date: args
+                    .get("event_date")
+                    .and_then(JsonValue::as_str)
+                    .map_or_else(|| Ok(default_today()), parse_iso_date)?,
+                as_of: args
+                    .get("as_of")
+                    .and_then(JsonValue::as_str)
+                    .map_or_else(|| Ok(default_today()), parse_iso_date)?,
+                oracles: oracle_map,
+            };
+            let flip_to = args.get("flip_to").and_then(JsonValue::as_str);
+            let report = explain_rule(&checked, rule, &input_map, opts, flip_to)?;
+            let plain = report.render_plain_language();
+            let mut payload =
+                serde_json::to_value(&report).map_err(|e| format!("serialization error: {e}"))?;
+            if let Some(obj) = payload.as_object_mut() {
+                obj.insert("plain_language".to_string(), json!(plain));
+            }
+            Ok(payload)
+        })(),
         other => return Err((-32602, format!("Unknown tool: {other}"))),
     };
 
@@ -682,6 +881,32 @@ fn json_to_oracle_value(v: &JsonValue) -> Result<Value, String> {
     }
 }
 
+fn load_mcp_xml_corpus(args: &JsonValue, sections: &[String]) -> Result<StatutoryCorpus, String> {
+    if let Some(xml) = args.get("xml").and_then(JsonValue::as_str) {
+        return parse_xml_str(xml, "inline.xml", sections).map_err(|e| e.to_string());
+    }
+    let paths = args
+        .get("paths")
+        .and_then(JsonValue::as_array)
+        .ok_or("provide either `paths` (array of XML file paths) or `xml` (inline XML string)")?;
+    if paths.is_empty() {
+        return Err("`paths` array must not be empty".to_string());
+    }
+    let mut combined = StatutoryCorpus::new("", XmlSchemaKind::Uslm);
+    for (idx, item) in paths.iter().enumerate() {
+        let p = item
+            .as_str()
+            .ok_or("each entry in `paths` must be a string path")?;
+        let parsed = parse_xml_file(Path::new(p), sections).map_err(|e| e.to_string())?;
+        if idx == 0 {
+            combined = parsed;
+        } else {
+            combined.merge(parsed);
+        }
+    }
+    Ok(combined)
+}
+
 /// Convenience helper checking whether an evaluation value suspended for human adjudication.
 pub const fn is_needs_adjudication(v: &EvalVal) -> bool {
     v.is_needs_adjudication()
@@ -698,7 +923,7 @@ mod tests {
         assert_eq!(init["result"]["serverInfo"]["name"], "juris-mcp");
 
         let list = handle_request(&json!({"jsonrpc":"2.0","id":2,"method":"tools/list"})).unwrap();
-        assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 10);
+        assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 13);
 
         let src = r#"
 rule check_expense(amount: Money<USD>) -> Money<USD> ! Discretionary<TaxCourt> {
@@ -825,5 +1050,58 @@ optimize "Max fee up to $2k" {
         assert_eq!(opt_rule["result"]["isError"], false);
         let opt_rule_text = opt_rule["result"]["content"][0]["text"].as_str().unwrap();
         assert!(opt_rule_text.contains("\"optimal_value\": \"200\""));
+
+        // Test `juris_ingest`, `juris_lint`, and `juris_explain` MCP tools
+        let sample_xml = r#"<?xml version="1.0"?><uscDoc xmlns="http://xml.house.gov/schemas/uslm/1.0"><main><title identifier="/us/usc/t98"><section identifier="/us/usc/t98/s1"><num value="1">§ 1.</num><heading>Demo</heading><content>Active text.</content></section></title></main></uscDoc>"#;
+        let ing_resp = handle_request(&json!({
+            "jsonrpc": "2.0",
+            "id": 9,
+            "method": "tools/call",
+            "params": {
+                "name": "juris_ingest",
+                "arguments": { "xml": sample_xml, "domain": "Demo" }
+            }
+        }))
+        .unwrap();
+        assert_eq!(ing_resp["result"]["isError"], false);
+        assert!(
+            ing_resp["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("§ 1 — Demo")
+        );
+
+        let lint_resp = handle_request(&json!({
+            "jsonrpc": "2.0",
+            "id": 10,
+            "method": "tools/call",
+            "params": {
+                "name": "juris_lint",
+                "arguments": { "xml": sample_xml, "verify_lean": true }
+            }
+        }))
+        .unwrap();
+        assert_eq!(lint_resp["result"]["isError"], false);
+        let lint_text = lint_resp["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(lint_text.contains("\"findings\": []"));
+
+        let exp_resp = handle_request(&json!({
+            "jsonrpc": "2.0",
+            "id": 11,
+            "method": "tools/call",
+            "params": {
+                "name": "juris_explain",
+                "arguments": {
+                    "source": "pure rule ok(x: Int) -> Bool { x >= 20 }",
+                    "rule": "ok",
+                    "inputs": { "x": 15 }
+                }
+            }
+        }))
+        .unwrap();
+        assert_eq!(exp_resp["result"]["isError"], false);
+        let exp_text = exp_resp["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(exp_text.contains("\"scope\": \"x\""));
+        assert!(exp_text.contains("How to Challenge or Change This Outcome"));
     }
 }

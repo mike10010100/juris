@@ -1,0 +1,1391 @@
+// Streaming ingester for official legislative XML (OLRC USLM, Congress.gov Bill DTD, and eCFR).
+//
+// Parses real U.S. government XML files into a canonical `StatutoryCorpus` preserving
+// subdivision hierarchy, verbatim text, continuation ("matter following") clauses, status
+// (`in_force` / `repealed` / `reserved` / `omitted` / `transferred`), explicit and relative
+// cross-references, and `<quoted-block>` insertion payloads for bill amendment simulation.
+//
+// Can also scaffold valid Literate Markdown (`.law.md`) files bound directly to canonical
+// statutory headings and citations via `corpus_to_law_md`.
+
+use quick_xml::Reader;
+use quick_xml::events::{BytesStart, Event};
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::Write as _;
+use std::fs::File;
+use std::io::BufReader;
+use std::path::Path;
+
+/// Errors raised while ingesting legislative XML files.
+#[derive(Debug, thiserror::Error)]
+pub enum XmlIngestError {
+    /// Failed to read an XML file from disk.
+    #[error("failed to read XML file `{path}`: {source}")]
+    Io {
+        /// File path that could not be read.
+        path: String,
+        /// Underlying I/O error.
+        source: std::io::Error,
+    },
+    /// Malformed XML stream encountered by `quick-xml`.
+    #[error("XML parse error in `{source_name}`: {message}")]
+    Xml {
+        /// Logical name or file path of the XML source.
+        source_name: String,
+        /// Parser diagnostic message.
+        message: String,
+    },
+}
+
+/// Detected legislative XML schema dialect.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum XmlSchemaKind {
+    /// Office of the Law Revision Counsel United States Legislative Markup (USLM 1.0/2.0).
+    Uslm,
+    /// U.S. Congress / GPO Bill DTD XML (`<bill>` / `<legis-body>`).
+    CongressBill,
+    /// Electronic Code of Federal Regulations XML (`<ECFRBRWS>` / `<DIV8>`).
+    Ecfr,
+}
+
+impl std::fmt::Display for XmlSchemaKind {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Uslm => write!(f, "USLM"),
+            Self::CongressBill => write!(f, "CongressBill"),
+            Self::Ecfr => write!(f, "eCFR"),
+        }
+    }
+}
+
+/// Structural subdivision level in federal statutory hierarchy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub enum SubdivisionKind {
+    /// Top-level title (`<title>`).
+    Title,
+    /// Section (`<section>` / `<DIV8>`).
+    Section,
+    /// Subsection (`<subsection>`, e.g., `(a)`).
+    Subsection,
+    /// Paragraph (`<paragraph>`, e.g., `(1)`).
+    Paragraph,
+    /// Subparagraph (`<subparagraph>`, e.g., `(A)`).
+    Subparagraph,
+    /// Clause (`<clause>`, e.g., `(i)`).
+    Clause,
+    /// Subclause (`<subclause>`, e.g., `(I)`).
+    Subclause,
+    /// Item (`<item>`).
+    Item,
+    /// Subitem (`<subitem>`).
+    Subitem,
+}
+
+impl SubdivisionKind {
+    /// Canonical lowercase legal level word (e.g., `"subsection"`, `"paragraph"`).
+    pub const fn level_word(self) -> &'static str {
+        match self {
+            Self::Title => "title",
+            Self::Section => "section",
+            Self::Subsection => "subsection",
+            Self::Paragraph => "paragraph",
+            Self::Subparagraph => "subparagraph",
+            Self::Clause => "clause",
+            Self::Subclause => "subclause",
+            Self::Item => "item",
+            Self::Subitem => "subitem",
+        }
+    }
+
+    /// Map an XML local tag name to a [`SubdivisionKind`], if structural.
+    pub fn from_xml_tag(tag: &str) -> Option<Self> {
+        match tag {
+            "section" => Some(Self::Section),
+            "subsection" => Some(Self::Subsection),
+            "paragraph" => Some(Self::Paragraph),
+            "subparagraph" => Some(Self::Subparagraph),
+            "clause" => Some(Self::Clause),
+            "subclause" => Some(Self::Subclause),
+            "item" => Some(Self::Item),
+            "subitem" => Some(Self::Subitem),
+            _ => None,
+        }
+    }
+
+    /// Parse a legal level word (singular or plural) from statutory prose.
+    pub fn from_level_word(word: &str) -> Option<Self> {
+        match word.trim().to_ascii_lowercase().as_str() {
+            "section" | "sections" => Some(Self::Section),
+            "subsection" | "subsections" => Some(Self::Subsection),
+            "paragraph" | "paragraphs" => Some(Self::Paragraph),
+            "subparagraph" | "subparagraphs" => Some(Self::Subparagraph),
+            "clause" | "clauses" => Some(Self::Clause),
+            "subclause" | "subclauses" => Some(Self::Subclause),
+            "item" | "items" => Some(Self::Item),
+            "subitem" | "subitems" => Some(Self::Subitem),
+            _ => None,
+        }
+    }
+}
+
+impl std::fmt::Display for SubdivisionKind {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.level_word())
+    }
+}
+
+/// Lifecycle status of a statutory provision.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ProvisionStatus {
+    /// Active law currently in force.
+    InForce,
+    /// Explicitly repealed by subsequent Act of Congress.
+    Repealed,
+    /// Reserved placeholder with no operative text.
+    Reserved,
+    /// Omitted by the Office of the Law Revision Counsel.
+    Omitted,
+    /// Transferred or renumbered to another title/section.
+    Transferred,
+}
+
+impl ProvisionStatus {
+    /// Parse a USLM `status="..."` attribute string.
+    pub fn from_attr(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "repealed" => Self::Repealed,
+            "reserved" => Self::Reserved,
+            "omitted" => Self::Omitted,
+            "transferred" | "renumbered" | "codified" => Self::Transferred,
+            _ => Self::InForce,
+        }
+    }
+
+    /// Whether this provision is actively in force.
+    pub const fn is_in_force(self) -> bool {
+        matches!(self, Self::InForce)
+    }
+}
+
+impl std::fmt::Display for ProvisionStatus {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::InForce => write!(f, "in_force"),
+            Self::Repealed => write!(f, "repealed"),
+            Self::Reserved => write!(f, "reserved"),
+            Self::Omitted => write!(f, "omitted"),
+            Self::Transferred => write!(f, "transferred"),
+        }
+    }
+}
+
+/// Kind of cross-reference extracted from statutory XML.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum CrossRefKind {
+    /// Explicit XML link (`<ref href="/us/usc/...">` or `<external-xref parsable-cite="...">`).
+    ExplicitHref,
+    /// Relative subdivision reference extracted from prose (e.g., `"subparagraph (A)"`).
+    RelativeInternal,
+}
+
+/// A cross-reference from one statutory provision to another.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CrossRef {
+    /// Original `href` or `parsable-cite` attribute value (or matched phrase).
+    pub raw_href: String,
+    /// Canonical target URI (e.g., `"/us/usc/t42/s423/c/2"`).
+    pub target_id: String,
+    /// Human-readable display text inside the `<ref>` tag or prose.
+    pub display_text: String,
+    /// Whether the reference came from explicit XML markup or relative prose.
+    pub kind: CrossRefKind,
+}
+
+/// A subdivision payload found inside a Congress Bill `<quoted-block>` insertion.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QuotedInsertion {
+    /// Subdivision level being inserted (e.g., `Subsection`, `Paragraph`).
+    pub kind: SubdivisionKind,
+    /// Raw designation inside `<enum>` (cleaned, e.g., `"o"`, `"4"`, `"j"`).
+    pub num: String,
+    /// Optional `<header>` of the inserted subdivision.
+    pub heading: Option<String>,
+    /// Verbatim text inside the inserted subdivision.
+    pub text: String,
+}
+
+/// A single indexed statutory provision (section, subsection, paragraph, subparagraph, etc.).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProvisionNode {
+    /// Canonical URI identifier (e.g., `"/us/usc/t42/s423/c/2"`).
+    pub id: String,
+    /// Immediate parent provision identifier, if nested.
+    pub parent_id: Option<String>,
+    /// Subdivision kind (`Section`, `Subsection`, `Paragraph`, ...).
+    pub kind: SubdivisionKind,
+    /// Clean designation without surrounding punctuation/parentheses (e.g., `"423"`, `"c"`, `"2"`).
+    pub num: String,
+    /// Optional heading/header text.
+    pub heading: Option<String>,
+    /// Lifecycle status (`InForce`, `Repealed`, `Reserved`, `Omitted`, `Transferred`).
+    pub status: ProvisionStatus,
+    /// Verbatim normalized prose (excluding nested child subdivision prose).
+    pub text: String,
+    /// Trailing `<continuation>` ("matter following ...") prose directly under this node, if any.
+    pub continuation_text: String,
+    /// Ordered child provision identifiers.
+    pub children: Vec<String>,
+    /// Ordered child `(kind, num, child_id)` entries preserving duplicate sibling designations.
+    pub child_designations: Vec<(SubdivisionKind, String, String)>,
+    /// Cross-references originating directly in this provision's own text.
+    pub cross_refs: Vec<CrossRef>,
+    /// Subdivisions contained in any `<quoted-block>` inside this provision (for bills).
+    pub quoted_insertions: Vec<QuotedInsertion>,
+    /// Source XML filename.
+    pub source_file: String,
+}
+
+/// An indexed statutory corpus loaded from one or more official XML files.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StatutoryCorpus {
+    /// Document or corpus title.
+    pub title: String,
+    /// Detected primary XML schema dialect.
+    pub schema: XmlSchemaKind,
+    /// Loaded source files.
+    pub source_files: Vec<String>,
+    /// Set of top-level US Code title prefixes present in this corpus (e.g., `"/us/usc/t42"`),
+    /// used to distinguish genuinely broken references from unloaded external titles.
+    pub loaded_scopes: BTreeSet<String>,
+    /// All indexed provisions keyed by canonical URI identifier.
+    pub provisions: BTreeMap<String, ProvisionNode>,
+    /// Ordered top-level section identifiers.
+    pub section_order: Vec<String>,
+    /// Duplicate identifiers detected directly during ingestion: `(parent_id, duplicate_id, num)`.
+    pub duplicate_ids: Vec<(String, String, String)>,
+}
+
+impl StatutoryCorpus {
+    /// Create an empty statutory corpus.
+    pub fn new(title: impl Into<String>, schema: XmlSchemaKind) -> Self {
+        Self {
+            title: title.into(),
+            schema,
+            source_files: Vec::new(),
+            loaded_scopes: BTreeSet::new(),
+            provisions: BTreeMap::new(),
+            section_order: Vec::new(),
+            duplicate_ids: Vec::new(),
+        }
+    }
+
+    /// Merge another parsed [`StatutoryCorpus`] into `self` (e.g., combining Title 42 and Title 45).
+    pub fn merge(&mut self, other: Self) {
+        if self.title.is_empty() {
+            self.title = other.title;
+        } else if !other.title.is_empty() && !self.title.contains(&other.title) {
+            self.title = format!("{} + {}", self.title, other.title);
+        }
+        for sf in other.source_files {
+            if !self.source_files.contains(&sf) {
+                self.source_files.push(sf);
+            }
+        }
+        self.loaded_scopes.extend(other.loaded_scopes);
+        for sec in other.section_order {
+            if !self.section_order.contains(&sec) {
+                self.section_order.push(sec);
+            }
+        }
+        self.duplicate_ids.extend(other.duplicate_ids);
+        for (id, node) in other.provisions {
+            self.provisions.insert(id, node);
+        }
+    }
+
+    /// Total number of sections indexed in this corpus.
+    pub fn section_count(&self) -> usize {
+        self.provisions
+            .values()
+            .filter(|p| p.kind == SubdivisionKind::Section)
+            .count()
+    }
+
+    /// Total number of cross-references indexed across all provisions.
+    pub fn cross_ref_count(&self) -> usize {
+        self.provisions.values().map(|p| p.cross_refs.len()).sum()
+    }
+
+    /// Return `true` when `target_id` belongs to a section or title scope loaded in this corpus.
+    pub fn is_in_loaded_scope(&self, target_id: &str) -> bool {
+        let sec = section_prefix(target_id);
+        if self.provisions.contains_key(sec) {
+            return true;
+        }
+        self.loaded_scopes.iter().any(|scope| {
+            target_id == scope
+                || target_id
+                    .strip_prefix(scope.as_str())
+                    .is_some_and(|rest| rest.starts_with('/'))
+        })
+    }
+}
+
+/// Options controlling `.law.md` Literate Markdown generation from an ingested [`StatutoryCorpus`].
+#[derive(Debug, Clone)]
+pub struct IngestOptions {
+    /// Legal domain emitted in the generated `domain ...;` declaration (default: `"Statutory"`).
+    pub domain: String,
+    /// Optional list of section filters (either full URI like `"/us/usc/t42/s423"` or section number `"423"`).
+    pub section_filter: Vec<String>,
+    /// Maximum subdivision depth to render as Markdown headings (default: `3`).
+    pub max_heading_depth: usize,
+    /// Whether to mark the generated statute header `non_derogable` (default: `false`).
+    pub non_derogable: bool,
+}
+
+impl Default for IngestOptions {
+    fn default() -> Self {
+        Self {
+            domain: "Statutory".to_string(),
+            section_filter: Vec::new(),
+            max_heading_depth: 3,
+            non_derogable: false,
+        }
+    }
+}
+
+/// Parse an official legislative XML file (OLRC USLM, Congress.gov Bill DTD, or eCFR) using a
+/// streaming reader so multi-hundred-megabyte titles ingest with low memory overhead.
+pub fn parse_xml_file(
+    path: &Path,
+    section_filter: &[String],
+) -> Result<StatutoryCorpus, XmlIngestError> {
+    let file = File::open(path).map_err(|source| XmlIngestError::Io {
+        path: path.display().to_string(),
+        source,
+    })?;
+    let reader = BufReader::new(file);
+    let source_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .map_or_else(|| path.display().to_string(), ToString::to_string);
+    parse_xml_reader(reader, &source_name, section_filter)
+}
+
+/// Parse an official legislative XML document from an in-memory string.
+pub fn parse_xml_str(
+    xml: &str,
+    source_name: &str,
+    section_filter: &[String],
+) -> Result<StatutoryCorpus, XmlIngestError> {
+    parse_xml_reader(xml.as_bytes(), source_name, section_filter)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum NodeCapture {
+    None,
+    Num,
+    Heading,
+    Text,
+    Continuation,
+}
+
+#[derive(Debug, Clone)]
+struct OpenNode {
+    node: ProvisionNode,
+    capture: NodeCapture,
+    num_buf: String,
+    heading_buf: String,
+    active_ref: Option<(String, String)>,
+}
+
+#[derive(Debug, Clone)]
+struct OpenQuotedSub {
+    kind: SubdivisionKind,
+    num: String,
+    heading: String,
+    text: String,
+    in_enum: bool,
+    in_header: bool,
+}
+
+fn parse_xml_reader<R: std::io::BufRead>(
+    reader: R,
+    source_name: &str,
+    section_filter: &[String],
+) -> Result<StatutoryCorpus, XmlIngestError> {
+    let mut xml_reader = Reader::from_reader(reader);
+    xml_reader.config_mut().trim_text(false);
+
+    let mut corpus = StatutoryCorpus::new("", XmlSchemaKind::Uslm);
+    corpus.source_files.push(source_name.to_string());
+
+    let mut buf = Vec::with_capacity(8192);
+    let mut stack: Vec<OpenNode> = Vec::new();
+    let mut quoted_depth: usize = 0;
+    let mut skip_stack: Vec<String> = Vec::new();
+    let mut active_quoted: Option<OpenQuotedSub> = None;
+
+    // Document-level metadata for Congress bills & eCFR
+    let mut bill_slug = String::new();
+    let mut in_legis_num = false;
+    let mut in_dc_title = false;
+    let mut in_official_title = false;
+    let mut dc_title_buf = String::new();
+    let mut ecfr_title_num = String::new();
+    let mut in_ecfr_div8 = false;
+    let mut full_title_loaded = false;
+    let mut title_scope: Option<String> = None;
+
+    loop {
+        match xml_reader.read_event_into(&mut buf) {
+            Ok(Event::Start(e)) => {
+                let tag = local_tag_name(e.name().as_ref()).to_string();
+
+                if tag == "bill" {
+                    corpus.schema = XmlSchemaKind::CongressBill;
+                } else if tag == "ECFRBRWS" || tag == "DIV8" || tag == "DIV5" {
+                    corpus.schema = XmlSchemaKind::Ecfr;
+                } else if tag == "uscDoc" {
+                    corpus.schema = XmlSchemaKind::Uslm;
+                }
+
+                // Track full-title USLM scope when no section filter is active and not marked `partial="true"`
+                if tag == "title"
+                    && let Some(id) = attr_value(&e, "identifier")
+                {
+                    let is_partial =
+                        attr_value(&e, "partial").is_some_and(|v| v.eq_ignore_ascii_case("true"));
+                    if !is_partial {
+                        title_scope = Some(id);
+                        if section_filter.is_empty() {
+                            full_title_loaded = true;
+                        }
+                    }
+                }
+
+                if tag == "DIV1"
+                    && corpus.schema == XmlSchemaKind::Ecfr
+                    && let Some(n) = attr_value(&e, "N")
+                {
+                    ecfr_title_num = clean_num(&n);
+                    if section_filter.is_empty() && !ecfr_title_num.is_empty() {
+                        corpus
+                            .loaded_scopes
+                            .insert(format!("/us/cfr/t{ecfr_title_num}"));
+                    }
+                }
+
+                if tag == "legis-num" {
+                    in_legis_num = true;
+                } else if tag == "title" && corpus.schema == XmlSchemaKind::CongressBill {
+                    in_dc_title = true;
+                } else if tag == "official-title" {
+                    in_official_title = true;
+                }
+
+                // If currently skipping an irrelevant subtree (notes, sourceCredit, toc, or filtered-out section),
+                // balance nested occurrences of the same tag name cleanly.
+                if let Some(skip_tag) = skip_stack.last() {
+                    if skip_tag == &tag {
+                        skip_stack.push(tag);
+                    }
+                    buf.clear();
+                    continue;
+                }
+
+                // Skip notes, sourceCredit, toc, footnotes when indexing operative provisions
+                if is_skip_meta_tag(&tag) {
+                    skip_stack.push(tag);
+                    buf.clear();
+                    continue;
+                }
+
+                // Handle quotedContent (USLM) and quoted-block (Congress Bill)
+                if tag == "quotedContent" || tag == "quoted-block" {
+                    quoted_depth += 1;
+                    buf.clear();
+                    continue;
+                }
+                if quoted_depth > 0 {
+                    if corpus.schema == XmlSchemaKind::CongressBill {
+                        handle_quoted_start(&tag, &mut active_quoted);
+                    }
+                    buf.clear();
+                    continue;
+                }
+
+                // eCFR section (<DIV8 N="§ 123.4" TYPE="SECTION">)
+                if corpus.schema == XmlSchemaKind::Ecfr && tag == "DIV8" {
+                    let raw_n = attr_value(&e, "N").unwrap_or_default();
+                    let num = clean_num(&raw_n);
+                    let tnum = if ecfr_title_num.is_empty() {
+                        "0"
+                    } else {
+                        ecfr_title_num.as_str()
+                    };
+                    let id = format!("/us/cfr/t{tnum}/s{num}");
+                    if matches_section_filter(&id, &num, section_filter) {
+                        in_ecfr_div8 = true;
+                        stack.push(OpenNode {
+                            node: ProvisionNode {
+                                id,
+                                parent_id: None,
+                                kind: SubdivisionKind::Section,
+                                num,
+                                heading: None,
+                                status: ProvisionStatus::InForce,
+                                text: String::new(),
+                                continuation_text: String::new(),
+                                children: Vec::new(),
+                                child_designations: Vec::new(),
+                                cross_refs: Vec::new(),
+                                quoted_insertions: Vec::new(),
+                                source_file: source_name.to_string(),
+                            },
+                            capture: NodeCapture::None,
+                            num_buf: String::new(),
+                            heading_buf: String::new(),
+                            active_ref: None,
+                        });
+                    }
+                    buf.clear();
+                    continue;
+                }
+
+                if in_ecfr_div8 {
+                    if let Some(top) = stack.last_mut() {
+                        if tag == "HEAD" {
+                            top.capture = NodeCapture::Heading;
+                        } else if tag == "P" {
+                            top.capture = NodeCapture::Text;
+                        }
+                    }
+                    buf.clear();
+                    continue;
+                }
+
+                // Structural subdivisions (USLM and Congress Bill)
+                if let Some(kind) = SubdivisionKind::from_xml_tag(&tag) {
+                    if kind == SubdivisionKind::Section && stack.is_empty() {
+                        let explicit_id = attr_value(&e, "identifier");
+                        // In OLRC USLM XML, every live codified section carries an `identifier="/us/usc/..."`;
+                        // un-identified `<section>` tags belong to notes/appendices and must be skipped.
+                        if corpus.schema == XmlSchemaKind::Uslm && explicit_id.is_none() {
+                            skip_stack.push(tag);
+                            buf.clear();
+                            continue;
+                        }
+                        let raw_num = explicit_id
+                            .as_deref()
+                            .and_then(|s| s.rsplit('/').next())
+                            .map_or_default(|s| s.trim_start_matches('s').to_string());
+                        if !section_filter.is_empty()
+                            && let Some(eid) = explicit_id.as_deref()
+                            && !matches_section_filter(eid, &raw_num, section_filter)
+                        {
+                            skip_stack.push(tag);
+                            buf.clear();
+                            continue;
+                        }
+                    }
+
+                    let status = attr_value(&e, "status")
+                        .map_or(ProvisionStatus::InForce, |s| ProvisionStatus::from_attr(&s));
+                    let parent_id = stack.last().map(|o| o.node.id.clone());
+                    let explicit_id = attr_value(&e, "identifier");
+                    let derived_num = explicit_id
+                        .as_deref()
+                        .and_then(|s| s.rsplit('/').next())
+                        .map_or_default(|seg| {
+                            if kind == SubdivisionKind::Section {
+                                seg.trim_start_matches('s').to_string()
+                            } else {
+                                seg.to_string()
+                            }
+                        });
+                    let initial_id = explicit_id.unwrap_or_else(|| {
+                        parent_id.as_ref().map_or_else(
+                            || {
+                                if bill_slug.is_empty() {
+                                    "/us/doc/__pending__".to_string()
+                                } else {
+                                    format!("/us/bill/{bill_slug}/__pending__")
+                                }
+                            },
+                            |pid| format!("{pid}/__pending__"),
+                        )
+                    });
+
+                    stack.push(OpenNode {
+                        node: ProvisionNode {
+                            id: initial_id,
+                            parent_id,
+                            kind,
+                            num: derived_num,
+                            heading: None,
+                            status,
+                            text: String::new(),
+                            continuation_text: String::new(),
+                            children: Vec::new(),
+                            child_designations: Vec::new(),
+                            cross_refs: Vec::new(),
+                            quoted_insertions: Vec::new(),
+                            source_file: source_name.to_string(),
+                        },
+                        capture: NodeCapture::None,
+                        num_buf: String::new(),
+                        heading_buf: String::new(),
+                        active_ref: None,
+                    });
+                    buf.clear();
+                    continue;
+                }
+
+                // Child tags inside an active provision node
+                if let Some(top) = stack.last_mut() {
+                    match tag.as_str() {
+                        "num" | "enum" => {
+                            top.capture = NodeCapture::Num;
+                            top.num_buf.clear();
+                            if let Some(v) = attr_value(&e, "value") {
+                                top.num_buf = clean_num(&v);
+                            }
+                        }
+                        "heading" | "header" => {
+                            top.capture = NodeCapture::Heading;
+                            top.heading_buf.clear();
+                        }
+                        "continuation" => {
+                            top.capture = NodeCapture::Continuation;
+                        }
+                        "chapeau" | "content" | "p" | "text" | "proviso" => {
+                            if top.capture != NodeCapture::Continuation {
+                                top.capture = NodeCapture::Text;
+                            }
+                        }
+                        "ref" => {
+                            if let Some(href) = attr_value(&e, "href") {
+                                top.active_ref = Some((href, String::new()));
+                            }
+                        }
+                        "external-xref" => {
+                            if let Some(cite) = attr_value(&e, "parsable-cite") {
+                                let href = normalize_parsable_cite(&cite);
+                                top.active_ref = Some((href, String::new()));
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            Ok(Event::Empty(e)) => {
+                let tag = local_tag_name(e.name().as_ref()).to_string();
+                if !skip_stack.is_empty() || quoted_depth > 0 {
+                    buf.clear();
+                    continue;
+                }
+                if let Some(kind) = SubdivisionKind::from_xml_tag(&tag)
+                    && let Some(id) = attr_value(&e, "identifier")
+                {
+                    let status = attr_value(&e, "status")
+                        .map_or(ProvisionStatus::InForce, |s| ProvisionStatus::from_attr(&s));
+                    let num = id.rsplit('/').next().map_or_default(|seg| {
+                        if kind == SubdivisionKind::Section {
+                            seg.trim_start_matches('s').to_string()
+                        } else {
+                            seg.to_string()
+                        }
+                    });
+                    if kind == SubdivisionKind::Section
+                        && !matches_section_filter(&id, &num, section_filter)
+                    {
+                        buf.clear();
+                        continue;
+                    }
+                    let parent_id = stack.last().map(|o| o.node.id.clone());
+                    let node = ProvisionNode {
+                        id: id.clone(),
+                        parent_id,
+                        kind,
+                        num: num.clone(),
+                        heading: None,
+                        status,
+                        text: String::new(),
+                        continuation_text: String::new(),
+                        children: Vec::new(),
+                        child_designations: Vec::new(),
+                        cross_refs: Vec::new(),
+                        quoted_insertions: Vec::new(),
+                        source_file: source_name.to_string(),
+                    };
+                    if let Some(parent) = stack.last_mut() {
+                        parent.node.children.push(id.clone());
+                        parent.node.child_designations.push((kind, num, id.clone()));
+                    } else if kind == SubdivisionKind::Section {
+                        corpus.section_order.push(id.clone());
+                    }
+                    corpus.provisions.insert(id, node);
+                }
+            }
+            Ok(Event::Text(e)) => {
+                let raw: &str = e.as_ref();
+                let text = quick_xml::escape::unescape(raw)
+                    .map_or_else(|_| raw.to_string(), std::borrow::Cow::into_owned);
+                if in_legis_num {
+                    bill_slug.push_str(&text);
+                }
+                if in_dc_title || in_official_title {
+                    dc_title_buf.push_str(&text);
+                }
+                if !skip_stack.is_empty() {
+                    buf.clear();
+                    continue;
+                }
+                if quoted_depth > 0 {
+                    if let Some(qs) = active_quoted.as_mut() {
+                        if qs.in_enum {
+                            qs.num.push_str(&text);
+                        } else if qs.in_header {
+                            qs.heading.push_str(&text);
+                        } else {
+                            qs.text.push_str(&text);
+                        }
+                    }
+                    buf.clear();
+                    continue;
+                }
+                if let Some(top) = stack.last_mut() {
+                    match top.capture {
+                        NodeCapture::Num if top.num_buf.is_empty() => {
+                            top.num_buf.push_str(&text);
+                        }
+                        NodeCapture::Heading => {
+                            top.heading_buf.push_str(&text);
+                        }
+                        NodeCapture::Text => {
+                            if let Some((_, disp)) = top.active_ref.as_mut() {
+                                disp.push_str(&text);
+                            }
+                            top.node.text.push_str(&text);
+                        }
+                        NodeCapture::Continuation => {
+                            if let Some((_, disp)) = top.active_ref.as_mut() {
+                                disp.push_str(&text);
+                            }
+                            top.node.continuation_text.push_str(&text);
+                            top.node.text.push_str(&text);
+                        }
+                        NodeCapture::None | NodeCapture::Num => {}
+                    }
+                }
+            }
+            Ok(Event::End(e)) => {
+                let tag = local_tag_name(e.name().as_ref()).to_string();
+
+                if tag == "legis-num" {
+                    in_legis_num = false;
+                    bill_slug = normalize_bill_slug(&bill_slug);
+                } else if tag == "title" && corpus.schema == XmlSchemaKind::CongressBill {
+                    in_dc_title = false;
+                    if corpus.title.is_empty() {
+                        corpus.title = normalize_ws(&dc_title_buf);
+                    }
+                    dc_title_buf.clear();
+                } else if tag == "official-title" {
+                    in_official_title = false;
+                    if corpus.title.is_empty() {
+                        corpus.title = normalize_ws(&dc_title_buf);
+                    }
+                    dc_title_buf.clear();
+                }
+
+                if let Some(skip_tag) = skip_stack.last() {
+                    if skip_tag == &tag {
+                        skip_stack.pop();
+                    }
+                    buf.clear();
+                    continue;
+                }
+
+                if tag == "quotedContent" || tag == "quoted-block" {
+                    quoted_depth = quoted_depth.saturating_sub(1);
+                    if quoted_depth == 0
+                        && let Some(qs) = active_quoted.take()
+                        && let Some(top) = stack.last_mut()
+                    {
+                        let cleaned = clean_num(&qs.num);
+                        if !cleaned.is_empty() {
+                            top.node.quoted_insertions.push(QuotedInsertion {
+                                kind: qs.kind,
+                                num: cleaned,
+                                heading: non_empty_ws(&qs.heading),
+                                text: normalize_ws(&qs.text),
+                            });
+                        }
+                    }
+                    buf.clear();
+                    continue;
+                }
+                if quoted_depth > 0 {
+                    if let Some(qs) = active_quoted.as_mut() {
+                        if tag == "enum" {
+                            qs.in_enum = false;
+                        } else if tag == "header" {
+                            qs.in_header = false;
+                        }
+                    }
+                    buf.clear();
+                    continue;
+                }
+
+                if in_ecfr_div8 {
+                    if tag == "DIV8" {
+                        in_ecfr_div8 = false;
+                        if let Some(mut open) = stack.pop() {
+                            finalize_node(&mut open, &mut corpus);
+                        }
+                    } else if let Some(top) = stack.last_mut() {
+                        if tag == "HEAD" {
+                            top.capture = NodeCapture::None;
+                            top.node.heading = non_empty_ws(&top.heading_buf);
+                            if top
+                                .node
+                                .heading
+                                .as_deref()
+                                .is_some_and(|h| h.to_ascii_lowercase().contains("[reserved]"))
+                            {
+                                top.node.status = ProvisionStatus::Reserved;
+                            }
+                        } else if tag == "P" {
+                            top.capture = NodeCapture::None;
+                            top.node.text.push('\n');
+                        }
+                    }
+                    buf.clear();
+                    continue;
+                }
+
+                if let Some(top) = stack.last_mut() {
+                    match tag.as_str() {
+                        "num" | "enum" => {
+                            top.capture = NodeCapture::None;
+                            let cleaned = clean_num(&top.num_buf);
+                            if !cleaned.is_empty() {
+                                top.node.num = cleaned;
+                                resolve_pending_id(top, &bill_slug);
+                            }
+                        }
+                        "heading" | "header" => {
+                            top.capture = NodeCapture::None;
+                            top.node.heading = non_empty_ws(&top.heading_buf);
+                            if let Some(h) = &top.node.heading {
+                                let hl = h.to_ascii_lowercase();
+                                if top.node.status == ProvisionStatus::InForce {
+                                    if hl.contains("repealed") {
+                                        top.node.status = ProvisionStatus::Repealed;
+                                    } else if hl.contains("reserved") {
+                                        top.node.status = ProvisionStatus::Reserved;
+                                    } else if hl.contains("omitted") {
+                                        top.node.status = ProvisionStatus::Omitted;
+                                    } else if hl.contains("transferred") {
+                                        top.node.status = ProvisionStatus::Transferred;
+                                    }
+                                }
+                            }
+                        }
+                        "continuation" => {
+                            top.capture = NodeCapture::None;
+                        }
+                        "chapeau" | "content" | "p" | "text" | "proviso" => {
+                            if top.capture == NodeCapture::Text {
+                                top.capture = NodeCapture::None;
+                            }
+                            if !top.node.text.ends_with(' ') && !top.node.text.is_empty() {
+                                top.node.text.push(' ');
+                            }
+                        }
+                        "ref" | "external-xref" => {
+                            if let Some((href, disp)) = top.active_ref.take() {
+                                let target_id = normalize_href(&href);
+                                if !target_id.is_empty() {
+                                    top.node.cross_refs.push(CrossRef {
+                                        raw_href: href,
+                                        target_id,
+                                        display_text: normalize_ws(&disp),
+                                        kind: CrossRefKind::ExplicitHref,
+                                    });
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+
+                if SubdivisionKind::from_xml_tag(&tag).is_some()
+                    && stack
+                        .last()
+                        .is_some_and(|o| o.node.kind.level_word() == tag)
+                    && let Some(mut open) = stack.pop()
+                {
+                    resolve_pending_id(&mut open, &bill_slug);
+                    if let Some(parent) = stack.last_mut() {
+                        // Ensure child ID incorporates finalized parent ID
+                        if open.node.id.contains("__pending__") {
+                            open.node.id = format!("{}/{}", parent.node.id, open.node.num);
+                        }
+                        open.node.parent_id = Some(parent.node.id.clone());
+                        parent.node.children.push(open.node.id.clone());
+                        parent.node.child_designations.push((
+                            open.node.kind,
+                            open.node.num.clone(),
+                            open.node.id.clone(),
+                        ));
+                    }
+                    finalize_node(&mut open, &mut corpus);
+                }
+            }
+            Ok(Event::Eof) => break,
+            Err(err) => {
+                return Err(XmlIngestError::Xml {
+                    source_name: source_name.to_string(),
+                    message: err.to_string(),
+                });
+            }
+            _ => {}
+        }
+        buf.clear();
+    }
+
+    if full_title_loaded && let Some(scope) = title_scope {
+        corpus.loaded_scopes.insert(scope);
+    }
+    if corpus.title.is_empty() {
+        corpus.title = if bill_slug.is_empty() {
+            source_name.to_string()
+        } else {
+            bill_slug
+        };
+    }
+
+    Ok(corpus)
+}
+
+fn handle_quoted_start(tag: &str, active_quoted: &mut Option<OpenQuotedSub>) {
+    if active_quoted.is_none()
+        && let Some(kind) = SubdivisionKind::from_xml_tag(tag)
+    {
+        *active_quoted = Some(OpenQuotedSub {
+            kind,
+            num: String::new(),
+            heading: String::new(),
+            text: String::new(),
+            in_enum: false,
+            in_header: false,
+        });
+        return;
+    }
+    if let Some(qs) = active_quoted.as_mut() {
+        if tag == "enum" && qs.num.is_empty() {
+            qs.in_enum = true;
+        } else if tag == "header" && qs.heading.is_empty() {
+            qs.in_header = true;
+        }
+    }
+}
+
+fn resolve_pending_id(open: &mut OpenNode, bill_slug: &str) {
+    if !open.node.id.contains("__pending__") || open.node.num.is_empty() {
+        return;
+    }
+    let seg = if open.node.kind == SubdivisionKind::Section {
+        format!("s{}", open.node.num)
+    } else {
+        open.node.num.clone()
+    };
+    open.node.id = open.node.parent_id.as_ref().map_or_else(
+        || {
+            if bill_slug.is_empty() {
+                format!("/us/doc/{seg}")
+            } else {
+                format!("/us/bill/{bill_slug}/{seg}")
+            }
+        },
+        |pid| format!("{pid}/{seg}"),
+    );
+}
+
+fn finalize_node(open: &mut OpenNode, corpus: &mut StatutoryCorpus) {
+    open.node.text = normalize_ws(&open.node.text);
+    open.node.continuation_text = normalize_ws(&open.node.continuation_text);
+
+    // Extract relative internal cross-references from continuation/body prose
+    // (e.g., `"subparagraph (A) or (B) of such sentence"`).
+    extract_relative_refs(
+        &open.node.id,
+        open.node.parent_id.as_deref(),
+        open.node.kind,
+        &open.node.text,
+        &mut open.node.cross_refs,
+    );
+
+    let id = open.node.id.clone();
+    if open.node.kind == SubdivisionKind::Section && !corpus.section_order.contains(&id) {
+        corpus.section_order.push(id.clone());
+    }
+    match corpus.provisions.entry(id) {
+        std::collections::btree_map::Entry::Occupied(entry) => {
+            corpus.duplicate_ids.push((
+                open.node.parent_id.clone().unwrap_or_default(),
+                entry.key().clone(),
+                open.node.num.clone(),
+            ));
+        }
+        std::collections::btree_map::Entry::Vacant(slot) => {
+            slot.insert(open.node.clone());
+        }
+    }
+}
+
+/// Extract relative internal subdivision citations such as `"subparagraph (A) or (B)"`
+/// resolving against the enclosing paragraph (child when inside a `Paragraph`, sibling when inside
+/// a `Subparagraph`).
+fn extract_relative_refs(
+    node_id: &str,
+    parent_id: Option<&str>,
+    node_kind: SubdivisionKind,
+    text: &str,
+    out: &mut Vec<CrossRef>,
+) {
+    let base_prefix = match node_kind {
+        SubdivisionKind::Paragraph => node_id,
+        SubdivisionKind::Subparagraph => match parent_id {
+            Some(pid) => pid,
+            None => return,
+        },
+        _ => return,
+    };
+    let lower = text.to_ascii_lowercase();
+    let patterns = [
+        ("subparagraph (", SubdivisionKind::Subparagraph),
+        ("subparagraphs (", SubdivisionKind::Subparagraph),
+    ];
+    for (pat, _kind) in patterns {
+        let mut search_start = 0usize;
+        while let Some(rel) = lower[search_start..].find(pat) {
+            let idx = search_start + rel;
+            let after = &text[idx + pat.len()..];
+            if let Some(close) = after.find(')') {
+                let first_desig = after[..close].trim();
+                let trailing = after[close + 1..].trim_start().to_ascii_lowercase();
+                // Skip references explicitly qualified by another paragraph/subsection/section
+                // (e.g., `"subparagraph (A) of paragraph (2)"` or `"subparagraph (B) of section 416"`).
+                let qualified_elsewhere = trailing.starts_with("of paragraph")
+                    || trailing.starts_with("of subsection")
+                    || trailing.starts_with("of section")
+                    || trailing.starts_with("of clause")
+                    || trailing.starts_with("thereof");
+                if is_simple_desig(first_desig) && !qualified_elsewhere {
+                    let target = format!("{base_prefix}/{first_desig}");
+                    if target != node_id {
+                        push_unique_rel_ref(
+                            out,
+                            format!("subparagraph ({first_desig})"),
+                            target,
+                            format!("subparagraph ({first_desig})"),
+                        );
+                    }
+                    // Handle `"subparagraph (A) or (B)"` / `"subparagraphs (A) and (B)"`
+                    let tail = after[close + 1..].trim_start();
+                    for conj in ["or (", "and ("] {
+                        if let Some(rest) = tail.strip_prefix(conj)
+                            && let Some(c2) = rest.find(')')
+                        {
+                            let second_desig = rest[..c2].trim();
+                            let t2 = rest[c2 + 1..].trim_start().to_ascii_lowercase();
+                            let qual2 = t2.starts_with("of paragraph")
+                                || t2.starts_with("of subsection")
+                                || t2.starts_with("of section");
+                            if is_simple_desig(second_desig) && !qual2 {
+                                let target2 = format!("{base_prefix}/{second_desig}");
+                                if target2 != node_id {
+                                    push_unique_rel_ref(
+                                        out,
+                                        format!("subparagraph ({second_desig})"),
+                                        target2,
+                                        format!(
+                                            "subparagraph ({first_desig}) {} ({second_desig})",
+                                            conj.trim_end_matches(" (")
+                                        ),
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            search_start = idx + pat.len();
+        }
+    }
+}
+
+fn push_unique_rel_ref(
+    out: &mut Vec<CrossRef>,
+    raw_href: String,
+    target_id: String,
+    display_text: String,
+) {
+    if !out
+        .iter()
+        .any(|r| r.target_id == target_id && r.kind == CrossRefKind::RelativeInternal)
+    {
+        out.push(CrossRef {
+            raw_href,
+            target_id,
+            display_text,
+            kind: CrossRefKind::RelativeInternal,
+        });
+    }
+}
+
+fn is_simple_desig(s: &str) -> bool {
+    !s.is_empty() && s.len() <= 5 && s.chars().all(|c| c.is_ascii_alphanumeric())
+}
+
+fn is_skip_meta_tag(tag: &str) -> bool {
+    matches!(
+        tag,
+        "notes"
+            | "note"
+            | "sourceCredit"
+            | "toc"
+            | "editorialNote"
+            | "statutoryNote"
+            | "footnote"
+            | "footnotes"
+            | "meta"
+            | "layout"
+    )
+}
+
+fn local_tag_name(s: &str) -> &str {
+    s.rsplit_once(':').map_or(s, |(_, local)| local)
+}
+
+fn attr_value(e: &BytesStart<'_>, name: &str) -> Option<String> {
+    for attr in e.attributes().flatten() {
+        let key = local_tag_name(attr.key.as_ref());
+        if key == name {
+            return attr
+                .normalized_value(quick_xml::XmlVersion::Implicit1_0)
+                .ok()
+                .map(std::borrow::Cow::into_owned);
+        }
+    }
+    None
+}
+
+fn clean_num(raw: &str) -> String {
+    raw.trim()
+        .trim_start_matches('§')
+        .trim()
+        .trim_start_matches('(')
+        .trim_end_matches([')', '.', ':', ';', '—', '-'])
+        .trim()
+        .to_string()
+}
+
+fn normalize_bill_slug(raw: &str) -> String {
+    raw.chars()
+        .filter(char::is_ascii_alphanumeric)
+        .collect::<String>()
+        .to_ascii_lowercase()
+}
+
+fn normalize_parsable_cite(cite: &str) -> String {
+    let trimmed = cite.trim();
+    if let Some(rest) = trimmed.strip_prefix("usc/") {
+        let mut parts = rest.split('/');
+        if let (Some(title), Some(sec)) = (parts.next(), parts.next()) {
+            let mut out = format!("/us/usc/t{title}/s{sec}");
+            for sub in parts {
+                if !sub.is_empty() {
+                    let _ = write!(out, "/{sub}");
+                }
+            }
+            return out;
+        }
+    }
+    trimmed.to_string()
+}
+
+/// Normalize a USLM `href` attribute (stripping fragment/range suffixes where appropriate).
+pub fn normalize_href(href: &str) -> String {
+    let trimmed = href.trim();
+    if !trimmed.starts_with('/') {
+        return String::new();
+    }
+    // Strip query or trailing slash
+    trimmed
+        .split('#')
+        .next()
+        .unwrap_or(trimmed)
+        .trim_end_matches('/')
+        .to_string()
+}
+
+/// Extract the section-level prefix of a canonical URI (e.g., `"/us/usc/t42/s423/c/2"` -> `"/us/usc/t42/s423"`).
+pub fn section_prefix(id: &str) -> &str {
+    // Format: /us/usc/t42/s423/... -> keep first 4 path components
+    let mut slashes = 0usize;
+    for (idx, b) in id.bytes().enumerate() {
+        if b == b'/' {
+            slashes += 1;
+            if slashes == 5 {
+                return &id[..idx];
+            }
+        }
+    }
+    id
+}
+
+fn matches_section_filter(id: &str, num: &str, filter: &[String]) -> bool {
+    if filter.is_empty() {
+        return true;
+    }
+    filter.iter().any(|f| {
+        let ft = f.trim();
+        id == ft
+            || id.ends_with(&format!("/s{ft}"))
+            || num.eq_ignore_ascii_case(ft)
+            || ft
+                .strip_prefix('§')
+                .is_some_and(|s| num.eq_ignore_ascii_case(s.trim()))
+    })
+}
+
+fn normalize_ws(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut prev_ws = true;
+    for ch in s.chars() {
+        if ch.is_whitespace() {
+            if !prev_ws {
+                out.push(' ');
+                prev_ws = true;
+            }
+        } else {
+            out.push(ch);
+            prev_ws = false;
+        }
+    }
+    if out.ends_with(' ') {
+        out.pop();
+    }
+    out
+}
+
+fn non_empty_ws(s: &str) -> Option<String> {
+    let n = normalize_ws(s);
+    if n.is_empty() { None } else { Some(n) }
+}
+
+/// Render an ingested [`StatutoryCorpus`] into a compilable Literate Markdown (`.law.md`)
+/// file binding verbatim statutory headings, prose, and cross-references to `juris` code blocks.
+pub fn corpus_to_law_md(corpus: &StatutoryCorpus, options: &IngestOptions) -> String {
+    let mut out = String::new();
+    let _ = writeln!(out, "# {}\n", corpus.title);
+    let _ = writeln!(
+        out,
+        "> Ingested from official {} XML (`{}`) — {} section(s), {} provision(s), {} cross-reference(s).\n",
+        corpus.schema,
+        corpus.source_files.join(", "),
+        corpus.section_count(),
+        corpus.provisions.len(),
+        corpus.cross_ref_count()
+    );
+
+    let non_derog = if options.non_derogable {
+        " non_derogable"
+    } else {
+        ""
+    };
+    let authority = match corpus.schema {
+        XmlSchemaKind::Ecfr => "Regulation(Federal)",
+        XmlSchemaKind::Uslm | XmlSchemaKind::CongressBill => "Statute(Federal)",
+    };
+
+    out.push_str("```juris\n");
+    let _ = writeln!(out, "authority {authority}{non_derog};");
+    let _ = writeln!(out, "domain {};", options.domain);
+    out.push_str("```\n\n");
+
+    let mut emitted_any = false;
+    for sec_id in &corpus.section_order {
+        let Some(sec) = corpus.provisions.get(sec_id) else {
+            continue;
+        };
+        if !matches_section_filter(&sec.id, &sec.num, &options.section_filter) {
+            continue;
+        }
+        emitted_any = true;
+        render_provision_md(&mut out, corpus, sec, 2, options.max_heading_depth);
+    }
+
+    if !emitted_any {
+        out.push_str("*(No sections matched the active filter.)*\n");
+    }
+    out
+}
+
+fn render_provision_md(
+    out: &mut String,
+    corpus: &StatutoryCorpus,
+    node: &ProvisionNode,
+    heading_level: usize,
+    max_heading_depth: usize,
+) {
+    let hashes = "#".repeat(heading_level.min(6));
+    let label = format_provision_heading(node);
+    let status_tag = if node.status.is_in_force() {
+        String::new()
+    } else {
+        format!(" [{}]", node.status)
+    };
+    let _ = writeln!(out, "{hashes} {label}{status_tag}\n");
+    let _ = writeln!(out, "<!-- juris-uslm-id: {} -->", node.id);
+    if !node.text.is_empty() {
+        let _ = writeln!(out, "{}\n", node.text);
+    }
+    if !node.cross_refs.is_empty() {
+        let refs: Vec<String> = node
+            .cross_refs
+            .iter()
+            .filter(|r| r.kind == CrossRefKind::ExplicitHref)
+            .map(|r| format!("`{}`", r.target_id))
+            .collect();
+        if !refs.is_empty() {
+            let _ = writeln!(out, "*Cross-references:* {}\n", refs.join(", "));
+        }
+    }
+    if heading_level < max_heading_depth + 1 {
+        for child_id in &node.children {
+            if let Some(child) = corpus.provisions.get(child_id) {
+                render_provision_md(out, corpus, child, heading_level + 1, max_heading_depth);
+            }
+        }
+    }
+}
+
+fn format_provision_heading(node: &ProvisionNode) -> String {
+    let prefix = if node.kind == SubdivisionKind::Section {
+        format!("§ {}", node.num)
+    } else {
+        format!("({})", node.num)
+    };
+    match &node.heading {
+        Some(h) if !h.is_empty() => format!("{prefix} — {h}"),
+        _ => prefix,
+    }
+}

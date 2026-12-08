@@ -14,7 +14,9 @@
 - **Z3 Legislative Bill Impact Analysis (`juris diff`):** Compare current law against proposed bills (or diff two bitemporal snapshots on one codebase) to get transparency/discretion deltas, formal `verify` regression checks (`--fail-on-regression`), Z3 equivalence proofs, concrete winner/loser witnesses, and path-sensitive discretionary exposure shifts.
 - **Z3 Worst-Case Statutory Optimization (`juris optimize`):** Declarative `optimize "..." { maximize|minimize forall ... [where ...] { ... } }` blocks and ad-hoc single-rule optimization (`--rule`, `--objective`, `--bound`) backed by Z3 `Optimize` + certified `nlsat` bisection—finding exact global worst benefit cliffs, peak smooth-zone EMTRs, maximum marriage penalties/bonuses, and liquidation wipeout thresholds.
 - **Symbolic Collections & Automatic Bilinear Monotonicity:** Bounded symbolic `List<T>` (`sum`, `filter`, `len`, `any`, `all`, `fold`, indexing, membership) in Z3 with transparent bounded-length reporting, unbounded `List` induction proofs in Lean 4.36+, and sound automatic bilinear product-monotonicity tactics (`a₁ ≥ a₂ ≥ 0 ∧ b₁ ≥ b₂ ≥ 0 ⇒ a₁·b₁ ≥ a₂·b₂`) in both `juris-smt` and `juris-lean`.
-- **Zero-`sorry` Lean 4 Export & AI-Native MCP:** Built-in SMT-LIB2 verifier (`z3`/`cvc5` or `uv` `z3-solver`), zero-`sorry` Lean 4.36+ proof synthesizer & kernel verifier (`juris export --target lean4 --verify`), and a 10-tool stdio MCP server (`juris mcp`).
+- **Official Legislative XML Ingestion & Structural Bill Linting (`juris ingest`, `juris lint`):** Streaming `quick-xml` parser for official OLRC USLM U.S. Code XML, Congress.gov Bill DTD XML, and eCFR XML scaffolding verbatim Literate Markdown (`.law.md`); structural cross-reference/designation/amendment-patch linter catching dangling references (`L001`), repealed/reserved citations (`L002`), duplicate/skipped designations (`L004`/`L005`), wrong level words (`L006`), orphaned `"matter following"` edits (`L007`), drafting typos (`L008`), non-`fixpoint` circular definitions (`L009`), silent cross-reference redirections after redesignation (`L010`), and phase-down/effective-date overlaps (`L011`), with zero-`sorry` Lean 4.36 structural certificate export (`--verify-lean`).
+- **Plain-Language Challengeable Explanations (`juris explain`):** Combines `juris-eval` proof traces (controlling citations, safe harbors, discretionary escalation) with single-factor & multi-factor Z3 counterfactual abduction to show the minimal factual/evidentiary delta that flips an adverse legal determination.
+- **Zero-`sorry` Lean 4 Export & AI-Native MCP:** Built-in SMT-LIB2 verifier (`z3`/`cvc5` or `uv` `z3-solver`), zero-`sorry` Lean 4.36+ proof synthesizer & kernel verifier (`juris export --target lean4 --verify`), and a 13-tool stdio MCP server (`juris mcp`).
 
 ## Quick Start
 
@@ -93,6 +95,19 @@ cargo build --release
 ./target/release/juris verify examples/10_gdpr_ccpa_cross_border_privacy
 ./target/release/juris optimize examples/10_gdpr_ccpa_cross_border_privacy
 ./target/release/juris export examples/10_gdpr_ccpa_cross_border_privacy --target lean4 --verify
+
+# Showcase 11: Real Official OLRC USLM XML + H.R. 930 (Stop the Wait Act) Structural Linting + Semantic Verification + Plain-Language Explain
+./target/release/juris ingest examples/11_hr930_bill_lint_and_uslm/xml/usc_42_45_ssa_rra_extract.xml --section 423 --domain SocialSecurity
+./target/release/juris lint examples/11_hr930_bill_lint_and_uslm/xml/usc_42_45_ssa_rra_extract.xml \
+  --bill examples/11_hr930_bill_lint_and_uslm/xml/hr930_as_introduced.xml --verify-lean
+./target/release/juris lint examples/11_hr930_bill_lint_and_uslm/xml/usc_42_45_ssa_rra_extract.xml \
+  --bill examples/11_hr930_bill_lint_and_uslm/xml/hr930_revised.xml --verify-lean
+./target/release/juris verify examples/11_hr930_bill_lint_and_uslm/hr930_as_introduced.law.md
+./target/release/juris verify examples/11_hr930_bill_lint_and_uslm/hr930_revised.law.md
+./target/release/juris export examples/11_hr930_bill_lint_and_uslm/hr930_revised.law.md --target lean4 --verify
+./target/release/juris explain examples/11_hr930_bill_lint_and_uslm/hr930_revised.law.md \
+  --rule ssdi_insured_status \
+  --inputs '{"quarters_total": 40, "quarters_in_last_40": 15, "age": 45, "is_statutorily_blind": false}'
 
 # Export to Lean 4 with zero-sorry synthesized proofs and kernel-verify via `lean`
 ./target/release/juris export examples/01_us_tax_code/irc_tax_showcase.law.md --target lean4 --verify
