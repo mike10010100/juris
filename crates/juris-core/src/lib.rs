@@ -52,21 +52,34 @@ pub mod decimal;
 pub mod graph;
 /// Unified checked intermediate representation (`CheckedProgram`).
 pub mod ir;
+/// Structural statutory corpus linter, pending-bill amendment simulator, and Lean 4 certificate exporter.
+pub mod lint;
 /// Multi-file `import` and `juris.toml` statute graph loader and alias linker.
 pub mod loader;
 /// `juris.toml` legal package manifest parser and discovery utilities.
 pub mod manifest;
 /// Canonical resolved type representation and evidentiary lattice subtyping.
 pub mod types;
+/// Streaming official legislative XML ingester (OLRC USLM, Congress.gov Bill DTD, and eCFR).
+pub mod xml_ingest;
 
 pub use audit::{AuditReport, audit_program};
 pub use checker::{CheckDiagnostic, ModuleCheckInput, check_program, check_program_units};
 pub use decimal::ExactDecimal;
 pub use graph::StatuteGraph;
 pub use ir::CheckedProgram;
+pub use lint::{
+    LintBasis, LintFinding, LintKind, LintReport, LintSeverity, lint_bill_against_corpus,
+    lint_checked_program, lint_corpus,
+};
 pub use loader::{LoadError, LoadedWorkspace, load_and_check_path};
 pub use manifest::{JurisManifest, ManifestError, PackageSummary, discover_manifest};
 pub use types::Ty;
+pub use xml_ingest::{
+    CrossRef, CrossRefKind, IngestOptions, ProvisionNode, ProvisionStatus, QuotedInsertion,
+    StatutoryCorpus, SubdivisionKind, XmlIngestError, XmlSchemaKind, corpus_to_law_md,
+    parse_xml_file, parse_xml_str,
+};
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, missing_docs)]
@@ -481,5 +494,123 @@ pure rule bad() -> Fine { Fine::None($10.00) }
         let errs4 = check_program(&parse_source(extra_payload, "ep.law").unwrap())
             .expect_err("payload arg on unit variant must fail with E0141");
         assert!(errs4.iter().any(|e| e.code == "E0141"), "got: {errs4:?}");
+    }
+
+    #[test]
+    fn ingests_uslm_and_ecfr_xml_and_lints_structural_and_circular_defects() {
+        let uslm_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<uscDoc xmlns="http://xml.house.gov/schemas/uslm/1.0">
+  <main>
+    <title identifier="/us/usc/t99">
+      <section identifier="/us/usc/t99/s1">
+        <num value="1">§ 1.</num><heading>Active Section</heading>
+        <subsection identifier="/us/usc/t99/s1/a">
+          <num value="a">(a)</num>
+          <content>See <ref href="/us/usc/t99/s2">section 2</ref> and <ref href="/us/usc/t99/s999">section 999</ref>.</content>
+        </subsection>
+      </section>
+      <section identifier="/us/usc/t99/s2" status="repealed">
+        <num value="2">§ 2.</num><heading>[Repealed]</heading>
+      </section>
+    </title>
+  </main>
+</uscDoc>"#;
+        let corpus = parse_xml_str(uslm_xml, "t99.xml", &[]).unwrap();
+        assert_eq!(corpus.schema, XmlSchemaKind::Uslm);
+        assert_eq!(corpus.section_count(), 2);
+
+        // Scaffolded .law.md must parse and typecheck cleanly
+        let md = corpus_to_law_md(&corpus, &IngestOptions::default());
+        assert!(md.contains("§ 1 — Active Section"));
+        let parsed = parse_source(&md, "t99.law.md").unwrap();
+        check_program(&parsed).expect("ingested .law.md must check cleanly");
+
+        // Linter must catch BOTH repealed ref (L002) and dangling ref (L001)
+        let rep = lint_corpus(&corpus);
+        assert!(
+            rep.findings
+                .iter()
+                .any(|f| f.kind == LintKind::RepealedOrReservedReference),
+            "expected L002, got: {:?}",
+            rep.findings
+        );
+        assert!(
+            rep.findings
+                .iter()
+                .any(|f| f.kind == LintKind::DanglingReference),
+            "expected L001, got: {:?}",
+            rep.findings
+        );
+        let lean_cert = rep.to_lean4_certificate("Title99");
+        assert!(lean_cert.contains("theorem structural_lint_fault_count"));
+        assert!(!lean_cert.contains("sorry"));
+
+        // eCFR ingestion
+        let ecfr_xml = r#"<ECFRBRWS><DIV1 N="17"><DIV8 N="§ 240.10b-5"><HEAD>Employment of manipulative devices.</HEAD><P>It shall be unlawful for any person...</P></DIV8></DIV1></ECFRBRWS>"#;
+        let ecfr = parse_xml_str(ecfr_xml, "cfr17.xml", &[]).unwrap();
+        assert_eq!(ecfr.schema, XmlSchemaKind::Ecfr);
+        assert!(ecfr.provisions.contains_key("/us/cfr/t17/s240.10b-5"));
+
+        // Non-fixpoint circular definition check (L009)
+        let cyclic_src = r"
+pure rule a(x: Int) -> Int { b(x) }
+pure rule b(x: Int) -> Int { a(x) }
+";
+        let checked = check_program(&parse_source(cyclic_src, "cycle.law").unwrap()).unwrap();
+        let lrep = lint_checked_program(&checked);
+        assert!(
+            lrep.findings
+                .iter()
+                .any(|f| f.kind == LintKind::CircularDefinition),
+            "expected L009 CircularDefinition, got: {:?}",
+            lrep.findings
+        );
+    }
+
+    #[test]
+    fn lints_real_hr930_bill_xml_original_vs_revised() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .join("examples/11_hr930_bill_lint_and_uslm/xml");
+        let base = parse_xml_file(&root.join("usc_42_45_ssa_rra_extract.xml"), &[]).unwrap();
+        let base_rep = lint_corpus(&base);
+        assert!(
+            base_rep.is_clean(),
+            "baseline USLM extract must have 0 faults, got: {:?}",
+            base_rep.findings
+        );
+
+        let hr930_orig = parse_xml_file(&root.join("hr930_as_introduced.xml"), &[]).unwrap();
+        let orig_rep = lint_bill_against_corpus(&base, &hr930_orig);
+        assert_eq!(orig_rep.findings.len(), 9, "got: {:?}", orig_rep.findings);
+        for expected in [
+            LintKind::DanglingReference,
+            LintKind::OrphanedMatterReference,
+            LintKind::TemporalOverlapConflict,
+            LintKind::SilentCrossReferenceRedirect,
+            LintKind::DraftingTypo,
+            LintKind::WrongLevelWord,
+            LintKind::DesignationGap,
+            LintKind::DuplicateDesignation,
+        ] {
+            assert!(
+                orig_rep.findings.iter().any(|f| f.kind == expected),
+                "missing expected H.R. 930 finding {expected:?} in {:?}",
+                orig_rep.findings
+            );
+        }
+
+        let hr930_rev = parse_xml_file(&root.join("hr930_revised.xml"), &[]).unwrap();
+        let rev_rep = lint_bill_against_corpus(&base, &hr930_rev);
+        assert!(
+            rev_rep.is_clean(),
+            "revised H.R. 930 must have 0 faults, got: {:?}",
+            rev_rep.findings
+        );
+        let lean_clean = rev_rep.to_lean4_certificate("HR930Revised");
+        assert!(lean_clean.contains("theorem structural_lint_clean : lintFaults = [] := by"));
     }
 }

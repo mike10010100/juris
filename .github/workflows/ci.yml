@@ -65,7 +65,8 @@ jobs:
             examples/07_flsa_california_overtime \
             examples/08_us_tax_benefit_cliff_stack \
             examples/09_optimization_and_collections/cap_table_and_dependent_credits.law.md \
-            examples/10_gdpr_ccpa_cross_border_privacy; do
+            examples/10_gdpr_ccpa_cross_border_privacy \
+            examples/11_hr930_bill_lint_and_uslm/hr930_revised.law.md; do
             ./target/release/juris check "$f"
             ./target/release/juris audit "$f"
             ./target/release/juris verify "$f"
@@ -95,6 +96,14 @@ jobs:
           ./target/release/juris test examples/08_us_tax_benefit_cliff_stack
           ./target/release/juris test examples/09_optimization_and_collections/cap_table_and_dependent_credits.law.md
           ./target/release/juris test examples/10_gdpr_ccpa_cross_border_privacy
+          ./target/release/juris test examples/11_hr930_bill_lint_and_uslm/current_ssa_223.law.md
+          ./target/release/juris test examples/11_hr930_bill_lint_and_uslm/hr930_revised.law.md
+          ./target/release/juris lint examples/11_hr930_bill_lint_and_uslm/xml/usc_42_45_ssa_rra_extract.xml
+          ./target/release/juris lint examples/11_hr930_bill_lint_and_uslm/xml/usc_42_45_ssa_rra_extract.xml \
+            --bill examples/11_hr930_bill_lint_and_uslm/xml/hr930_revised.xml
+          ./target/release/juris explain examples/11_hr930_bill_lint_and_uslm/hr930_revised.law.md \
+            --rule ssdi_insured_status \
+            --inputs '{"quarters_total": 40, "quarters_in_last_40": 15, "age": 45, "is_statutorily_blind": false}'
 
       - name: Generate Code Coverage (cargo-llvm-cov)
         run: cargo llvm-cov --all-features --workspace --lcov --output-path lcov.info

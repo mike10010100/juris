@@ -18,14 +18,18 @@
 use clap::{Parser, Subcommand};
 use juris_core::date::{default_today, parse_iso_date};
 use juris_core::decimal::ExactDecimal;
-use juris_core::{CheckedProgram, StatuteGraph, audit_program, load_and_check_path};
+use juris_core::{
+    CheckedProgram, IngestOptions, StatuteGraph, StatutoryCorpus, XmlSchemaKind, audit_program,
+    corpus_to_law_md, lint_bill_against_corpus, lint_checked_program, lint_corpus,
+    load_and_check_path, parse_xml_file,
+};
 use juris_eval::{
     EvalOptions, OracleMap, TimelineEvent, Value, eval_rule_from_json, run_tests, simulate_deontic,
 };
 use juris_lean::{export_lean4, verify_lean4};
 use juris_smt::{
     DiffOptions, OptimizeDirection, OptimizeOutcome, RuleOptimizeOptions, abduce_rule,
-    diff_programs, optimize_program, optimize_rule, verify_program,
+    diff_programs, explain_rule, optimize_program, optimize_rule, verify_program,
 };
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -198,6 +202,70 @@ enum Commands {
         /// Print generated SMT-LIB2 optimization scripts
         #[arg(long)]
         dump_smt: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Ingest official legislative XML (OLRC USLM, Congress.gov Bill DTD, eCFR) into Literate Markdown (.law.md)
+    Ingest {
+        /// One or more official XML files
+        #[arg(required = true)]
+        files: Vec<PathBuf>,
+        /// Filter to specific section URI or number (repeatable, e.g. `--section 423`)
+        #[arg(long = "section")]
+        sections: Vec<String>,
+        /// Legal domain header for generated `.law.md`
+        #[arg(long, default_value = "Statutory")]
+        domain: String,
+        /// Mark generated statute header as `non_derogable`
+        #[arg(long)]
+        non_derogable: bool,
+        /// Output `.law.md` path (writes to stdout if omitted)
+        #[arg(short, long)]
+        output: Option<PathBuf>,
+        /// Output structured corpus JSON instead of Literate Markdown
+        #[arg(long)]
+        json: bool,
+    },
+    /// Structurally lint official XML corpora, pending bills against US Code XML, or `.law` programs
+    Lint {
+        /// Base XML file(s) or a `.law`/`.law.md`/`juris.toml` target
+        #[arg(required = true)]
+        files: Vec<PathBuf>,
+        /// Optional pending Congress.gov Bill XML to apply structurally against base XML files
+        #[arg(long)]
+        bill: Option<PathBuf>,
+        /// Optional section filter for streaming large USLM titles (repeatable)
+        #[arg(long = "section")]
+        sections: Vec<String>,
+        /// Optional path to export a zero-`sorry` Lean 4.36 structural lint certificate
+        #[arg(long)]
+        export_lean: Option<PathBuf>,
+        /// Kernel-verify the generated Lean 4.36 structural certificate via local `lean`
+        #[arg(long)]
+        verify_lean: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Generate a plain-language determination and Z3 counterfactual challenge report ("how to flip")
+    Explain {
+        file: PathBuf,
+        #[arg(long)]
+        rule: String,
+        /// JSON object of inputs or @path/to/inputs.json
+        #[arg(long, default_value = "{}")]
+        inputs: String,
+        /// Optional target outcome to synthesize challenge paths toward (auto-flips Bool outcomes)
+        #[arg(long)]
+        flip_to: Option<String>,
+        /// Event date YYYY-MM-DD (valid time)
+        #[arg(long)]
+        event_date: Option<String>,
+        /// Governing law snapshot date YYYY-MM-DD (enactment time)
+        #[arg(long)]
+        as_of: Option<String>,
+        /// Supply a judicial/agency oracle ruling as "citation=value" (repeatable)
+        #[arg(long = "oracle")]
+        oracles: Vec<String>,
         #[arg(long)]
         json: bool,
     },
@@ -739,9 +807,184 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
             }
         }
 
+        Commands::Ingest {
+            files,
+            sections,
+            domain,
+            non_derogable,
+            output,
+            json,
+        } => {
+            let corpus = load_xml_corpus(&files, &sections)?;
+            if json {
+                println!("{}", to_pretty_json(&corpus)?);
+            } else {
+                let md = corpus_to_law_md(
+                    &corpus,
+                    &IngestOptions {
+                        domain,
+                        section_filter: sections,
+                        max_heading_depth: 3,
+                        non_derogable,
+                    },
+                );
+                if let Some(out_path) = output {
+                    std::fs::write(&out_path, &md)
+                        .map_err(|e| format!("failed to write `{}`: {e}", out_path.display()))?;
+                    println!(
+                        "Ingested {} ({} section(s), {} provision(s)) -> {}",
+                        corpus.title,
+                        corpus.section_count(),
+                        corpus.provisions.len(),
+                        out_path.display()
+                    );
+                } else {
+                    print!("{md}");
+                }
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+
+        Commands::Lint {
+            files,
+            bill,
+            sections,
+            export_lean,
+            verify_lean,
+            json,
+        } => {
+            let is_xml = files
+                .iter()
+                .all(|p| p.extension().is_some_and(|e| e.eq_ignore_ascii_case("xml")));
+            let report = if is_xml {
+                let base = load_xml_corpus(&files, &sections)?;
+                if let Some(bill_path) = &bill {
+                    let bill_corpus = parse_xml_file(bill_path, &[]).map_err(|e| e.to_string())?;
+                    lint_bill_against_corpus(&base, &bill_corpus)
+                } else {
+                    lint_corpus(&base)
+                }
+            } else {
+                if bill.is_some() {
+                    return Err("--bill requires base USLM/eCFR XML file(s)".to_string());
+                }
+                let checked = load_program(&files[0])?;
+                lint_checked_program(&checked)
+            };
+
+            let mut lean_verified_ok = true;
+            let mut lean_report_val: Option<serde_json::Value> = None;
+            if export_lean.is_some() || verify_lean {
+                let lean_src = report.to_lean4_certificate(&report.title);
+                if let Some(out_path) = &export_lean {
+                    std::fs::write(out_path, &lean_src)
+                        .map_err(|e| format!("failed to write `{}`: {e}", out_path.display()))?;
+                    if !json {
+                        println!(
+                            "Exported Lean 4 structural lint certificate to {}",
+                            out_path.display()
+                        );
+                    }
+                }
+                if verify_lean {
+                    let lrep = verify_lean4(&lean_src);
+                    lean_verified_ok = lrep.verified;
+                    if json {
+                        lean_report_val = Some(
+                            serde_json::to_value(&lrep)
+                                .map_err(|e| format!("JSON serialization error: {e}"))?,
+                        );
+                    } else if lrep.verified {
+                        println!(
+                            "OK [LEAN 4 STRUCTURAL CERTIFICATE VERIFIED]: 0 errors, 0 `sorry`s ({})",
+                            lrep.lean_version.as_deref().unwrap_or("lean")
+                        );
+                    } else {
+                        eprintln!(
+                            "FAILED [LEAN 4 CERTIFICATE]: lean_available={}, sorry_count={}, errors={:?}",
+                            lrep.lean_available, lrep.sorry_count, lrep.errors
+                        );
+                    }
+                }
+            }
+
+            if json {
+                let mut payload = serde_json::to_value(&report)
+                    .map_err(|e| format!("JSON serialization error: {e}"))?;
+                if let (Some(obj), Some(lr)) = (payload.as_object_mut(), lean_report_val) {
+                    obj.insert("lean_verification".to_string(), lr);
+                }
+                println!("{}", to_pretty_json(&payload)?);
+            } else {
+                print!("{}", report.render_text());
+            }
+
+            Ok(if report.is_clean() && lean_verified_ok {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::from(2)
+            })
+        }
+
+        Commands::Explain {
+            file,
+            rule,
+            inputs,
+            flip_to,
+            event_date,
+            as_of,
+            oracles,
+            json,
+        } => {
+            let checked = load_program(&file)?;
+            let input_val = load_json_arg(&inputs)?;
+            let input_map = input_val
+                .as_object()
+                .ok_or("--inputs must be a JSON object")?
+                .clone();
+
+            let mut oracle_map = OracleMap::new();
+            for raw in oracles {
+                let (k, v) = parse_oracle_kv(&raw)?;
+                oracle_map.insert(k, v, None);
+            }
+            let ev_date = event_date
+                .as_deref()
+                .map_or_else(|| Ok(default_today()), parse_iso_date)?;
+            let as_of_date = as_of
+                .as_deref()
+                .map_or_else(|| Ok(default_today()), parse_iso_date)?;
+            let opts = EvalOptions {
+                event_date: ev_date,
+                as_of: as_of_date,
+                oracles: oracle_map,
+            };
+
+            let report = explain_rule(&checked, &rule, &input_map, opts, flip_to.as_deref())?;
+            if json {
+                println!("{}", to_pretty_json(&report)?);
+            } else {
+                print!("{}", report.render_plain_language());
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+
         Commands::Mcp => {
             juris_mcp::run_stdio_server().map_err(|e| format!("MCP server I/O error: {e}"))?;
             Ok(ExitCode::SUCCESS)
         }
     }
+}
+
+fn load_xml_corpus(files: &[PathBuf], sections: &[String]) -> Result<StatutoryCorpus, String> {
+    let mut combined = StatutoryCorpus::new("", XmlSchemaKind::Uslm);
+    for (idx, path) in files.iter().enumerate() {
+        let parsed = parse_xml_file(path, sections).map_err(|e| e.to_string())?;
+        if idx == 0 {
+            combined = parsed;
+        } else {
+            combined.merge(parsed);
+        }
+    }
+    Ok(combined)
 }

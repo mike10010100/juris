@@ -48,6 +48,8 @@ pub mod deontic_smt;
 pub mod diff;
 /// SMT-LIB2 formula emitter for `juris` Core IR expressions and bounded discretionary blocks.
 pub mod emitter;
+/// Plain-language legal determination and Z3 counterfactual challenge report engine (`juris explain`).
+pub mod explain;
 /// Z3 `MaxSMT` statutory optimization (`juris optimize`) for worst-case cliffs, penalties, and bounds.
 pub mod optimize;
 /// Pluggable SMT-LIB2 solver discovery and execution (`z3`, `cvc5`, `uv` `z3-solver`, fallback).
@@ -65,6 +67,7 @@ pub use diff::{
     LegislativeDiffReport, RuleDiffResult, SemanticDiffStatus, StructuralDelta, VerifyDelta,
     VerifyRegression, diff_programs,
 };
+pub use explain::{AdjudicationSummary, ChallengePath, ExplainReport, explain_rule};
 pub use juris_syntax::ast::OptimizeDirection;
 pub use optimize::{
     OptimizationReport, OptimizeItemResult, OptimizeOutcome, RuleOptimizeOptions, optimize_program,
@@ -861,5 +864,97 @@ verify "False fixpoint claim yields concrete counterexample" {
         );
         assert_eq!(rep.results[4].outcome, VerifyOutcome::CounterexampleFound);
         assert!(rep.results[4].counterexample.is_some());
+    }
+
+    #[test]
+    fn explain_rule_synthesizes_minimal_challenge_paths_and_formats_date_counterexamples() {
+        let src = r#"
+authority Statute(Federal);
+domain SocialSecurity;
+
+pure rule ssdi_insured_status(
+    quarters_total: Int,
+    quarters_in_last_40: Int,
+    age: Int,
+    is_statutorily_blind: Bool,
+) -> Bool {
+    let fully_insured = quarters_total >= 40;
+    let recent_ok = if is_statutorily_blind {
+        true
+    } else if age < 31 {
+        quarters_in_last_40 >= 6
+    } else {
+        quarters_in_last_40 >= 20
+    };
+    fully_insured && recent_ok
+}
+
+pure rule phasedown(d: Date) -> Int {
+    if d < 2030-01-01 { 1 } else { 0 }
+}
+
+pure rule early_repeal(d: Date) -> Int {
+    if d >= 2029-01-01 { 0 } else { 5 }
+}
+
+verify "2029 contradiction yields ISO date counterexample" {
+    forall d: Date where d >= 2029-01-01 && d < 2030-01-01 {
+        phasedown(d) == early_repeal(d)
+    }
+}
+"#;
+        let prog = check_program(&parse_source(src, "ssdi_explain.law").unwrap()).unwrap();
+
+        // 1. Date counterexample formats as ISO YYYY-MM-DD (2029-...)
+        let vrep = verify_program(&prog);
+        assert_eq!(vrep.results[0].outcome, VerifyOutcome::CounterexampleFound);
+        let ce_date = vrep.results[0]
+            .counterexample
+            .as_ref()
+            .unwrap()
+            .get("d")
+            .unwrap();
+        assert!(
+            ce_date.starts_with("2029-"),
+            "expected ISO 2029-MM-DD counterexample, got: {ce_date}"
+        );
+
+        // 2. Plain-language explain discovers all 3 single-factor challenge paths
+        let inputs = serde_json::json!({
+            "quarters_total": 40,
+            "quarters_in_last_40": 15,
+            "age": 45,
+            "is_statutorily_blind": false
+        })
+        .as_object()
+        .unwrap()
+        .clone();
+        let erep = explain_rule(
+            &prog,
+            "ssdi_insured_status",
+            &inputs,
+            juris_eval::EvalOptions::default(),
+            None,
+        )
+        .unwrap();
+        assert_eq!(erep.outcome_kind, "Determined");
+        assert!(erep.deterministic);
+        assert_eq!(erep.flip_target.as_deref(), Some("true"));
+        assert!(
+            erep.challenge_paths
+                .iter()
+                .any(|p| p.scope == "is_statutorily_blind"),
+            "expected blind exemption challenge path: {:?}",
+            erep.challenge_paths
+        );
+        assert!(
+            erep.challenge_paths
+                .iter()
+                .any(|p| p.scope == "quarters_in_last_40"),
+            "expected recent-work threshold challenge path: {:?}",
+            erep.challenge_paths
+        );
+        let memo = erep.render_plain_language();
+        assert!(memo.contains("How to Challenge or Change This Outcome"));
     }
 }

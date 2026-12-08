@@ -106,6 +106,7 @@ struct PreparedForall {
     primary_script: String,
     bilinear_script: Option<String>,
     tracked: Vec<String>,
+    date_vars: std::collections::BTreeSet<String>,
     list_caveat: Option<String>,
 }
 
@@ -157,6 +158,7 @@ pub fn verify_program(program: &CheckedProgram) -> VerificationReport {
                         prep.name,
                         run,
                         prep.list_caveat.as_deref(),
+                        &prep.date_vars,
                         true,
                     ));
                 } else {
@@ -168,6 +170,7 @@ pub fn verify_program(program: &CheckedProgram) -> VerificationReport {
                     prep.name,
                     run,
                     prep.list_caveat.as_deref(),
+                    &prep.date_vars,
                     false,
                 ));
             }
@@ -184,6 +187,7 @@ pub fn verify_program(program: &CheckedProgram) -> VerificationReport {
                     prep.name,
                     run,
                     prep.list_caveat.as_deref(),
+                    &prep.date_vars,
                     false,
                 ));
             }
@@ -299,6 +303,12 @@ fn prepare_forall_query(
         .iter()
         .map(|(n, _)| n.clone())
         .collect();
+    let date_vars: std::collections::BTreeSet<String> = emitter
+        .tracked_vars
+        .iter()
+        .filter(|(_, ty)| *ty.base_type() == juris_core::types::Ty::Date)
+        .map(|(n, _)| n.clone())
+        .collect();
     let list_caveat = emitter.bounded_list_caveat();
     Ok(PreparedForall {
         idx,
@@ -306,6 +316,7 @@ fn prepare_forall_query(
         primary_script,
         bilinear_script,
         tracked,
+        date_vars,
         list_caveat,
     })
 }
@@ -360,6 +371,7 @@ fn smt_run_to_property_result(
     name: String,
     run: SmtRunResult,
     list_caveat: Option<&str>,
+    date_vars: &std::collections::BTreeSet<String>,
     via_bilinear: bool,
 ) -> PropertyResult {
     let caveat = list_caveat.map_or_else(String::new, |c| format!(" [{c}]"));
@@ -388,14 +400,25 @@ fn smt_run_to_property_result(
                 smt2_script: Some(run.smt2_script),
             }
         }
-        SmtStatus::Sat(model) => PropertyResult {
-            name,
-            outcome: VerifyOutcome::CounterexampleFound,
-            engine: run.engine.to_string(),
-            summary: format!("property VIOLATED — solver found concrete counterexample!{caveat}"),
-            counterexample: Some(model),
-            smt2_script: Some(run.smt2_script),
-        },
+        SmtStatus::Sat(mut model) => {
+            for (k, v) in &mut model {
+                if date_vars.contains(k)
+                    && let Ok(days) = v.trim().parse::<i64>()
+                {
+                    *v = juris_core::date::civil_from_days(days).to_string();
+                }
+            }
+            PropertyResult {
+                name,
+                outcome: VerifyOutcome::CounterexampleFound,
+                engine: run.engine.to_string(),
+                summary: format!(
+                    "property VIOLATED — solver found concrete counterexample!{caveat}"
+                ),
+                counterexample: Some(model),
+                smt2_script: Some(run.smt2_script),
+            }
+        }
         SmtStatus::Unknown(reason) => {
             if run.engine == SolverEngine::PureRustFallback {
                 PropertyResult {
