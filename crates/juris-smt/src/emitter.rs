@@ -561,19 +561,26 @@ impl<'a> SmtEmitter<'a> {
                 match tv {
                     SmtVal::List { elem_ty, slots } => {
                         let idx = idx_val.as_atom()?;
+                        let resolved_elem_ty = if elem_ty != Ty::Any {
+                            elem_ty
+                        } else if let Ty::List(inner) = self.infer_expr_ty(target).base_type() {
+                            (**inner).clone()
+                        } else {
+                            Ty::Any
+                        };
                         if slots.is_empty() {
-                            return if elem_ty == Ty::Any {
+                            return if resolved_elem_ty == Ty::Any {
                                 Err("cannot index empty list in SMT".to_string())
                             } else {
-                                self.default_smt_val(&elem_ty)
+                                self.default_smt_val(&resolved_elem_ty)
                             };
                         }
-                        let mut acc = if elem_ty != Ty::Any {
-                            self.default_smt_val(&elem_ty)?
+                        let mut acc = if resolved_elem_ty != Ty::Any {
+                            self.default_smt_val(&resolved_elem_ty)?
                         } else if let Some((_, sample)) = slots.first() {
                             default_smt_val_from_sample(sample)
                         } else {
-                            self.default_smt_val(&elem_ty)?
+                            self.default_smt_val(&resolved_elem_ty)?
                         };
 
                         // Check whether slots form a contiguous prefix (concrete literal or symbolic list);
@@ -933,7 +940,16 @@ impl<'a> SmtEmitter<'a> {
                     }
                     "round_half_up" if args.len() == 1 => {
                         let x = self.emit_expr(&args[0], env)?.as_atom()?;
-                        Ok(SmtVal::Atom(format!("(to_real (to_int (+ {x} 0.5)))")))
+                        if is_simple_atom(&x) {
+                            Ok(SmtVal::Atom(format!(
+                                "(ite (>= {x} 0.0) (to_real (to_int (+ {x} 0.5))) (- (to_real (to_int (- 0.5 {x})))))"
+                            )))
+                        } else {
+                            let sx = self.fresh_let("rhu");
+                            Ok(SmtVal::Atom(format!(
+                                "(let (({sx} {x})) (ite (>= {sx} 0.0) (to_real (to_int (+ {sx} 0.5))) (- (to_real (to_int (- 0.5 {sx}))))))"
+                            )))
+                        }
                     }
                     "days_between" if args.len() == 2 => {
                         let a = self.emit_expr(&args[0], env)?.as_atom()?;
@@ -1122,7 +1138,7 @@ impl<'a> SmtEmitter<'a> {
         let mut bindings: Vec<(String, String)> = Vec::new();
         let mut prev_types = Vec::new();
         for ((pname, pty), arg) in rule.param_types.iter().zip(args.iter()) {
-            let val = self.emit_expr(arg, caller_env)?;
+            let val = annotate_smt_val_ty(self.emit_expr(arg, caller_env)?, pty);
             let bound = self.bind_val_ssa("arg", val, &mut bindings);
             rule_env.insert(pname.clone(), bound);
             let old = self
@@ -1427,7 +1443,7 @@ impl<'a> SmtEmitter<'a> {
                 op: UnaryOp::Neg,
                 expr: inner,
             } => self.infer_expr_ty(inner),
-            ExprKind::Binary { op, left, .. } => match op {
+            ExprKind::Binary { op, left, right } => match op {
                 BinaryOp::Eq
                 | BinaryOp::Ne
                 | BinaryOp::Lt
@@ -1436,6 +1452,14 @@ impl<'a> SmtEmitter<'a> {
                 | BinaryOp::Ge
                 | BinaryOp::And
                 | BinaryOp::Or => Ty::Bool,
+                BinaryOp::Sub if self.expr_looks_date(left) && self.expr_looks_date(right) => {
+                    Ty::Duration
+                }
+                BinaryOp::Add | BinaryOp::Sub
+                    if self.expr_looks_date(left) && self.expr_looks_duration(right) =>
+                {
+                    Ty::Date
+                }
                 _ => self.infer_expr_ty(left),
             },
             ExprKind::If { then_branch, .. } => then_branch
@@ -1451,8 +1475,8 @@ impl<'a> SmtEmitter<'a> {
                 ExprKind::Ident(n) => match n.as_str() {
                     "len" | "days_between" => Ty::Int,
                     "contains_key" | "any" | "all" => Ty::Bool,
-                    "min" | "max" | "clamp" | "abs" | "floor_dollars" | "ceil_dollars"
-                    | "round_half_up" | "evidence" => {
+                    "filter" | "insert" | "min" | "max" | "clamp" | "abs" | "floor_dollars"
+                    | "ceil_dollars" | "round_half_up" | "evidence" => {
                         args.first().map_or(Ty::Any, |a| self.infer_expr_ty(a))
                     }
                     "get_or" => args.get(2).map_or(Ty::Any, |a| self.infer_expr_ty(a)),
@@ -1849,16 +1873,34 @@ impl<'a> SmtEmitter<'a> {
 
         let (first, rest) = (&stmts[0], &stmts[1..]);
         match first {
-            Stmt::Let { name, value, .. } => {
+            Stmt::Let {
+                name, ty, value, ..
+            } => {
+                let inferred_ty = ty.as_ref().map_or_else(
+                    || self.infer_expr_ty(value),
+                    |t| resolve_smt_type(self.program, t).base_type().clone(),
+                );
                 let v = self.emit_expr(value, env)?;
                 let mut bindings = Vec::new();
                 let bound = self.bind_val_ssa("l", v, &mut bindings);
                 let mut next_env = env.clone();
                 next_env.insert(name.clone(), bound);
+                let old_ty = if inferred_ty == Ty::Any {
+                    None
+                } else {
+                    Some(self.var_types.insert(name.clone(), inferred_ty))
+                };
                 let stack_mark = self.let_stack.len();
                 self.let_stack.extend(bindings.iter().cloned());
                 let cont = self.emit_stmts(rest, tail, &next_env);
                 self.let_stack.truncate(stack_mark);
+                if let Some(prev) = old_ty {
+                    if let Some(t) = prev {
+                        self.var_types.insert(name.clone(), t);
+                    } else {
+                        self.var_types.remove(name);
+                    }
+                }
                 Ok(wrap_val_with_lets(cont?, &bindings))
             }
             Stmt::Require {
@@ -2543,6 +2585,42 @@ fn wrap_val_with_lets(val: SmtVal, bindings: &[(String, String)]) -> SmtVal {
                 .map(|(k, v)| (k, wrap_val_with_lets(v, bindings)))
                 .collect(),
         },
+    }
+}
+
+fn annotate_smt_val_ty(val: SmtVal, ty: &Ty) -> SmtVal {
+    match (val, ty.base_type()) {
+        (
+            SmtVal::List {
+                elem_ty: Ty::Any,
+                slots,
+            },
+            Ty::List(inner),
+        ) => SmtVal::List {
+            elem_ty: (**inner).clone(),
+            slots,
+        },
+        (
+            SmtVal::Map {
+                key_ty,
+                val_ty,
+                entries,
+            },
+            Ty::Map(k, v),
+        ) => SmtVal::Map {
+            key_ty: if key_ty == Ty::Any {
+                (**k).clone()
+            } else {
+                key_ty
+            },
+            val_ty: if val_ty == Ty::Any {
+                (**v).clone()
+            } else {
+                val_ty
+            },
+            entries,
+        },
+        (other, _) => other,
     }
 }
 

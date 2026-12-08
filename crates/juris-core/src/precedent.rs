@@ -232,10 +232,10 @@ pub fn find_appellate_split_candidates(
 
     let mut pairs = Vec::new();
     for (target, list) in by_target {
-        for i in 0..list.len() {
-            for j in (i + 1)..list.len() {
-                let (ha, ca) = list[i];
-                let (hb, cb) = list[j];
+        let mut rest = list.as_slice();
+        while let Some((&(ha, ca), tail)) = rest.split_first() {
+            rest = tail;
+            for &(hb, cb) in tail {
                 if ca == cb {
                     continue;
                 }
@@ -307,4 +307,196 @@ pub fn resolve_binding_holding_for_court<'a>(
                 .cmp(&b.court.rank())
                 .then_with(|| a.decided.cmp(&b.decided))
         })
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, missing_docs)]
+mod tests {
+    use super::*;
+    use crate::check_program;
+    use juris_syntax::parse_source;
+
+    const fn d(year: i32, month: u8, day: u8) -> DateValue {
+        DateValue { year, month, day }
+    }
+
+    #[test]
+    fn holding_status_boundaries_multiple_overrulers_and_abrogation_dates() {
+        let src = r#"
+holding base_h court SupremeCourt decided 1984-06-25;
+holding first_over court SupremeCourt decided 2010-01-01 overrules base_h;
+holding second_over court SupremeCourt decided 2024-06-28 overrules base_h;
+holding ab_h court SupremeCourt decided 1990-04-17 abrogated_by "RFRA" on 1993-11-16;
+"#;
+        let prog = check_program(&parse_source(src, "p.law").unwrap()).unwrap();
+        let base_h = prog.find_holding("base_h").unwrap();
+        // Latest overruler wins in compute_holding_statuses
+        assert_eq!(
+            base_h.status,
+            PrecedentStatus::Overruled {
+                by: "second_over".to_string(),
+                on: Some(d(2024, 6, 28)),
+            }
+        );
+
+        // Before decided -> None; ON exact decided date -> GoodLaw; after -> GoodLaw
+        assert_eq!(holding_status_as_of(&prog, base_h, d(1984, 6, 24)), None);
+        assert_eq!(
+            holding_status_as_of(&prog, base_h, d(1984, 6, 25)),
+            Some(PrecedentStatus::GoodLaw)
+        );
+        assert_eq!(
+            holding_status_as_of(&prog, base_h, d(2000, 1, 1)),
+            Some(PrecedentStatus::GoodLaw)
+        );
+        // After first_over, before second_over -> first_over
+        assert_eq!(
+            holding_status_as_of(&prog, base_h, d(2015, 1, 1)),
+            Some(PrecedentStatus::Overruled {
+                by: "first_over".to_string(),
+                on: Some(d(2010, 1, 1)),
+            })
+        );
+        // After second_over -> second_over (latest wins)
+        assert_eq!(
+            holding_status_as_of(&prog, base_h, d(2025, 1, 1)),
+            Some(PrecedentStatus::Overruled {
+                by: "second_over".to_string(),
+                on: Some(d(2024, 6, 28)),
+            })
+        );
+
+        // Statutory abrogation boundary: day before -> GoodLaw; exact day -> Abrogated
+        let ab_h = prog.find_holding("ab_h").unwrap();
+        assert_eq!(
+            holding_status_as_of(&prog, ab_h, d(1993, 11, 15)),
+            Some(PrecedentStatus::GoodLaw)
+        );
+        assert_eq!(
+            holding_status_as_of(&prog, ab_h, d(1993, 11, 16)),
+            Some(PrecedentStatus::AbrogatedByStatute {
+                by: "RFRA".to_string(),
+                on: Some(d(1993, 11, 16)),
+            })
+        );
+    }
+
+    #[test]
+    fn find_appellate_split_candidates_checks_circuits_filters_status_and_signatures() {
+        let src = r#"
+holding ca2_dead court Appellate(CA2) decided 2010-01-01 interprets "IRC §162" (x: Int) -> Bool { x > 0 }
+holding scotus_kill court SupremeCourt decided 2015-01-01 overrules ca2_dead;
+
+holding ca2_live court Appellate(CA2) decided 2020-01-01 interprets "IRC §162" (x: Int) -> Bool { x > 5 }
+holding ca2_same court Appellate(CA2) decided 2021-01-01 interprets "IRC §162" (x: Int) -> Bool { x > 6 }
+holding ca9_live court Appellate(CA9) decided 2022-01-01 interprets "IRC §162" (x: Int) -> Bool { x > 10 }
+holding ca5_decl court Appellate(CA5) decided 2022-02-01 interprets "IRC §162";
+holding ca7_ret  court Appellate(CA7) decided 2022-03-01 interprets "IRC §162" (x: Int) -> Int { x }
+holding ca8_arity court Appellate(CA8) decided 2022-04-01 interprets "IRC §162" (x: Int, y: Int) -> Bool { x > y }
+holding ca11_pty court Appellate(CA11) decided 2022-05-01 interprets "IRC §162" (x: Bool) -> Bool { x }
+
+holding ca2_other court Appellate(CA2) decided 2022-06-01 interprets "IRC §999" (x: Int) -> Bool { x == 0 }
+holding ca9_other court Appellate(CA9) decided 2022-07-01 interprets "IRC §999" (x: Int) -> Bool { x != 0 }
+"#;
+        let prog = check_program(&parse_source(src, "splits.law").unwrap()).unwrap();
+
+        // Filter isolates only IRC §999
+        let filtered = find_appellate_split_candidates(&prog, Some("IRC §999"));
+        assert_eq!(filtered.len(), 1);
+        assert_eq!(filtered[0].target, "IRC §999");
+        assert!(filtered[0].executable_compatible);
+
+        // Unfiltered on IRC §162 excludes dead ca2_dead and same-circuit (ca2_live, ca2_same)
+        let irc162 = find_appellate_split_candidates(&prog, Some("IRC §162"));
+        assert!(
+            !irc162
+                .iter()
+                .any(|c| c.holding_a == "ca2_dead" || c.holding_b == "ca2_dead")
+        );
+        assert!(!irc162.iter().any(|c| c.circuit_a == c.circuit_b));
+
+        let find_pair = |a: &str, b: &str| {
+            irc162
+                .iter()
+                .find(|c| {
+                    (c.holding_a == a && c.holding_b == b) || (c.holding_a == b && c.holding_b == a)
+                })
+                .expect("pair must exist")
+        };
+
+        // Compatible executable pair
+        assert!(find_pair("ca2_live", "ca9_live").executable_compatible);
+        // Missing body on either side -> false
+        assert!(!find_pair("ca2_live", "ca5_decl").executable_compatible);
+        assert!(!find_pair("ca5_decl", "ca9_live").executable_compatible);
+        // Mismatched return type -> false
+        assert!(!find_pair("ca2_live", "ca7_ret").executable_compatible);
+        // Mismatched arity -> false
+        assert!(!find_pair("ca2_live", "ca8_arity").executable_compatible);
+        // Mismatched param type (same arity & return type) -> false
+        assert!(!find_pair("ca2_live", "ca11_pty").executable_compatible);
+    }
+
+    #[test]
+    fn court_binds_forum_and_resolve_binding_holding_cover_all_tiers() {
+        assert!(court_binds_forum(&CourtTier::SupremeCourt, "CA2"));
+        assert!(court_binds_forum(&CourtTier::SupremeCourt, "SDNY"));
+
+        assert!(court_binds_forum(
+            &CourtTier::Appellate(Some("CA2".to_string())),
+            "CA2"
+        ));
+        assert!(court_binds_forum(
+            &CourtTier::Appellate(Some("CA2".to_string())),
+            "Appellate(CA2)"
+        ));
+        assert!(!court_binds_forum(
+            &CourtTier::Appellate(Some("CA2".to_string())),
+            "CA9"
+        ));
+
+        assert!(court_binds_forum(&CourtTier::Appellate(None), "Appellate"));
+        assert!(!court_binds_forum(&CourtTier::Appellate(None), "CA2"));
+
+        assert!(court_binds_forum(
+            &CourtTier::Trial(Some("SDNY".to_string())),
+            "SDNY"
+        ));
+        assert!(court_binds_forum(
+            &CourtTier::Trial(Some("SDNY".to_string())),
+            "Trial(SDNY)"
+        ));
+        assert!(!court_binds_forum(
+            &CourtTier::Trial(Some("SDNY".to_string())),
+            "EDNY"
+        ));
+
+        assert!(court_binds_forum(&CourtTier::Trial(None), "Trial"));
+        assert!(!court_binds_forum(&CourtTier::Trial(None), "SDNY"));
+
+        let src = r#"
+holding ca2_decl court Appellate(CA2) decided 2024-01-01 interprets "IRC §162";
+holding ca2_exec court Appellate(CA2) decided 2021-01-01 interprets "IRC §162" (x: Int) -> Bool { x > 0 }
+holding ca9_exec court Appellate(CA9) decided 2023-01-01 interprets "IRC §162" (x: Int) -> Bool { x > 10 }
+holding other_cite court SupremeCourt decided 2024-01-01 interprets "IRC §999" (x: Int) -> Bool { true }
+holding dead_scotus court SupremeCourt decided 2010-01-01 interprets "IRC §162" (x: Int) -> Bool { false }
+holding kill_scotus court SupremeCourt decided 2022-01-01 overrules dead_scotus;
+"#;
+        let prog = check_program(&parse_source(src, "bind.law").unwrap()).unwrap();
+
+        // In 2020: dead_scotus is still live SupremeCourt and binds CA2
+        let h_2020 = resolve_binding_holding_for_court(&prog, "IRC §162", "CA2", d(2020, 1, 1))
+            .expect("should resolve dead_scotus in 2020");
+        assert_eq!(h_2020.name, "dead_scotus");
+
+        // In 2025: dead_scotus is overruled, ca2_decl has no body, other_cite is wrong citation -> ca2_exec binds CA2
+        let h_2025 = resolve_binding_holding_for_court(&prog, "IRC §162", "CA2", d(2025, 1, 1))
+            .expect("should resolve ca2_exec in 2025");
+        assert_eq!(h_2025.name, "ca2_exec");
+
+        // CA5 has no live binding holding on IRC §162 in 2025
+        assert!(
+            resolve_binding_holding_for_court(&prog, "IRC §162", "CA5", d(2025, 1, 1)).is_none()
+        );
+    }
 }

@@ -210,7 +210,8 @@ theorem jurisMulScaled_mono {a₁ b₁ a₂ b₂ : Int}
   jurisScaledProd_mono ha₂ hb₂ ha hb
 def jurisFloorDollars (x : ExactNum) : ExactNum := (x / 1000000) * 1000000
 def jurisCeilDollars (x : ExactNum) : ExactNum := ((x + 999999) / 1000000) * 1000000
-def jurisRoundHalfUp (x : ExactNum) : ExactNum := ((x + 500000) / 1000000) * 1000000
+def jurisRoundHalfUp (x : ExactNum) : ExactNum :=
+  if 0 ≤ x then ((x + 500000) / 1000000) * 1000000 else -(((-x + 500000) / 1000000) * 1000000)
 def jurisDaysBetween (a b : Int) : Int := b - a
 def jurisLen {α : Type} (xs : List α) : Int := (xs.length : Int)
 def jurisSum {α : Type} (xs : List α) (f : α → ExactNum) : ExactNum :=

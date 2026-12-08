@@ -109,9 +109,10 @@ If adding async runtimes, network servers, or concurrent evaluators (e.g., LSP o
 Whenever introducing a new feature or modifying existing logic:
 1. **Unit & Edge-Case Tests**: Cover both happy paths and rejection/failure paths (out-of-bounds oracle rulings, insufficient evidentiary standards, `non_derogable` violations, unit mismatches, cyclic graphs).
 2. **Property-Based Tests (`proptest`)**: Maintain algebraic, calendar, Kleene 3-valued, and statutory monotonicity properties in `crates/juris-core/tests/property_tests.rs` and `crates/juris-eval/tests/property_tests.rs`.
-3. **Doc-Tests**: Keep every library crate's doc-tests green under `cargo test --doc --all-features`.
-4. **Mutation Testing**: Keep core logic assertions tight enough to kill mutations under `cargo mutants` (`mutants.toml`).
-5. **Real End-to-End Verification**: Exercise the compiled `juris` CLI, live `juris mcp` stdio JSON-RPC server, Z3 `verify`/`abduce`, and `lean` type-checking on exported `.lean` files.
+3. **Three-Way Differential & Schema Stability Tests**: Keep `crates/juris-cli/tests/differential_three_way.rs` (`juris-eval` == Z3 == Lean 4.36 kernel) and `crates/juris-cli/tests/integration_e2e.rs` (CLI `--json`, 14-tool MCP schema, live stdio LSP, `juris fmt`, multi-span diagnostics, syntax recovery) green with `JURIS_REQUIRE_LEAN=1`.
+4. **Doc-Tests**: Keep every library crate's doc-tests green under `cargo test --doc --all-features`.
+5. **Mutation Testing**: Keep core logic assertions tight enough to kill mutations under `cargo mutants` (`mutants.toml`) across `date.rs`, `decimal.rs`, `bitemporal.rs`, and `precedent.rs`.
+6. **Language Specification**: Keep [docs/SPEC.md](docs/SPEC.md) in sync with any additive grammar, diagnostic, or verification backend changes.
 
 ---
 

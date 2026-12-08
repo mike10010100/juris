@@ -274,10 +274,9 @@ pub fn resolve_rule_family(
     }
 
     // Step 4: Explicit integer `priority` tie-breaking if all remaining specify priority
-    let winners = if post_authority.len() > 1
-        && post_authority
-            .iter()
-            .all(|&i| program.rules[i].decl.priority.is_some())
+    let winners = if post_authority
+        .iter()
+        .all(|&i| program.rules[i].decl.priority.is_some())
     {
         if let Some(max_prio) = post_authority
             .iter()
@@ -321,9 +320,6 @@ pub fn find_temporal_gaps(program: &CheckedProgram) -> Vec<TemporalGap> {
     }
     let mut gaps = Vec::new();
     for (name, mut versions) in by_name {
-        if versions.len() < 2 {
-            continue;
-        }
         versions.sort_by_key(|r| r.temporal.effective_start);
         for pair in versions.windows(2) {
             if let (Some(prev_end), Some(next_start)) = (
@@ -438,4 +434,273 @@ pub fn find_retroactive_items<'a>(
         Vec::new()
     };
     (rules, repeals)
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, missing_docs)]
+mod tests {
+    use super::*;
+    use crate::check_program;
+    use juris_syntax::parse_source;
+
+    const fn d(year: i32, month: u8, day: u8) -> DateValue {
+        DateValue { year, month, day }
+    }
+
+    #[test]
+    fn temporal_predicates_and_window_overlaps_cover_exact_boundaries() {
+        let same_day = TemporalSpec {
+            effective_start: Some(d(2025, 1, 1)),
+            effective_end: Some(d(2025, 12, 31)),
+            enacted: Some(d(2025, 1, 1)),
+            sunset: None,
+        };
+        assert!(!is_retroactive(&same_day));
+        let retro = TemporalSpec {
+            effective_start: Some(d(2024, 12, 31)),
+            effective_end: None,
+            enacted: Some(d(2025, 1, 1)),
+            sunset: None,
+        };
+        assert!(is_retroactive(&retro));
+
+        // Exact boundary checks on enacted, effective_start, effective_end
+        assert!(!is_active_at(&same_day, d(2025, 6, 1), d(2024, 12, 31)));
+        assert!(is_active_at(&same_day, d(2025, 6, 1), d(2025, 1, 1)));
+        assert!(is_active_at(&same_day, d(2025, 6, 1), d(2025, 6, 1)));
+
+        assert!(!is_active_at(&same_day, d(2024, 12, 31), d(2025, 6, 1)));
+        assert!(is_active_at(&same_day, d(2025, 1, 1), d(2025, 6, 1)));
+        assert!(is_active_at(&same_day, d(2025, 12, 31), d(2025, 6, 1)));
+        assert!(!is_active_at(&same_day, d(2026, 1, 1), d(2025, 6, 1)));
+
+        // windows_overlap exact boundary checks in both directions
+        let w1 = TemporalSpec {
+            effective_start: Some(d(2024, 1, 1)),
+            effective_end: Some(d(2024, 6, 30)),
+            enacted: None,
+            sunset: None,
+        };
+        let w2_disjoint = TemporalSpec {
+            effective_start: Some(d(2024, 7, 1)),
+            effective_end: Some(d(2024, 12, 31)),
+            enacted: None,
+            sunset: None,
+        };
+        let w2_touch = TemporalSpec {
+            effective_start: Some(d(2024, 6, 30)),
+            effective_end: Some(d(2024, 12, 31)),
+            enacted: None,
+            sunset: None,
+        };
+        assert!(!windows_overlap(&w1, &w2_disjoint));
+        assert!(!windows_overlap(&w2_disjoint, &w1));
+        assert!(windows_overlap(&w1, &w2_touch));
+        assert!(windows_overlap(&w2_touch, &w1));
+    }
+
+    #[test]
+    fn resolve_rule_family_handles_transitive_amends_overrides_repeals_authority_and_priority() {
+        let src = r"
+authority Statute(State);
+pure rule base_r(x: Int) -> Int
+  effective 2020-01-01..
+  enacted 2019-12-01
+{ x }
+
+pure rule amend_1(x: Int) -> Int
+  amends base_r
+  effective 2022-01-01..
+  enacted 2021-12-01
+  grandfather_if x == 0
+{ x + 1 }
+
+pure rule override_2(x: Int) -> Int
+  overrides amend_1
+  effective 2023-01-01..
+  enacted 2022-12-01
+{ x + 2 }
+
+pure rule amend_3(x: Int) -> Int
+  amends override_2
+  effective 2024-01-01..
+  enacted 2023-12-01
+{ x + 3 }
+
+repeals amend_3
+  effective 2025-01-01..
+  enacted 2024-12-01
+  grandfather_if x < 0;
+
+pure rule direct_ov_target(x: Int) -> Int { x }
+pure rule direct_ov(x: Int) -> Int overrides direct_ov_target { x + 10 }
+
+authority Statute(State);
+pure rule expired_base(x: Int) -> Int
+  effective 2018-01-01..2019-12-31
+  enacted 2017-12-01
+{ x }
+pure rule direct_amend_only(x: Int) -> Int
+  amends expired_base
+  effective 2020-01-01..
+  enacted 2019-12-01
+{ x + 7 }
+
+pure rule shared_base(x: Int) -> Int effective 2018-01-01..2018-12-31 { x }
+authority Statute(State);
+pure rule state_ov(x: Int) -> Int overrides shared_base effective 2020-01-01.. { x + 1 }
+authority Statute(Federal);
+pure rule fed_ov(x: Int) -> Int overrides shared_base effective 2020-01-01.. { x + 2 }
+
+authority Statute(State);
+pure rule prio_r(x: Int) -> Int priority 5 { x }
+pure rule prio_r(x: Int) -> Int priority 10 { x + 50 }
+
+pure rule partial_prio(x: Int) -> Int priority 5 { x }
+pure rule partial_prio(x: Int) -> Int { x + 1 }
+";
+        let prog = check_program(&parse_source(src, "bt.law").unwrap()).unwrap();
+
+        // Direct amendment when original base is expired -> found directly via line 138
+        let rdir = resolve_rule_family(&prog, "expired_base", d(2025, 1, 1), d(2025, 1, 1));
+        assert_eq!(rdir.winners.len(), 1);
+        assert_eq!(prog.rules[rdir.winners[0]].name, "direct_amend_only");
+
+        // 2021: only base_r active
+        let r2021 = resolve_rule_family(&prog, "base_r", d(2021, 6, 1), d(2021, 6, 1));
+        assert_eq!(r2021.winners.len(), 1);
+        assert_eq!(prog.rules[r2021.winners[0]].name, "base_r");
+
+        // 2022: amend_1 supersedes base_r and creates grandfather candidate
+        let r2022 = resolve_rule_family(&prog, "base_r", d(2022, 6, 1), d(2022, 6, 1));
+        assert_eq!(r2022.winners.len(), 1);
+        assert_eq!(prog.rules[r2022.winners[0]].name, "amend_1");
+        assert_eq!(r2022.grandfather_candidates.len(), 1);
+        assert!(
+            r2022
+                .superseded
+                .iter()
+                .any(|s| s.reason == "explicit amendment")
+        );
+
+        // 2023: transitive override_2 supersedes amend_1
+        let r2023 = resolve_rule_family(&prog, "base_r", d(2023, 6, 1), d(2023, 6, 1));
+        assert_eq!(r2023.winners.len(), 1);
+        assert_eq!(prog.rules[r2023.winners[0]].name, "override_2");
+        assert!(
+            r2023
+                .superseded
+                .iter()
+                .any(|s| s.reason == "explicit override")
+        );
+
+        // 2024: transitive amend_3 active (repeal not yet active!)
+        let r2024 = resolve_rule_family(&prog, "base_r", d(2024, 6, 1), d(2024, 6, 1));
+        assert_eq!(r2024.winners.len(), 1);
+        assert_eq!(prog.rules[r2024.winners[0]].name, "amend_3");
+        assert!(r2024.repealed.is_empty());
+
+        // 2025: repeal eliminates amend_3 with grandfather candidate; override_2 remains winner
+        let r2025 = resolve_rule_family(&prog, "base_r", d(2025, 6, 1), d(2025, 6, 1));
+        assert_eq!(r2025.repealed.len(), 1);
+        assert_eq!(r2025.repealed[0].rule_name, "amend_3");
+        assert!(
+            r2025
+                .grandfather_candidates
+                .iter()
+                .any(|g| g.repeal_index.is_some())
+        );
+
+        // Direct override resolution
+        let rov = resolve_rule_family(&prog, "direct_ov_target", d(2025, 1, 1), d(2025, 1, 1));
+        assert_eq!(rov.winners.len(), 1);
+        assert_eq!(prog.rules[rov.winners[0]].name, "direct_ov");
+
+        // Authority supremacy: Federal `fed_ov` beats State `state_ov` (distinct names verify `superseded_by`!)
+        let rtier = resolve_rule_family(&prog, "shared_base", d(2025, 1, 1), d(2025, 1, 1));
+        assert_eq!(rtier.winners.len(), 1);
+        assert_eq!(prog.rules[rtier.winners[0]].name, "fed_ov");
+        assert_eq!(rtier.superseded.len(), 1);
+        assert_eq!(rtier.superseded[0].superseded_by, "fed_ov");
+
+        // Priority tie-breaking: priority 10 beats priority 5
+        let rprio = resolve_rule_family(&prog, "prio_r", d(2025, 1, 1), d(2025, 1, 1));
+        assert_eq!(rprio.winners.len(), 1);
+        assert_eq!(prog.rules[rprio.winners[0]].decl.priority, Some(10));
+        assert_eq!(rprio.superseded.len(), 1);
+
+        // Partial priority does NOT tie-break (both stay winners)
+        let rpart = resolve_rule_family(&prog, "partial_prio", d(2025, 1, 1), d(2025, 1, 1));
+        assert_eq!(rpart.winners.len(), 2);
+    }
+
+    #[test]
+    fn find_temporal_gaps_and_static_conflicts_detect_exact_gaps_and_all_conflict_shapes() {
+        let src = r"
+authority Statute(State);
+pure rule solo(x: Int) -> Int effective 2020-01-01..2020-12-31 { x }
+
+pure rule contiguous(x: Int) -> Int effective 2020-01-01..2020-12-31 { x }
+pure rule contiguous(x: Int) -> Int effective 2021-01-01..2021-12-31 { x + 1 }
+
+pure rule gapped(x: Int) -> Int effective 2020-01-01..2020-12-31 { x }
+pure rule gapped(x: Int) -> Int effective 2021-01-05..2021-12-31 { x + 1 }
+pure rule gapped(x: Int) -> Int effective 2022-01-01..2022-12-31 { x + 2 }
+
+pure rule same_ov_fwd(x: Int) -> Int effective 2020-01-01.. { x }
+pure rule same_ov_fwd(x: Int) -> Int overrides same_ov_fwd effective 2021-01-01.. { x + 1 }
+
+pure rule same_ov_rev(x: Int) -> Int overrides same_ov_rev effective 2021-01-01.. { x + 1 }
+pure rule same_ov_rev(x: Int) -> Int effective 2020-01-01.. { x }
+
+pure rule same_am_fwd(x: Int) -> Int effective 2020-01-01.. { x }
+pure rule same_am_fwd(x: Int) -> Int amends same_am_fwd effective 2021-01-01.. { x + 1 }
+
+pure rule same_am_rev(x: Int) -> Int amends same_am_rev effective 2021-01-01.. { x + 1 }
+pure rule same_am_rev(x: Int) -> Int effective 2020-01-01.. { x }
+
+pure rule base_ov(x: Int) -> Int effective 2020-01-01.. { x }
+pure rule ov_a(x: Int) -> Int overrides base_ov effective 2021-01-01.. { x + 1 }
+pure rule ov_b(x: Int) -> Int overrides base_ov effective 2021-01-01.. { x + 2 }
+
+pure rule base_am(x: Int) -> Int effective 2020-01-01.. { x }
+pure rule am_a(x: Int) -> Int amends base_am effective 2021-01-01.. { x + 1 }
+pure rule am_b(x: Int) -> Int amends base_am effective 2021-01-01.. { x + 2 }
+
+pure rule same_tier_dup(x: Int) -> Int effective 2022-01-01..2023-12-31 { x }
+pure rule same_tier_dup(x: Int) -> Int effective 2023-01-01..2024-12-31 { x + 1 }
+
+pure rule resolved_prio(x: Int) -> Int priority 1 effective 2022-01-01.. { x }
+pure rule resolved_prio(x: Int) -> Int priority 2 effective 2022-01-01.. { x + 1 }
+
+authority Statute(Federal);
+pure rule diff_tier(x: Int) -> Int effective 2022-01-01.. { x }
+authority Statute(State);
+pure rule diff_tier(x: Int) -> Int effective 2022-01-01.. { x + 1 }
+";
+        let prog = check_program(&parse_source(src, "gaps.law").unwrap()).unwrap();
+
+        let gaps = find_temporal_gaps(&prog);
+        assert_eq!(gaps.len(), 1, "expected exactly 1 gap, got {gaps:?}");
+        assert_eq!(gaps[0].rule_name, "gapped");
+        assert_eq!(gaps[0].missing_days, 4);
+
+        let conflicts = find_static_rule_conflicts(&prog);
+        assert_eq!(
+            conflicts.len(),
+            3,
+            "expected exactly 3 conflicts, got {conflicts:?}"
+        );
+        let targets: BTreeSet<&str> = conflicts.iter().map(|c| c.target.as_str()).collect();
+        assert!(targets.contains("base_ov"));
+        assert!(targets.contains("base_am"));
+        assert!(targets.contains("same_tier_dup"));
+        assert!(!targets.contains("resolved_prio"));
+        assert!(!targets.contains("diff_tier"));
+        assert!(!targets.contains("contiguous"));
+        assert!(!targets.contains("same_ov_fwd"));
+        assert!(!targets.contains("same_ov_rev"));
+        assert!(!targets.contains("same_am_fwd"));
+        assert!(!targets.contains("same_am_rev"));
+    }
 }
