@@ -435,9 +435,12 @@ fn parse_xml_reader<R: std::io::BufRead>(
     let mut in_official_title = false;
     let mut dc_title_buf = String::new();
     let mut ecfr_title_num = String::new();
+    let mut in_ecfr_title_idno = false;
     let mut in_ecfr_div8 = false;
+    let mut is_public_law = false;
     let mut full_title_loaded = false;
     let mut title_scope: Option<String> = None;
+    let mut unnumbered_seq: usize = 0;
 
     loop {
         match xml_reader.read_event_into(&mut buf) {
@@ -446,14 +449,30 @@ fn parse_xml_reader<R: std::io::BufRead>(
 
                 if tag == "bill" {
                     corpus.schema = XmlSchemaKind::CongressBill;
-                } else if tag == "ECFRBRWS" || tag == "DIV8" || tag == "DIV5" {
+                } else if tag == "ECFRBRWS"
+                    || tag == "DLPSTEXTCLASS"
+                    || tag == "DIV1"
+                    || tag == "DIV8"
+                    || tag == "DIV5"
+                {
                     corpus.schema = XmlSchemaKind::Ecfr;
                 } else if tag == "uscDoc" {
                     corpus.schema = XmlSchemaKind::Uslm;
+                } else if tag == "pLaw" {
+                    corpus.schema = XmlSchemaKind::Uslm;
+                    is_public_law = true;
+                }
+
+                if tag == "IDNO"
+                    && corpus.schema == XmlSchemaKind::Ecfr
+                    && attr_value(&e, "TYPE").is_some_and(|v| v.eq_ignore_ascii_case("title"))
+                {
+                    in_ecfr_title_idno = true;
                 }
 
                 // Track full-title USLM scope when no section filter is active and not marked `partial="true"`
                 if tag == "title"
+                    && !is_public_law
                     && let Some(id) = attr_value(&e, "identifier")
                 {
                     let is_partial =
@@ -466,11 +485,21 @@ fn parse_xml_reader<R: std::io::BufRead>(
                     }
                 }
 
-                if tag == "DIV1"
-                    && corpus.schema == XmlSchemaKind::Ecfr
-                    && let Some(n) = attr_value(&e, "N")
-                {
-                    ecfr_title_num = clean_num(&n);
+                if tag == "DIV1" && corpus.schema == XmlSchemaKind::Ecfr {
+                    if ecfr_title_num.is_empty() {
+                        // Bulk eCFR multi-volume files use `N="1"`, `N="2"` for volume numbers
+                        // while `NODE="29:1"` (or `<IDNO TYPE="title">29</IDNO>`) carries the true
+                        // CFR title number. Prefer `<IDNO>`, then `NODE` prefix, then `N`.
+                        let from_node = attr_value(&e, "NODE")
+                            .and_then(|node| node.split(':').next().map(clean_num))
+                            .filter(|s| !s.is_empty());
+                        let from_n = attr_value(&e, "N")
+                            .map(|n| clean_num(&n))
+                            .filter(|s| !s.is_empty());
+                        if let Some(title) = from_node.or(from_n) {
+                            ecfr_title_num = title;
+                        }
+                    }
                     if section_filter.is_empty() && !ecfr_title_num.is_empty() {
                         corpus
                             .loaded_scopes
@@ -510,7 +539,7 @@ fn parse_xml_reader<R: std::io::BufRead>(
                     continue;
                 }
                 if quoted_depth > 0 {
-                    if corpus.schema == XmlSchemaKind::CongressBill {
+                    if corpus.schema == XmlSchemaKind::CongressBill || is_public_law {
                         handle_quoted_start(&tag, &mut active_quoted);
                     }
                     buf.clear();
@@ -569,26 +598,29 @@ fn parse_xml_reader<R: std::io::BufRead>(
 
                 // Structural subdivisions (USLM and Congress Bill)
                 if let Some(kind) = SubdivisionKind::from_xml_tag(&tag) {
-                    if kind == SubdivisionKind::Section && stack.is_empty() {
+                    if stack.is_empty() {
                         let explicit_id = attr_value(&e, "identifier");
-                        // In OLRC USLM XML, every live codified section carries an `identifier="/us/usc/..."`;
-                        // un-identified `<section>` tags belong to notes/appendices and must be skipped.
+                        // In OLRC/GPO USLM XML, every live codified section or top-level subdivision
+                        // carries an `identifier="/us/..."`; un-identified root-level `<section>`
+                        // or `<paragraph>` tags belong to notes, appropriations provisos, or appendices.
                         if corpus.schema == XmlSchemaKind::Uslm && explicit_id.is_none() {
                             skip_stack.push(tag);
                             buf.clear();
                             continue;
                         }
-                        let raw_num = explicit_id
-                            .as_deref()
-                            .and_then(|s| s.rsplit('/').next())
-                            .map_or_default(|s| s.trim_start_matches('s').to_string());
-                        if !section_filter.is_empty()
-                            && let Some(eid) = explicit_id.as_deref()
-                            && !matches_section_filter(eid, &raw_num, section_filter)
-                        {
-                            skip_stack.push(tag);
-                            buf.clear();
-                            continue;
+                        if kind == SubdivisionKind::Section {
+                            let raw_num = explicit_id
+                                .as_deref()
+                                .and_then(|s| s.rsplit('/').next())
+                                .map_or_default(|s| s.trim_start_matches('s').to_string());
+                            if !section_filter.is_empty()
+                                && let Some(eid) = explicit_id.as_deref()
+                                && !matches_section_filter(eid, &raw_num, section_filter)
+                            {
+                                skip_stack.push(tag);
+                                buf.clear();
+                                continue;
+                            }
                         }
                     }
 
@@ -737,6 +769,17 @@ fn parse_xml_reader<R: std::io::BufRead>(
                 if in_legis_num {
                     bill_slug.push_str(&text);
                 }
+                if in_ecfr_title_idno {
+                    let cleaned = clean_num(&text);
+                    if !cleaned.is_empty() {
+                        ecfr_title_num = cleaned;
+                        if section_filter.is_empty() {
+                            corpus
+                                .loaded_scopes
+                                .insert(format!("/us/cfr/t{ecfr_title_num}"));
+                        }
+                    }
+                }
                 if in_dc_title || in_official_title {
                     dc_title_buf.push_str(&text);
                 }
@@ -788,6 +831,8 @@ fn parse_xml_reader<R: std::io::BufRead>(
                 if tag == "legis-num" {
                     in_legis_num = false;
                     bill_slug = normalize_bill_slug(&bill_slug);
+                } else if tag == "IDNO" && in_ecfr_title_idno {
+                    in_ecfr_title_idno = false;
                 } else if tag == "title" && corpus.schema == XmlSchemaKind::CongressBill {
                     in_dc_title = false;
                     if corpus.title.is_empty() {
@@ -831,9 +876,9 @@ fn parse_xml_reader<R: std::io::BufRead>(
                 }
                 if quoted_depth > 0 {
                     if let Some(qs) = active_quoted.as_mut() {
-                        if tag == "enum" {
+                        if tag == "enum" || tag == "num" {
                             qs.in_enum = false;
-                        } else if tag == "header" {
+                        } else if tag == "header" || tag == "heading" {
                             qs.in_header = false;
                         }
                     }
@@ -845,7 +890,13 @@ fn parse_xml_reader<R: std::io::BufRead>(
                     if tag == "DIV8" {
                         in_ecfr_div8 = false;
                         if let Some(mut open) = stack.pop() {
-                            finalize_node(&mut open, &mut corpus);
+                            finalize_node(
+                                &mut open,
+                                &mut corpus,
+                                is_public_law,
+                                &ecfr_title_num,
+                                &mut unnumbered_seq,
+                            );
                         }
                     } else if let Some(top) = stack.last_mut() {
                         if tag == "HEAD" {
@@ -944,7 +995,13 @@ fn parse_xml_reader<R: std::io::BufRead>(
                             open.node.id.clone(),
                         ));
                     }
-                    finalize_node(&mut open, &mut corpus);
+                    finalize_node(
+                        &mut open,
+                        &mut corpus,
+                        is_public_law,
+                        &ecfr_title_num,
+                        &mut unnumbered_seq,
+                    );
                 }
             }
             Ok(Event::Eof) => break,
@@ -988,9 +1045,9 @@ fn handle_quoted_start(tag: &str, active_quoted: &mut Option<OpenQuotedSub>) {
         return;
     }
     if let Some(qs) = active_quoted.as_mut() {
-        if tag == "enum" && qs.num.is_empty() {
+        if (tag == "enum" || tag == "num") && qs.num.is_empty() {
             qs.in_enum = true;
-        } else if tag == "header" && qs.heading.is_empty() {
+        } else if (tag == "header" || tag == "heading") && qs.heading.is_empty() {
             qs.in_header = true;
         }
     }
@@ -1017,19 +1074,47 @@ fn resolve_pending_id(open: &mut OpenNode, bill_slug: &str) {
     );
 }
 
-fn finalize_node(open: &mut OpenNode, corpus: &mut StatutoryCorpus) {
+fn finalize_node(
+    open: &mut OpenNode,
+    corpus: &mut StatutoryCorpus,
+    is_public_law: bool,
+    ecfr_title_num: &str,
+    unnumbered_seq: &mut usize,
+) {
     open.node.text = normalize_ws(&open.node.text);
     open.node.continuation_text = normalize_ws(&open.node.continuation_text);
 
-    // Extract relative internal cross-references from continuation/body prose
-    // (e.g., `"subparagraph (A) or (B) of such sentence"`).
+    // Assign a distinct ID to unnumbered sections/provisions (e.g., appropriations headings)
+    // so they never collide with each other as false-positive `L004` duplicates.
+    if open.node.id.contains("__pending__") {
+        *unnumbered_seq += 1;
+        open.node.id = open
+            .node
+            .id
+            .replace("__pending__", &format!("__unnumbered_{unnumbered_seq}"));
+    }
+
+    // Extract relative internal cross-references from codified U.S. Code provisions
+    // (skipping amendment instructions inside bills/Public Laws targeting external Acts).
+    let is_amending_doc = corpus.schema == XmlSchemaKind::CongressBill || is_public_law;
     extract_relative_refs(
         &open.node.id,
         open.node.parent_id.as_deref(),
         open.node.kind,
         &open.node.text,
+        is_amending_doc,
         &mut open.node.cross_refs,
     );
+
+    // Extract intra-title `§ <part>.<section>` cross-references from eCFR regulatory prose.
+    if corpus.schema == XmlSchemaKind::Ecfr && !ecfr_title_num.is_empty() {
+        extract_ecfr_section_refs(
+            ecfr_title_num,
+            &open.node.id,
+            &open.node.text,
+            &mut open.node.cross_refs,
+        );
+    }
 
     let id = open.node.id.clone();
     if open.node.kind == SubdivisionKind::Section && !corpus.section_order.contains(&id) {
@@ -1037,11 +1122,13 @@ fn finalize_node(open: &mut OpenNode, corpus: &mut StatutoryCorpus) {
     }
     match corpus.provisions.entry(id) {
         std::collections::btree_map::Entry::Occupied(entry) => {
-            corpus.duplicate_ids.push((
-                open.node.parent_id.clone().unwrap_or_default(),
-                entry.key().clone(),
-                open.node.num.clone(),
-            ));
+            if !open.node.num.is_empty() {
+                corpus.duplicate_ids.push((
+                    open.node.parent_id.clone().unwrap_or_default(),
+                    entry.key().clone(),
+                    open.node.num.clone(),
+                ));
+            }
         }
         std::collections::btree_map::Entry::Vacant(slot) => {
             slot.insert(open.node.clone());
@@ -1057,6 +1144,7 @@ fn extract_relative_refs(
     parent_id: Option<&str>,
     node_kind: SubdivisionKind,
     text: &str,
+    is_amending_doc: bool,
     out: &mut Vec<CrossRef>,
 ) {
     let base_prefix = match node_kind {
@@ -1068,6 +1156,12 @@ fn extract_relative_refs(
         _ => return,
     };
     let lower = text.to_ascii_lowercase();
+    // In pending bills and Public Laws, clauses instructing amendments to an external Act
+    // (e.g. `"in subparagraph (A), by striking..."` or `"by redesignating subparagraph (B)..."`)
+    // refer to the target statute being amended, NOT children of the bill's own paragraph.
+    if is_amending_doc && is_external_amendment_clause(&lower) {
+        return;
+    }
     let patterns = [
         ("subparagraph (", SubdivisionKind::Subparagraph),
         ("subparagraphs (", SubdivisionKind::Subparagraph),
@@ -1079,14 +1173,14 @@ fn extract_relative_refs(
             let after = &text[idx + pat.len()..];
             if let Some(close) = after.find(')') {
                 let first_desig = after[..close].trim();
-                let trailing = after[close + 1..].trim_start().to_ascii_lowercase();
-                // Skip references explicitly qualified by another paragraph/subsection/section
-                // (e.g., `"subparagraph (A) of paragraph (2)"` or `"subparagraph (B) of section 416"`).
-                let qualified_elsewhere = trailing.starts_with("of paragraph")
-                    || trailing.starts_with("of subsection")
-                    || trailing.starts_with("of section")
-                    || trailing.starts_with("of clause")
-                    || trailing.starts_with("thereof");
+                let post_first = &after[close + 1..];
+                let list_tail = tail_after_desig_list(post_first);
+                // Skip references explicitly qualified by another paragraph/subsection/section/Act
+                // (e.g., `"subparagraph (A) of paragraph (2)"`, `"subparagraph (B) or (C) of paragraph (1)"`,
+                // or `"subparagraph (A) through (E) of paragraph (1)"`), while keeping local phrases
+                // like `"subparagraph (A) or (B) of such sentence"`.
+                let qualified_elsewhere =
+                    is_external_qualifier(post_first) || is_external_qualifier(list_tail);
                 if is_simple_desig(first_desig) && !qualified_elsewhere {
                     let target = format!("{base_prefix}/{first_desig}");
                     if target != node_id {
@@ -1098,16 +1192,15 @@ fn extract_relative_refs(
                         );
                     }
                     // Handle `"subparagraph (A) or (B)"` / `"subparagraphs (A) and (B)"`
-                    let tail = after[close + 1..].trim_start();
+                    let tail = post_first.trim_start();
                     for conj in ["or (", "and ("] {
                         if let Some(rest) = tail.strip_prefix(conj)
                             && let Some(c2) = rest.find(')')
                         {
                             let second_desig = rest[..c2].trim();
-                            let t2 = rest[c2 + 1..].trim_start().to_ascii_lowercase();
-                            let qual2 = t2.starts_with("of paragraph")
-                                || t2.starts_with("of subsection")
-                                || t2.starts_with("of section");
+                            let t2 = &rest[c2 + 1..];
+                            let qual2 = is_external_qualifier(t2)
+                                || is_external_qualifier(tail_after_desig_list(t2));
                             if is_simple_desig(second_desig) && !qual2 {
                                 let target2 = format!("{base_prefix}/{second_desig}");
                                 if target2 != node_id {
@@ -1129,6 +1222,196 @@ fn extract_relative_refs(
             search_start = idx + pat.len();
         }
     }
+}
+
+fn tail_after_desig_list(mut s: &str) -> &str {
+    loop {
+        let trimmed = s.trim_start_matches(|c: char| c.is_whitespace() || c == ',');
+        // Handle chained parenthetical subdivisions such as `(B)(i)` before conjunctions.
+        if let Some(in_paren) = trimmed.strip_prefix('(')
+            && let Some(close) = in_paren.find(')')
+            && is_simple_desig(in_paren[..close].trim())
+        {
+            s = &in_paren[close + 1..];
+            continue;
+        }
+        let lower = trimmed.to_ascii_lowercase();
+        let after_conj = if let Some(rest) = lower.strip_prefix("through") {
+            &trimmed[trimmed.len() - rest.len()..]
+        } else if let Some(rest) = lower.strip_prefix("and") {
+            &trimmed[trimmed.len() - rest.len()..]
+        } else if let Some(rest) = lower.strip_prefix("or") {
+            &trimmed[trimmed.len() - rest.len()..]
+        } else if let Some(rest) = lower.strip_prefix("to") {
+            &trimmed[trimmed.len() - rest.len()..]
+        } else {
+            return s;
+        };
+        let after_ws = after_conj.trim_start();
+        if let Some(in_paren) = after_ws.strip_prefix('(')
+            && let Some(close) = in_paren.find(')')
+            && is_simple_desig(in_paren[..close].trim())
+        {
+            s = &in_paren[close + 1..];
+            continue;
+        }
+        return s;
+    }
+}
+
+fn is_external_qualifier(s: &str) -> bool {
+    let trailing = s.trim_start().to_ascii_lowercase();
+    trailing.starts_with("of paragraph")
+        || trailing.starts_with("of subsection")
+        || trailing.starts_with("of section")
+        || trailing.starts_with("of clause")
+        || trailing.starts_with("of title")
+        || trailing.starts_with("of part")
+        || trailing.starts_with("of chapter")
+        || trailing.starts_with("of such section")
+        || trailing.starts_with("of such subsection")
+        || trailing.starts_with("of such paragraph")
+        || trailing.starts_with("of such clause")
+        || trailing.starts_with("of such title")
+        || trailing.starts_with("of such act")
+        || trailing.starts_with("of such program")
+        || trailing.starts_with("of this title")
+        || trailing.starts_with("of this act")
+        || trailing.starts_with("of the ")
+        || trailing.starts_with("thereof")
+}
+
+fn is_external_amendment_clause(lower: &str) -> bool {
+    lower.contains("by striking")
+        || lower.contains("by inserting")
+        || lower.contains("by adding")
+        || lower.contains("by redesignating")
+        || lower.contains("by transferring")
+        || lower.contains("by moving")
+        || lower.contains("by amending")
+        || lower.contains("by repealing")
+        || lower.contains("is amended")
+        || lower.contains("are amended")
+        || lower.contains("is repealed")
+        || lower.contains("in the matter preceding")
+        || lower.contains("in the matter following")
+        || lower.starts_with("in subparagraph (")
+        || lower.starts_with("in paragraph (")
+        || lower.starts_with("in subsection (")
+        || lower.starts_with("in clause (")
+}
+
+/// Extract intra-title CFR section citations (e.g., `"§ 541.600"`, `"§ 312.5(b)"`) from eCFR prose.
+///
+/// Skips citations explicitly prefixed by a different CFR title (e.g., `"40 CFR § 123.4"` when
+/// linting Title 29) and self-citations to `node_id`.
+fn extract_ecfr_section_refs(
+    ecfr_title_num: &str,
+    node_id: &str,
+    text: &str,
+    out: &mut Vec<CrossRef>,
+) {
+    let mut seen: BTreeSet<String> = out.iter().map(|r| r.target_id.clone()).collect();
+    let mut search_start = 0usize;
+    while let Some(rel) = text[search_start..].find('§') {
+        let idx = search_start + rel;
+        let after_sym = &text[idx + '§'.len_utf8()..];
+        // Skip double section sign `§§` first char so we handle single `§` cleanly at the second char
+        if after_sym.starts_with('§') {
+            search_start = idx + '§'.len_utf8();
+            continue;
+        }
+        // Check whether preceded in the current sentence/clause by `<other_title> CFR`, `U.S.C.`,
+        // or Treasury/IRS regulation qualifiers.
+        let before = text[..idx].trim_end();
+        let before_upper = before.to_ascii_uppercase();
+        if before_upper.ends_with("U.S.C.") || before_upper.ends_with("U.S.C") {
+            search_start = idx + '§'.len_utf8();
+            continue;
+        }
+        let clause_before = before.rsplit(['\n', ';']).next().unwrap_or(before);
+        let clause_before_tail = if clause_before.len() > 120 {
+            let mut start = clause_before.len() - 120;
+            while start < clause_before.len() && !clause_before.is_char_boundary(start) {
+                start += 1;
+            }
+            &clause_before[start..]
+        } else {
+            clause_before
+        };
+        if has_foreign_cfr_title(clause_before_tail, ecfr_title_num)
+            || clause_before_tail
+                .to_ascii_lowercase()
+                .contains("treasury regulation")
+        {
+            search_start = idx + '§'.len_utf8();
+            continue;
+        }
+        // Parse `<digits>.<alphanumeric-sec>` (must contain `.` to avoid statutory `§ 7` or `§ 13`)
+        let trimmed = after_sym.trim_start();
+        let token: String = trimmed
+            .chars()
+            .take_while(|c| c.is_ascii_alphanumeric() || *c == '.' || *c == '-')
+            .collect();
+        let clean_tok = token.trim_end_matches(['.', '-']);
+        let after_tok = &trimmed[token.len()..];
+        let clause_after = after_tok.split(['\n', ';']).next().unwrap_or(after_tok);
+        let clause_after_head = if clause_after.len() > 120 {
+            let mut end = 120;
+            while end > 0 && !clause_after.is_char_boundary(end) {
+                end -= 1;
+            }
+            &clause_after[..end]
+        } else {
+            clause_after
+        };
+        let after_lower = clause_after_head.to_ascii_lowercase();
+        let foreign_after = has_foreign_cfr_title(clause_after_head, ecfr_title_num)
+            || after_lower.contains("of the nepa regulations")
+            || after_lower.contains("of the federal claims collection standards");
+        if !foreign_after
+            && let Some((part, sec)) = clean_tok.split_once('.')
+            && !part.is_empty()
+            && part.chars().all(|c| c.is_ascii_digit())
+            && !sec.is_empty()
+            && sec.chars().next().is_some_and(|c| c.is_ascii_digit())
+            && !sec.contains('.')
+        {
+            let target_id = format!("/us/cfr/t{ecfr_title_num}/s{clean_tok}");
+            if target_id != node_id && seen.insert(target_id.clone()) {
+                out.push(CrossRef {
+                    raw_href: format!("§ {clean_tok}"),
+                    target_id,
+                    display_text: format!("§ {clean_tok}"),
+                    kind: CrossRefKind::ExplicitHref,
+                });
+            }
+        }
+        search_start = idx + '§'.len_utf8();
+    }
+}
+
+/// Return `true` when `snippet` explicitly names `<N> CFR` for a CFR title `N != ecfr_title_num`.
+fn has_foreign_cfr_title(snippet: &str, ecfr_title_num: &str) -> bool {
+    let upper = snippet.to_ascii_uppercase();
+    let mut start = 0usize;
+    while let Some(rel) = upper[start..].find("CFR") {
+        let pos = start + rel;
+        let pre = upper[..pos].trim_end();
+        let digits: String = pre
+            .chars()
+            .rev()
+            .take_while(char::is_ascii_digit)
+            .collect::<String>()
+            .chars()
+            .rev()
+            .collect();
+        if !digits.is_empty() && digits != ecfr_title_num {
+            return true;
+        }
+        start = pos + 3;
+    }
+    false
 }
 
 fn push_unique_rel_ref(
@@ -1159,6 +1442,8 @@ fn is_skip_meta_tag(tag: &str) -> bool {
         tag,
         "notes"
             | "note"
+            | "NOTE"
+            | "FTNT"
             | "sourceCredit"
             | "toc"
             | "editorialNote"

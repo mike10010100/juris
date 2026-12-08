@@ -22,6 +22,7 @@ jobs:
         uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy, rustfmt, llvm-tools-preview
+          targets: wasm32-unknown-unknown
 
       - name: Enable Rust Cache
         uses: Swatinem/rust-cache@v2
@@ -67,6 +68,9 @@ jobs:
 
       - name: Run Documentation Tests
         run: cargo test --doc --all-features
+
+      - name: Verify WebAssembly Build (juris-wasm)
+        run: cargo build --release --target wasm32-unknown-unknown -p juris-wasm
 
       - name: Run Showcase Verification (Z3 + Lean 4.36 Kernel) & In-File Legal Tests
         run: |

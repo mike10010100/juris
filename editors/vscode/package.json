@@ -1,0 +1,88 @@
+{
+  "name": "juris-lang",
+  "displayName": "Juris Legal Language",
+  "description": "Syntax highlighting (TextMate) and Language Server Protocol support for Juris (.law and Literate Markdown .law.md)",
+  "version": "1.1.0",
+  "publisher": "juris-lang",
+  "license": "MIT OR Apache-2.0",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/mike10010100/juris"
+  },
+  "engines": {
+    "vscode": "^1.85.0"
+  },
+  "categories": [
+    "Programming Languages",
+    "Linters",
+    "Formatters"
+  ],
+  "keywords": [
+    "juris",
+    "legal",
+    "law",
+    "formal-verification",
+    "lsp"
+  ],
+  "activationEvents": [
+    "onLanguage:juris",
+    "onLanguage:markdown"
+  ],
+  "main": "./extension.js",
+  "contributes": {
+    "languages": [
+      {
+        "id": "juris",
+        "aliases": [
+          "Juris",
+          "juris"
+        ],
+        "extensions": [
+          ".law"
+        ],
+        "configuration": "./language-configuration.json"
+      }
+    ],
+    "grammars": [
+      {
+        "language": "juris",
+        "scopeName": "source.juris",
+        "path": "./syntaxes/juris.tmLanguage.json"
+      },
+      {
+        "scopeName": "markdown.juris.codeblock",
+        "path": "./syntaxes/juris-markdown.tmLanguage.json",
+        "injectTo": [
+          "text.html.markdown"
+        ],
+        "embeddedLanguages": {
+          "meta.embedded.block.juris": "juris"
+        }
+      }
+    ],
+    "commands": [
+      {
+        "command": "juris.restartServer",
+        "title": "Juris: Restart Language Server"
+      }
+    ],
+    "configuration": {
+      "title": "Juris",
+      "properties": {
+        "juris.serverPath": {
+          "type": "string",
+          "default": "juris",
+          "description": "Path to the `juris` CLI executable (launched as `<serverPath> lsp`)."
+        },
+        "juris.enableLsp": {
+          "type": "boolean",
+          "default": true,
+          "description": "Enable the Juris Language Server Protocol client for diagnostics, hover, go-to-definition, completion, and formatting."
+        }
+      }
+    }
+  },
+  "dependencies": {
+    "vscode-languageclient": "^9.0.1"
+  }
+}

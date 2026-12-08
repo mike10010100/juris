@@ -1,0 +1,919 @@
+#![forbid(unsafe_code)]
+#![deny(
+    clippy::all,
+    clippy::pedantic,
+    clippy::nursery,
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::todo,
+    clippy::unimplemented,
+    missing_docs,
+    rust_2018_idioms
+)]
+#![allow(
+    clippy::missing_errors_doc,
+    clippy::too_many_lines,
+    clippy::must_use_candidate
+)]
+
+//! # `juris-wasm`: Zero-Install WebAssembly Bindings for `juris`
+//!
+//! Exposes a deterministic, JSON-in / JSON-out browser API for the pure-Rust `juris` toolchain:
+//! - Recovering syntax, type, evidentiary, authority, and precedent checking (`check_source`)
+//! - Canonical comment- and Markdown-preserving formatting (`format_source`)
+//! - `cargo-geiger`-style Legal Soundness Auditing (`audit_source`)
+//! - Kleene 3-valued partial-fact, bitemporal, and forum-aware evaluation (`eval_source`)
+//! - In-file `test "..."` execution (`run_tests_source`)
+//! - Event-driven deontic contract timeline simulation (`simulate_deontic_source`)
+//! - Statute and case-law precedent graph rendering (`graph_source`)
+//! - Zero-`sorry` Lean 4.36 formalization export (`export_lean4_source`)
+//! - Streaming federal XML (USLM, Congress Bill DTD, eCFR) structural linting (`lint_xml_source`)
+//!
+//! ## Example
+//!
+//! ```rust
+//! let json = juris_wasm::check_source(
+//!     "pure rule eligible(age: Int) -> Bool { age >= 18 }",
+//!     "example.law",
+//! );
+//! let val: serde_json::Value = serde_json::from_str(&json).expect("valid json");
+//! assert_eq!(val["ok"], true);
+//! ```
+
+use juris_core::date::{default_today, parse_iso_date};
+use juris_core::decimal::ExactDecimal;
+use juris_core::{
+    AuditReport, CheckedProgram, LintReport, StatuteGraph, audit_program, check_program,
+    lint_checked_program, lint_corpus, parse_xml_str,
+};
+use juris_eval::{
+    DeonticSimulationResult, EvalOptions, EvalOutput, TestReport, TimelineEvent, Value,
+    eval_rule_from_json, run_tests, simulate_deontic,
+};
+use juris_lean::export_lean4;
+use juris_syntax::parse_source_recovering;
+use serde::Serialize;
+use std::collections::BTreeMap;
+use wasm_bindgen::prelude::wasm_bindgen;
+
+/// Diagnostic item returned in JSON check responses.
+#[derive(Debug, Clone, Serialize)]
+pub struct WasmDiagnostic {
+    /// Machine-readable diagnostic code (`E0001`, `E0109`, `E0302`, `E0701`, etc.).
+    pub code: String,
+    /// Severity level (`"error"` or `"warning"`).
+    pub severity: String,
+    /// Human-readable diagnostic message.
+    pub message: String,
+    /// Source filename.
+    pub file: String,
+    /// 1-based line number.
+    pub line: usize,
+    /// 1-based column number.
+    pub col: usize,
+    /// Related source locations for cross-declaration or cross-file diagnostics.
+    pub related: Vec<WasmRelatedSpan>,
+}
+
+/// Secondary source location attached to a [`WasmDiagnostic`].
+#[derive(Debug, Clone, Serialize)]
+pub struct WasmRelatedSpan {
+    /// Human-readable label for the related location.
+    pub label: String,
+    /// Source filename.
+    pub file: String,
+    /// 1-based line number.
+    pub line: usize,
+    /// 1-based column number.
+    pub col: usize,
+}
+
+/// High-level declaration counts for a successfully checked program.
+#[derive(Debug, Clone, Serialize)]
+pub struct WasmProgramSummary {
+    /// Names of checked rules.
+    pub rules: Vec<String>,
+    /// Names of checked judicial holdings.
+    pub holdings: Vec<String>,
+    /// Names of checked deontic contracts/statutes.
+    pub deontics: Vec<String>,
+    /// Number of `verify` universal invariant blocks.
+    pub verify_count: usize,
+    /// Number of `optimize` blocks.
+    pub optimize_count: usize,
+    /// Number of in-file `test` blocks.
+    pub test_count: usize,
+    /// Number of `struct` declarations.
+    pub struct_count: usize,
+    /// Number of `enum` declarations.
+    pub enum_count: usize,
+}
+
+#[derive(Debug, Serialize)]
+struct CheckResponse {
+    ok: bool,
+    diagnostics: Vec<WasmDiagnostic>,
+    lint: Option<LintReport>,
+    summary: Option<WasmProgramSummary>,
+}
+
+#[derive(Debug, Serialize)]
+struct FormatResponse {
+    ok: bool,
+    formatted: Option<String>,
+    error: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+struct AuditResponse {
+    ok: bool,
+    report: Option<AuditReport>,
+    text: Option<String>,
+    error: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+struct EvalResponse {
+    ok: bool,
+    output: Option<EvalOutput>,
+    rendered_value: Option<String>,
+    rendered_trace: Option<String>,
+    error: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+struct TestsResponse {
+    ok: bool,
+    passed: usize,
+    failed: usize,
+    results: Vec<TestReport>,
+    error: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+struct SimulateResponse {
+    ok: bool,
+    result: Option<DeonticSimulationResult>,
+    text: Option<String>,
+    error: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+struct GraphResponse {
+    ok: bool,
+    format: String,
+    content: Option<String>,
+    graph: Option<StatuteGraph>,
+    error: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+struct LeanResponse {
+    ok: bool,
+    lean4: Option<String>,
+    error: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+struct XmlLintResponse {
+    ok: bool,
+    schema: Option<String>,
+    report: Option<LintReport>,
+    text: Option<String>,
+    lean4_certificate: Option<String>,
+    error: Option<String>,
+}
+
+/// Return the compiled `juris-wasm` crate version string.
+#[wasm_bindgen]
+pub fn juris_version() -> String {
+    env!("CARGO_PKG_VERSION").to_string()
+}
+
+/// Parse (with top-level error recovery), type/effect/authority/precedent-check, and lint
+/// a single `.law` or `.law.md` source string, returning JSON.
+#[wasm_bindgen]
+pub fn check_source(source: &str, filename: &str) -> String {
+    let fname = normalize_filename(filename, "playground.law");
+    let recovered = parse_source_recovering(source, fname);
+    let mut diagnostics: Vec<WasmDiagnostic> = recovered
+        .errors
+        .into_iter()
+        .map(|err| {
+            let sp = err.span().clone();
+            WasmDiagnostic {
+                code: "E0001".to_string(),
+                severity: "error".to_string(),
+                message: err.to_string(),
+                file: sp.file,
+                line: sp.line,
+                col: sp.col,
+                related: Vec::new(),
+            }
+        })
+        .collect();
+
+    if !diagnostics.is_empty() {
+        return to_json(&CheckResponse {
+            ok: false,
+            diagnostics,
+            lint: None,
+            summary: None,
+        });
+    }
+
+    match check_program(&recovered.program) {
+        Ok(checked) => {
+            let lint = lint_checked_program(&checked);
+            let summary = summarize_program(&checked);
+            to_json(&CheckResponse {
+                ok: true,
+                diagnostics,
+                lint: Some(lint),
+                summary: Some(summary),
+            })
+        }
+        Err(errs) => {
+            for e in errs {
+                diagnostics.push(WasmDiagnostic {
+                    code: e.code,
+                    severity: "error".to_string(),
+                    message: e.message,
+                    file: e.span.file,
+                    line: e.span.line,
+                    col: e.span.col,
+                    related: e
+                        .related
+                        .into_iter()
+                        .map(|r| WasmRelatedSpan {
+                            label: r.label,
+                            file: r.span.file,
+                            line: r.span.line,
+                            col: r.span.col,
+                        })
+                        .collect(),
+                });
+            }
+            to_json(&CheckResponse {
+                ok: false,
+                diagnostics,
+                lint: None,
+                summary: None,
+            })
+        }
+    }
+}
+
+/// Canonically format a `.law` or `.law.md` source string while preserving comments and Markdown prose.
+#[wasm_bindgen]
+pub fn format_source(source: &str, filename: &str) -> String {
+    let fname = normalize_filename(filename, "playground.law");
+    match juris_syntax::format_source(source, fname) {
+        Ok(formatted) => to_json(&FormatResponse {
+            ok: true,
+            formatted: Some(formatted),
+            error: None,
+        }),
+        Err(err) => to_json(&FormatResponse {
+            ok: false,
+            formatted: None,
+            error: Some(err.to_string()),
+        }),
+    }
+}
+
+/// Run the `cargo-geiger`-style Legal Soundness Audit on a `.law` or `.law.md` source string.
+#[wasm_bindgen]
+pub fn audit_source(source: &str, filename: &str) -> String {
+    match check_single_source(source, filename) {
+        Ok(checked) => {
+            let report = audit_program(&checked);
+            let text = report.render_pretty();
+            to_json(&AuditResponse {
+                ok: true,
+                report: Some(report),
+                text: Some(text),
+                error: None,
+            })
+        }
+        Err(err) => to_json(&AuditResponse {
+            ok: false,
+            report: None,
+            text: None,
+            error: Some(err),
+        }),
+    }
+}
+
+/// Evaluate a rule with Kleene 3-valued partial-fact support, optional bitemporal `as_of` date
+/// (`YYYY-MM-DD`, or empty for default `2026-01-01`), and optional forum `court` (e.g. `"CA2"`).
+#[wasm_bindgen]
+pub fn eval_source(
+    source: &str,
+    filename: &str,
+    rule_name: &str,
+    inputs_json: &str,
+    as_of: &str,
+    court: &str,
+) -> String {
+    let checked = match check_single_source(source, filename) {
+        Ok(c) => c,
+        Err(err) => {
+            return to_json(&EvalResponse {
+                ok: false,
+                output: None,
+                rendered_value: None,
+                rendered_trace: None,
+                error: Some(err),
+            });
+        }
+    };
+
+    let parsed_inputs: serde_json::Value = if inputs_json.trim().is_empty() {
+        serde_json::Value::Object(serde_json::Map::new())
+    } else {
+        match serde_json::from_str(inputs_json) {
+            Ok(v) => v,
+            Err(err) => {
+                return to_json(&EvalResponse {
+                    ok: false,
+                    output: None,
+                    rendered_value: None,
+                    rendered_trace: None,
+                    error: Some(format!("invalid inputs JSON: {err}")),
+                });
+            }
+        }
+    };
+
+    let Some(obj) = parsed_inputs.as_object() else {
+        return to_json(&EvalResponse {
+            ok: false,
+            output: None,
+            rendered_value: None,
+            rendered_trace: None,
+            error: Some("inputs must be a JSON object mapping parameter names to values".into()),
+        });
+    };
+
+    let mut options = EvalOptions::default();
+    if !as_of.trim().is_empty() {
+        match parse_iso_date(as_of) {
+            Ok(d) => {
+                options.event_date = d;
+                options.as_of = d;
+            }
+            Err(err) => {
+                return to_json(&EvalResponse {
+                    ok: false,
+                    output: None,
+                    rendered_value: None,
+                    rendered_trace: None,
+                    error: Some(err),
+                });
+            }
+        }
+    }
+    if !court.trim().is_empty() {
+        options.court = Some(court.trim().to_string());
+    }
+
+    let target_rule = if rule_name.trim().is_empty() {
+        checked
+            .rules
+            .first()
+            .map_or_else(String::new, |r| r.name.clone())
+    } else {
+        rule_name.trim().to_string()
+    };
+
+    match eval_rule_from_json(&checked, &target_rule, obj, options) {
+        Ok(output) => {
+            let rendered_value = output.result.to_string();
+            let rendered_trace = output.trace.render_pretty();
+            to_json(&EvalResponse {
+                ok: true,
+                output: Some(output),
+                rendered_value: Some(rendered_value),
+                rendered_trace: Some(rendered_trace),
+                error: None,
+            })
+        }
+        Err(err) => to_json(&EvalResponse {
+            ok: false,
+            output: None,
+            rendered_value: None,
+            rendered_trace: None,
+            error: Some(err.to_string()),
+        }),
+    }
+}
+
+/// Execute all in-file `test "..." { ... }` blocks and return structured JSON results.
+#[wasm_bindgen]
+pub fn run_tests_source(source: &str, filename: &str) -> String {
+    match check_single_source(source, filename) {
+        Ok(checked) => {
+            let results = run_tests(&checked);
+            let passed = results.iter().filter(|r| r.passed).count();
+            let failed = results.len().saturating_sub(passed);
+            to_json(&TestsResponse {
+                ok: failed == 0,
+                passed,
+                failed,
+                results,
+                error: None,
+            })
+        }
+        Err(err) => to_json(&TestsResponse {
+            ok: false,
+            passed: 0,
+            failed: 0,
+            results: Vec::new(),
+            error: Some(err),
+        }),
+    }
+}
+
+/// Simulate an event-driven `deontic` contract over JSON parameters, dated timeline events,
+/// and an ISO horizon date (`YYYY-MM-DD`).
+#[wasm_bindgen]
+pub fn simulate_deontic_source(
+    source: &str,
+    filename: &str,
+    contract_name: &str,
+    params_json: &str,
+    events_json: &str,
+    horizon: &str,
+) -> String {
+    let checked = match check_single_source(source, filename) {
+        Ok(c) => c,
+        Err(err) => {
+            return to_json(&SimulateResponse {
+                ok: false,
+                result: None,
+                text: None,
+                error: Some(err),
+            });
+        }
+    };
+
+    let horizon_date = if horizon.trim().is_empty() {
+        default_today()
+    } else {
+        match parse_iso_date(horizon) {
+            Ok(d) => d,
+            Err(err) => {
+                return to_json(&SimulateResponse {
+                    ok: false,
+                    result: None,
+                    text: None,
+                    error: Some(err),
+                });
+            }
+        }
+    };
+
+    let target_contract = if contract_name.trim().is_empty() {
+        checked
+            .deontics
+            .last()
+            .map_or_else(String::new, |d| d.name.clone())
+    } else {
+        contract_name.trim().to_string()
+    };
+
+    let params_val: serde_json::Value = if params_json.trim().is_empty() {
+        serde_json::Value::Object(serde_json::Map::new())
+    } else {
+        match serde_json::from_str(params_json) {
+            Ok(v) => v,
+            Err(err) => {
+                return to_json(&SimulateResponse {
+                    ok: false,
+                    result: None,
+                    text: None,
+                    error: Some(format!("invalid params JSON: {err}")),
+                });
+            }
+        }
+    };
+
+    let Some(params_obj) = params_val.as_object() else {
+        return to_json(&SimulateResponse {
+            ok: false,
+            result: None,
+            text: None,
+            error: Some("params must be a JSON object".into()),
+        });
+    };
+
+    let mut param_map = BTreeMap::new();
+    if let Some(d) = checked.find_deontic(&target_contract) {
+        for (pname, pty) in &d.param_types {
+            if let Some(jv) = params_obj.get(pname) {
+                match Value::from_json_with_program(&checked, jv, pty, pname) {
+                    Ok(v) => {
+                        param_map.insert(pname.clone(), v);
+                    }
+                    Err(err) => {
+                        return to_json(&SimulateResponse {
+                            ok: false,
+                            result: None,
+                            text: None,
+                            error: Some(err),
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    let events_val: serde_json::Value = if events_json.trim().is_empty() {
+        serde_json::Value::Array(Vec::new())
+    } else {
+        match serde_json::from_str(events_json) {
+            Ok(v) => v,
+            Err(err) => {
+                return to_json(&SimulateResponse {
+                    ok: false,
+                    result: None,
+                    text: None,
+                    error: Some(format!("invalid events JSON: {err}")),
+                });
+            }
+        }
+    };
+
+    let Some(raw_events) = events_val.as_array() else {
+        return to_json(&SimulateResponse {
+            ok: false,
+            result: None,
+            text: None,
+            error: Some("events must be a JSON array".into()),
+        });
+    };
+
+    let mut timeline = Vec::with_capacity(raw_events.len());
+    for ev in raw_events {
+        let Some(d_s) = ev.get("date").and_then(serde_json::Value::as_str) else {
+            return to_json(&SimulateResponse {
+                ok: false,
+                result: None,
+                text: None,
+                error: Some("timeline event missing `date` string".into()),
+            });
+        };
+        let Some(action) = ev.get("action").and_then(serde_json::Value::as_str) else {
+            return to_json(&SimulateResponse {
+                ok: false,
+                result: None,
+                text: None,
+                error: Some("timeline event missing `action` string".into()),
+            });
+        };
+        let date = match parse_iso_date(d_s) {
+            Ok(d) => d,
+            Err(err) => {
+                return to_json(&SimulateResponse {
+                    ok: false,
+                    result: None,
+                    text: None,
+                    error: Some(err),
+                });
+            }
+        };
+        let actor = ev
+            .get("actor")
+            .and_then(serde_json::Value::as_str)
+            .map(ToString::to_string);
+        let amount = if let Some(a) = ev.get("amount") {
+            if let Some(s) = a.as_str() {
+                match ExactDecimal::parse(&s.trim().replace(['$', ','], "")) {
+                    Ok(dec) => Some(dec),
+                    Err(err) => {
+                        return to_json(&SimulateResponse {
+                            ok: false,
+                            result: None,
+                            text: None,
+                            error: Some(err),
+                        });
+                    }
+                }
+            } else if let Some(n) = a.as_f64() {
+                match ExactDecimal::parse(&format!("{n:.6}")) {
+                    Ok(dec) => Some(dec),
+                    Err(err) => {
+                        return to_json(&SimulateResponse {
+                            ok: false,
+                            result: None,
+                            text: None,
+                            error: Some(err),
+                        });
+                    }
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        timeline.push(TimelineEvent {
+            date,
+            actor,
+            action: action.to_string(),
+            amount,
+        });
+    }
+
+    let opts = EvalOptions {
+        event_date: horizon_date,
+        as_of: default_today().max(horizon_date),
+        ..Default::default()
+    };
+
+    match simulate_deontic(
+        &checked,
+        &target_contract,
+        param_map,
+        timeline,
+        horizon_date,
+        &opts,
+    ) {
+        Ok(res) => {
+            let text = res.render_pretty();
+            to_json(&SimulateResponse {
+                ok: true,
+                result: Some(res),
+                text: Some(text),
+                error: None,
+            })
+        }
+        Err(err) => to_json(&SimulateResponse {
+            ok: false,
+            result: None,
+            text: None,
+            error: Some(err.to_string()),
+        }),
+    }
+}
+
+/// Render the statutory & precedent graph in `"text"`, `"mermaid"`, or `"dot"` format.
+#[wasm_bindgen]
+pub fn graph_source(source: &str, filename: &str, format: &str) -> String {
+    let fmt = match format.trim().to_ascii_lowercase().as_str() {
+        "mermaid" => "mermaid",
+        "dot" => "dot",
+        _ => "text",
+    };
+    match check_single_source(source, filename) {
+        Ok(checked) => {
+            let graph = StatuteGraph::from_program(&checked);
+            let content = match fmt {
+                "mermaid" => graph.render_mermaid(),
+                "dot" => graph.render_dot(),
+                _ => graph.render_pretty(),
+            };
+            to_json(&GraphResponse {
+                ok: true,
+                format: fmt.to_string(),
+                content: Some(content),
+                graph: Some(graph),
+                error: None,
+            })
+        }
+        Err(err) => to_json(&GraphResponse {
+            ok: false,
+            format: fmt.to_string(),
+            content: None,
+            graph: None,
+            error: Some(err),
+        }),
+    }
+}
+
+/// Export a `.law` or `.law.md` source string to self-contained, zero-`sorry` Lean 4.36 code.
+#[wasm_bindgen]
+pub fn export_lean4_source(source: &str, filename: &str) -> String {
+    match check_single_source(source, filename) {
+        Ok(checked) => {
+            let lean4 = export_lean4(&checked);
+            to_json(&LeanResponse {
+                ok: true,
+                lean4: Some(lean4),
+                error: None,
+            })
+        }
+        Err(err) => to_json(&LeanResponse {
+            ok: false,
+            lean4: None,
+            error: Some(err),
+        }),
+    }
+}
+
+/// Ingest and structurally lint official legislative XML (USLM, Congress Bill DTD, or eCFR)
+/// directly in the browser, returning JSON findings, human-readable text, and a Lean 4 certificate.
+#[wasm_bindgen]
+pub fn lint_xml_source(xml: &str, filename: &str) -> String {
+    let fname = normalize_filename(filename, "statute.xml");
+    match parse_xml_str(xml, fname, &[]) {
+        Ok(corpus) => {
+            let schema = corpus.schema.to_string();
+            let report = lint_corpus(&corpus);
+            let text = report.render_text();
+            let cert = report.to_lean4_certificate("PlaygroundXmlLint");
+            to_json(&XmlLintResponse {
+                ok: true,
+                schema: Some(schema),
+                report: Some(report),
+                text: Some(text),
+                lean4_certificate: Some(cert),
+                error: None,
+            })
+        }
+        Err(err) => to_json(&XmlLintResponse {
+            ok: false,
+            schema: None,
+            report: None,
+            text: None,
+            lean4_certificate: None,
+            error: Some(err.to_string()),
+        }),
+    }
+}
+
+fn normalize_filename<'a>(filename: &'a str, fallback: &'a str) -> &'a str {
+    let trimmed = filename.trim();
+    if trimmed.is_empty() {
+        fallback
+    } else {
+        trimmed
+    }
+}
+
+fn check_single_source(source: &str, filename: &str) -> Result<CheckedProgram, String> {
+    let fname = normalize_filename(filename, "playground.law");
+    let recovered = parse_source_recovering(source, fname);
+    if !recovered.errors.is_empty() {
+        let msgs: Vec<String> = recovered
+            .errors
+            .into_iter()
+            .map(|e| format!("{}:{}: {}", e.span().line, e.span().col, e))
+            .collect();
+        return Err(msgs.join("\n"));
+    }
+    check_program(&recovered.program).map_err(|errs| {
+        errs.into_iter()
+            .map(|e| format!("[{}] {}:{}: {}", e.code, e.span.line, e.span.col, e.message))
+            .collect::<Vec<_>>()
+            .join("\n")
+    })
+}
+
+fn summarize_program(checked: &CheckedProgram) -> WasmProgramSummary {
+    WasmProgramSummary {
+        rules: checked.rules.iter().map(|r| r.name.clone()).collect(),
+        holdings: checked.holdings.iter().map(|h| h.name.clone()).collect(),
+        deontics: checked.deontics.iter().map(|d| d.name.clone()).collect(),
+        verify_count: checked.verifies.len(),
+        optimize_count: checked.optimizes.len(),
+        test_count: checked.tests.len(),
+        struct_count: checked.structs.len(),
+        enum_count: checked.enums.len(),
+    }
+}
+
+fn to_json<T: Serialize>(value: &T) -> String {
+    serde_json::to_string_pretty(value)
+        .unwrap_or_else(|e| format!(r#"{{"ok":false,"error":"serialization error: {e}"}}"#))
+}
+
+#[cfg(test)]
+#[allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::needless_raw_string_hashes,
+    missing_docs
+)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wasm_api_roundtrips_check_eval_audit_format_tests_graph_lean_and_xml() {
+        let src = r#"
+authority Statute(Federal);
+domain Tax;
+
+pure rule credit(income: Money<USD>, qualified: Bool) -> Money<USD> {
+    if !qualified {
+        $0.00
+    } else if income <= $50_000.00 {
+        $1_000.00
+    } else {
+        $0.00
+    }
+}
+
+test "qualified low income receives credit" {
+    assert_eq(credit($30_000.00, true), $1_000.00);
+}
+"#;
+        let chk: serde_json::Value = serde_json::from_str(&check_source(src, "tax.law")).unwrap();
+        assert_eq!(chk["ok"], true);
+        assert_eq!(chk["summary"]["rules"][0], "credit");
+
+        // Kleene 3-valued partial-fact evaluation (income unknown, qualified = false -> $0.00!)
+        let ev: serde_json::Value = serde_json::from_str(&eval_source(
+            src,
+            "tax.law",
+            "credit",
+            r#"{"qualified": false}"#,
+            "2026-01-01",
+            "",
+        ))
+        .unwrap();
+        assert_eq!(ev["ok"], true, "{ev}");
+        assert_eq!(ev["rendered_value"], "$0.00");
+
+        let tests: serde_json::Value =
+            serde_json::from_str(&run_tests_source(src, "tax.law")).unwrap();
+        assert_eq!(tests["ok"], true);
+        assert_eq!(tests["passed"], 1);
+
+        let audit: serde_json::Value = serde_json::from_str(&audit_source(src, "tax.law")).unwrap();
+        assert_eq!(audit["ok"], true);
+        assert_eq!(audit["report"]["pure_rules"], 1);
+
+        let fmt: serde_json::Value = serde_json::from_str(&format_source(src, "tax.law")).unwrap();
+        assert_eq!(fmt["ok"], true);
+        assert!(
+            fmt["formatted"]
+                .as_str()
+                .unwrap()
+                .contains("pure rule credit")
+        );
+
+        let graph: serde_json::Value =
+            serde_json::from_str(&graph_source(src, "tax.law", "mermaid")).unwrap();
+        assert_eq!(graph["ok"], true);
+        assert!(graph["content"].as_str().unwrap().contains("flowchart TD"));
+
+        let lean: serde_json::Value =
+            serde_json::from_str(&export_lean4_source(src, "tax.law")).unwrap();
+        assert_eq!(lean["ok"], true);
+        assert!(lean["lean4"].as_str().unwrap().contains("def credit"));
+
+        // XML lint
+        let xml = r#"<pLaw xmlns="http://schemas.gpo.gov/xml/uslm"><main>
+          <section identifier="/us/pl/119/21/s100010"><num value="100010">SEC. 100010.</num>
+            <subsection identifier="/us/pl/119/21/s100010/c"><num value="c">(c)</num>
+              <paragraph identifier="/us/pl/119/21/s100010/c/2"><num value="2">(2)</num>
+                <content>amounts not credited pursuant to subparagraph (A) shall be deposited.</content>
+              </paragraph>
+            </subsection>
+          </section>
+        </main></pLaw>"#;
+        let xlint: serde_json::Value =
+            serde_json::from_str(&lint_xml_source(xml, "PLAW-119publ21.xml")).unwrap();
+        assert_eq!(xlint["ok"], true);
+        assert_eq!(xlint["report"]["findings"].as_array().unwrap().len(), 1);
+        assert_eq!(xlint["report"]["findings"][0]["code"], "L001");
+    }
+
+    #[test]
+    fn wasm_api_simulates_deontic_timeline() {
+        let src = r#"
+authority Contract;
+party Landlord, Tenant;
+
+deontic lease(tenant: Party, landlord: Party, rent: Money<USD>)
+  effective 2026-01-01..
+  enacted 2025-12-01
+{
+    obligation pay_rent:
+        bearer tenant
+        beneficiary landlord
+        must Pay(rent) within 5.days of MonthStart
+        on_breach => remedy LateFee($75.00)
+}
+"#;
+        let sim: serde_json::Value = serde_json::from_str(&simulate_deontic_source(
+            src,
+            "lease.law",
+            "lease",
+            r#"{"tenant": "Tenant", "landlord": "Landlord", "rent": "$2000.00"}"#,
+            r#"[{"date": "2026-02-01", "action": "MonthStart"}]"#,
+            "2026-02-10",
+        ))
+        .unwrap();
+        assert_eq!(sim["ok"], true, "{sim}");
+        assert!(
+            sim["text"].as_str().unwrap().contains("LateFee"),
+            "expected LateFee breach remedy, got: {}",
+            sim["text"]
+        );
+    }
+}

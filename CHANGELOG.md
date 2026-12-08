@@ -4,6 +4,22 @@ All notable changes to `juris` are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and `juris` adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html) starting at `1.0.0`.
 
+## [1.1.0] - 2026-12-08
+
+### Added
+- **VS Code Extension (`editors/vscode/`)**: TextMate syntax highlighting for `.law` (`source.juris`) and embedded ` ```juris ` / ` ```law ` code fences in Literate Markdown (`.law.md`), bracket/comment language configuration, and a stdio LSP client wired to `juris lsp`.
+- **WebAssembly Crate (`crates/juris-wasm`) & Zero-Install Browser Playground (`playground/`)**: `#![forbid(unsafe_code)]` WASM bindings compiling `juris-syntax`, `juris-core`, `juris-eval`, and `juris-lean` to `wasm32-unknown-unknown`, paired with a self-contained static playground (live check/lint, canonical formatting, Kleene 3-valued partial-fact evaluation, in-file tests, deontic timeline simulation, audit reports, statute/precedent graphs, Lean 4.36 export, and live federal XML linting) plus a GitHub Pages workflow (`.github/workflows/pages.yml`).
+- **Real-World Federal XML Audit Report** ([docs/REAL_CORPORA_AUDIT.md](docs/REAL_CORPORA_AUDIT.md)): documents throughput benchmarks and primary-source-verified real defects uncovered across 32 unmodified GovInfo federal XML files (54+ MB spanning USLM 2.0 Public Laws, multi-volume eCFR Titles 16 & 29, and 25 119th Congress House bills).
+
+### Fixed
+- **GovInfo Bulk USLM 2.0 & Multi-Volume eCFR Ingestion (`crates/juris-core/src/xml_ingest.rs`)**:
+  - Recognized USLM 2.0 `<pLaw>` root elements and `<quotedContent>` insertions, plus GovInfo Bulk eCFR `<DLPSTEXTCLASS>` / `<IDNO TYPE="title">` headers and multi-volume `<DIV1 N="1" NODE="29:1">` title prefixes (eliminating cross-volume title-number overwrites).
+  - Extracted intra-title `§ <part>.<sec>` eCFR regulatory cross-references while skipping `<NOTE>`/`<FTNT>` editorial blocks and foreign-title CFR/NEPA/Treasury references.
+  - Assigned distinct `__unnumbered_N` IDs to unnumbered appropriations sections and skipped un-identified root-level USLM note/appendix sections, eliminating false `L004` duplicates.
+  - Filtered external amendment-instruction clauses (`by striking`, `by transferring`, `by moving`, etc.) and conjunction/range qualifiers (`subparagraph (A) through (E) of paragraph (1)`, `subparagraphs (B)(i) and (B)(ii) of such program`) from relative internal reference checks while preserving local `"of such sentence"` references.
+- **Drafting Typo Linter Precision (`L008`, `crates/juris-core/src/lint.rs`)**: detects both missing-space (`section 24(c)of the`) and missing-`of` Act/Code citations (`section 455 the Higher Education Act`, `section 8 the Act`) while eliminating false positives on valid English clauses (`after section 223 the following`, `Under section 6(b)(5) the Commission`).
+- **Single-Runner macOS Release Packaging (`.github/workflows/release.yml`)**: builds both `aarch64-apple-darwin` and `x86_64-apple-darwin` release archives inside a single `macos-latest` job to avoid hosted macOS arm64 concurrency queue timeouts.
+
 ## [1.0.0] - 2026-12-08
 
 ### Added

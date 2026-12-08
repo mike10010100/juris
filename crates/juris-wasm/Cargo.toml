@@ -1,0 +1,18 @@
+[package]
+name = "juris-wasm"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "WebAssembly bindings for running the juris legal language compiler, Kleene evaluator, deontic simulator, XML linter, and Lean 4 exporter in the browser."
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+juris-syntax.workspace = true
+juris-core.workspace = true
+juris-eval.workspace = true
+juris-lean.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+wasm-bindgen.workspace = true

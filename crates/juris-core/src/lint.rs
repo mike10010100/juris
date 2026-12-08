@@ -1535,13 +1535,25 @@ fn paren_cite_to_path_suffix(tok: &str) -> String {
 }
 
 fn check_drafting_typos(site: &str, text: &str, findings: &mut Vec<LintFinding>) {
-    // Detect `"Section <digits> the <Act>"` (missing `"of"`), e.g., `"Section 226 the Social Security Act"`
+    // 1. Detect missing word `of` before an Act/Code title (e.g., `"Section 226 the Social Security Act"`,
+    //    `"section 8 the Act"`), while avoiding valid prose (`"after section 223 the following"`,
+    //    `"section 6.” The employee"`, `"Under section 6(b)(5) the Commission"`).
+    // 2. Detect missing space before `of` (e.g., `"section 24(c)of the"` in 16 CFR).
     let words: Vec<&str> = text.split_whitespace().collect();
-    for win in words.windows(3) {
-        if win[0].eq_ignore_ascii_case("section")
-            && win[1].chars().next().is_some_and(|c| c.is_ascii_digit())
-            && !win[1].ends_with([',', ';', '.', ':'])
-            && win[2].eq_ignore_ascii_case("the")
+    for i in 0..words.len() {
+        if !words[i].eq_ignore_ascii_case("section") || i + 2 >= words.len() {
+            continue;
+        }
+        let num_tok = words[i + 1];
+        if !num_tok.chars().next().is_some_and(|c| c.is_ascii_digit()) {
+            continue;
+        }
+        let next_tok = words[i + 2];
+
+        // Pattern A: Missing space before `of`, e.g. `section 24(c)of the`
+        if let Some(stem) = num_tok.strip_suffix("of")
+            && !stem.is_empty()
+            && next_tok.eq_ignore_ascii_case("the")
         {
             push_finding(
                 findings,
@@ -1553,13 +1565,86 @@ fn check_drafting_typos(site: &str, text: &str, findings: &mut Vec<LintFinding>)
                     site: site.to_string(),
                     target: None,
                     message: format!(
-                        "missing word `of` in statutory citation: `{} {} {}`",
-                        win[0], win[1], win[2]
+                        "missing space before `of` in statutory citation: `{} {num_tok} {next_tok}`",
+                        words[i]
                     ),
-                    suggestion: Some(format!("change to `{} {} of {}`", win[0], win[1], win[2])),
+                    suggestion: Some(format!("change to `{} {stem} of {next_tok}`", words[i])),
                 },
             );
+            continue;
         }
+
+        // Pattern B: Missing `of` before an Act/Code name, e.g. `Section 226 the Social Security Act`
+        if num_tok.ends_with([',', ';', '.', ':', '"', '\u{201d}', '\'', '?', '!']) {
+            continue;
+        }
+        if !next_tok.eq_ignore_ascii_case("the") {
+            continue;
+        }
+        // Check if words after `the` form a capitalized Act/Code citation (`the Act`, `the Social Security Act`, `the Internal Revenue Code`)
+        let mut head_idx: Option<usize> = None;
+        let max_look = (i + 9).min(words.len());
+        for (j, raw_w) in words.iter().enumerate().take(max_look).skip(i + 3) {
+            let clean = raw_w.trim_matches(|c: char| !c.is_ascii_alphanumeric());
+            if clean == "Act" || clean == "Code" {
+                head_idx = Some(j);
+                break;
+            }
+            let is_cap = clean.chars().next().is_some_and(char::is_uppercase);
+            let is_conn = matches!(clean, "of" | "and" | "for" | "on" | "in" | "to" | "the");
+            if !(is_cap || (j > i + 3 && is_conn)) {
+                break;
+            }
+        }
+        let Some(end_j) = head_idx else {
+            continue;
+        };
+        // Avoid false positives when `"the Act"` is the grammatical subject of a clause introduced
+        // by a preposition (`"Under section 8 the Act requires..."`).
+        let prev_is_prep = i > 0
+            && matches!(
+                words[i - 1].to_ascii_lowercase().as_str(),
+                "under" | "after" | "before" | "by"
+            );
+        let followed_by_subject_verb = words.get(end_j + 1).is_some_and(|w| {
+            matches!(
+                w.trim_matches(|c: char| !c.is_ascii_alphabetic())
+                    .to_ascii_lowercase()
+                    .as_str(),
+                "shall"
+                    | "may"
+                    | "must"
+                    | "does"
+                    | "do"
+                    | "provides"
+                    | "requires"
+                    | "applies"
+                    | "authorizes"
+                    | "prohibits"
+                    | "establishes"
+                    | "allows"
+                    | "permits"
+                    | "imposes"
+            )
+        });
+        if prev_is_prep && followed_by_subject_verb {
+            continue;
+        }
+
+        let phrase = words[i..=end_j].join(" ");
+        push_finding(
+            findings,
+            LintFinding {
+                kind: LintKind::DraftingTypo,
+                code: LintKind::DraftingTypo.code().to_string(),
+                severity: LintSeverity::Error,
+                basis: LintBasis::MechanicalPattern,
+                site: site.to_string(),
+                target: None,
+                message: format!("missing word `of` in statutory citation: `{phrase}`"),
+                suggestion: Some(format!("change to `{} {num_tok} of {next_tok}`", words[i])),
+            },
+        );
     }
 }
 
