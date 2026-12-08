@@ -16,7 +16,9 @@
 - **Symbolic Collections & Automatic Bilinear Monotonicity:** Bounded symbolic `List<T>` (`sum`, `filter`, `len`, `any`, `all`, `fold`, indexing, membership) in Z3 with transparent bounded-length reporting, unbounded `List` induction proofs in Lean 4.36+, and sound automatic bilinear product-monotonicity tactics (`a₁ ≥ a₂ ≥ 0 ∧ b₁ ≥ b₂ ≥ 0 ⇒ a₁·b₁ ≥ a₂·b₂`) in both `juris-smt` and `juris-lean`.
 - **Official Legislative XML Ingestion & Structural Bill Linting (`juris ingest`, `juris lint`):** Streaming `quick-xml` parser for official OLRC USLM U.S. Code XML, Congress.gov Bill DTD XML, and eCFR XML scaffolding verbatim Literate Markdown (`.law.md`); structural cross-reference/designation/amendment-patch linter catching dangling references (`L001`), repealed/reserved citations (`L002`), duplicate/skipped designations (`L004`/`L005`), wrong level words (`L006`), orphaned `"matter following"` edits (`L007`), drafting typos (`L008`), non-`fixpoint` circular definitions (`L009`), silent cross-reference redirections after redesignation (`L010`), and phase-down/effective-date overlaps (`L011`), with zero-`sorry` Lean 4.36 structural certificate export (`--verify-lean`).
 - **Plain-Language Challengeable Explanations (`juris explain`):** Combines `juris-eval` proof traces (controlling citations, safe harbors, discretionary escalation) with single-factor & multi-factor Z3 counterfactual abduction to show the minimal factual/evidentiary delta that flips an adverse legal determination.
-- **Zero-`sorry` Lean 4 Export & AI-Native MCP:** Built-in SMT-LIB2 verifier (`z3`/`cvc5` or `uv` `z3-solver`), zero-`sorry` Lean 4.36+ proof synthesizer & kernel verifier (`juris export --target lean4 --verify`), and a 13-tool stdio MCP server (`juris mcp`).
+- **Automated Statutory Loophole & Dead-Law Hunter (`juris hunt`):** Zero-config Z3 SAT & `MaxSMT` sweep over any statute or package without requiring hand-written `verify` or `optimize` blocks—proving dead branches (`H001`), vacuous guards (`H002`), shadowed safe harbors (`H003`), unreachable discretionary blocks (`H004`), benefit cliffs (`H005`), >100% marginal tax spikes (`H006`), and entity/income-splitting arbitrage (`H007`) via exact 4-point Cauchy non-additivity.
+- **Case-Law Precedent, Court Hierarchy & Circuit-Split Verification (`holding`):** First-class `holding` declarations with `SupremeCourt > Appellate(Circuit) > Trial(District)` stare decisis (`E0701`–`E0704`), `overrules`, `follows`, `distinguishes`, and statutory `abrogated_by`; transitive zombie-precedent auditing (`L012` / `verify { no_zombie_precedent }`); Z3 symbolic appellate circuit-split witness synthesis (`verify { no_circuit_split }`); bitemporal forum-aware `juris eval --court`; precedent edges in `juris graph`; and zero-`sorry` Lean 4.36 precedent proofs.
+- **Zero-`sorry` Lean 4 Export & AI-Native MCP:** Built-in SMT-LIB2 verifier (`z3`/`cvc5` or `uv` `z3-solver`), zero-`sorry` Lean 4.36+ proof synthesizer & kernel verifier (`juris export --target lean4 --verify`), and a 14-tool stdio MCP server (`juris mcp`).
 
 ## Quick Start
 
@@ -108,6 +110,23 @@ cargo build --release
 ./target/release/juris explain examples/11_hr930_bill_lint_and_uslm/hr930_revised.law.md \
   --rule ssdi_insured_status \
   --inputs '{"quarters_total": 40, "quarters_in_last_40": 15, "age": 45, "is_statutorily_blind": false}'
+
+# Showcase 12: Case-Law Precedent (Chevron -> Loper Bright), Zombie Citations, Z3 Circuit Splits & Zero-Config `juris hunt`
+./target/release/juris verify examples/12_case_law_precedent_and_loophole_hunt
+./target/release/juris export examples/12_case_law_precedent_and_loophole_hunt --target lean4 --verify
+./target/release/juris audit examples/12_case_law_precedent_and_loophole_hunt/cases/circuit_split_and_zombie.law.md
+./target/release/juris lint examples/12_case_law_precedent_and_loophole_hunt/cases/circuit_split_and_zombie.law.md
+./target/release/juris verify examples/12_case_law_precedent_and_loophole_hunt/cases/circuit_split_and_zombie.law.md
+./target/release/juris eval examples/12_case_law_precedent_and_loophole_hunt/cases/circuit_split_and_zombie.law.md \
+  --rule apa_706_agency_review \
+  --inputs '{"statute_ambiguous":true,"agency_reasonable":true,"best_reading_matches":false}' \
+  --court SupremeCourt --as-of 2020-01-01 --explain
+./target/release/juris eval examples/12_case_law_precedent_and_loophole_hunt/cases/circuit_split_and_zombie.law.md \
+  --rule apa_706_agency_review \
+  --inputs '{"statute_ambiguous":true,"agency_reasonable":true,"best_reading_matches":false}' \
+  --court SupremeCourt --as-of 2025-01-01 --explain
+./target/release/juris hunt examples/12_case_law_precedent_and_loophole_hunt/loophole_hunt_crucible.law.md --max-domain 500000
+./target/release/juris hunt examples/08_us_tax_benefit_cliff_stack/juris.toml --rule irc_32_eitc --max-domain 200000
 
 # Export to Lean 4 with zero-sorry synthesized proofs and kernel-verify via `lean`
 ./target/release/juris export examples/01_us_tax_code/irc_tax_showcase.law.md --target lean4 --verify

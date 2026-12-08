@@ -664,4 +664,152 @@ test "Tagged enums, maps, and hours duration arithmetic" {
         .unwrap();
         assert_eq!(out2.result, EvalVal::known(Value::Bool(true)));
     }
+
+    #[test]
+    fn evaluates_binding_precedent_by_court_and_bitemporal_overruling() {
+        let src = r#"
+adjudicator FederalCourt;
+
+rule agency_review(ambiguous: Bool, reasonable: Bool, best: Bool) -> Bool ! Discretionary<FederalCourt> {
+    discretionary("APA §706") adjudicator FederalCourt returns Bool {
+        ask("Uphold agency?")
+    }
+}
+
+holding chevron
+  court SupremeCourt
+  decided 1984-06-25
+  cite "467 U.S. 837 (1984)"
+  interprets "APA §706"
+  (ambiguous: Bool, reasonable: Bool, best: Bool) -> Bool
+{
+    if ambiguous { reasonable } else { best }
+}
+
+holding loper_bright
+  court SupremeCourt
+  decided 2024-06-28
+  cite "603 U.S. 369 (2024)"
+  interprets "APA §706"
+  overrules chevron
+  (ambiguous: Bool, reasonable: Bool, best: Bool) -> Bool
+{
+    best
+}
+
+rule expense_ok(expense: Money<USD>) -> Bool ! Discretionary<FederalCourt> {
+    discretionary("IRC §162") adjudicator FederalCourt returns Bool {
+        ask("Ordinary and necessary?")
+    }
+}
+
+holding ca2_strict
+  court Appellate(CA2)
+  decided 2024-09-01
+  interprets "IRC §162"
+  (expense: Money<USD>) -> Bool
+{
+    expense <= $10_000.00
+}
+
+holding ca9_broad
+  court Appellate(CA9)
+  decided 2024-09-01
+  interprets "IRC §162"
+  (expense: Money<USD>) -> Bool
+{
+    expense <= $25_000.00
+}
+"#;
+        let checked = check_program(&parse_source(src, "precedent_eval.law").unwrap()).unwrap();
+        let d2020 = juris_syntax::ast::DateValue {
+            year: 2020,
+            month: 1,
+            day: 1,
+        };
+        let d2025 = juris_syntax::ast::DateValue {
+            year: 2025,
+            month: 1,
+            day: 1,
+        };
+        let args = vec![
+            EvalVal::known(Value::Bool(true)),
+            EvalVal::known(Value::Bool(true)),
+            EvalVal::known(Value::Bool(false)),
+        ];
+
+        // 2020 SupremeCourt -> Chevron in force -> true!
+        let r2020 = eval_rule(
+            &checked,
+            "agency_review",
+            args.clone(),
+            EvalOptions {
+                event_date: d2020,
+                as_of: d2020,
+                court: Some("SupremeCourt".to_string()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(r2020.result, EvalVal::known(Value::Bool(true)));
+
+        // 2025 SupremeCourt -> Loper Bright overruled Chevron -> false!
+        let r2025 = eval_rule(
+            &checked,
+            "agency_review",
+            args,
+            EvalOptions {
+                event_date: d2025,
+                as_of: d2025,
+                court: Some("SupremeCourt".to_string()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(r2025.result, EvalVal::known(Value::Bool(false)));
+
+        // Circuit split: $15,000 expense -> CA2 false, CA9 true, CA5 NeedsAdjudication!
+        let exp_arg = vec![EvalVal::known(Value::Money {
+            currency: "USD".to_string(),
+            amount: ExactDecimal::from_int(15_000),
+        })];
+        let r_ca2 = eval_rule(
+            &checked,
+            "expense_ok",
+            exp_arg.clone(),
+            EvalOptions {
+                as_of: d2025,
+                court: Some("CA2".to_string()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(r_ca2.result, EvalVal::known(Value::Bool(false)));
+
+        let r_ca9 = eval_rule(
+            &checked,
+            "expense_ok",
+            exp_arg.clone(),
+            EvalOptions {
+                as_of: d2025,
+                court: Some("CA9".to_string()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(r_ca9.result, EvalVal::known(Value::Bool(true)));
+
+        let r_ca5 = eval_rule(
+            &checked,
+            "expense_ok",
+            exp_arg,
+            EvalOptions {
+                as_of: d2025,
+                court: Some("CA5".to_string()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(r_ca5.result.is_needs_adjudication());
+    }
 }

@@ -2,7 +2,11 @@ use crate::bitemporal::{
     StaticConflict, TemporalGap, find_retroactive_items, find_static_rule_conflicts,
     find_temporal_gaps,
 };
-use crate::ir::{CheckedProgram, DiscretionarySite};
+use crate::ir::{CheckedProgram, DiscretionarySite, PrecedentStatus};
+use crate::precedent::{
+    CircuitSplitCandidate, ZombiePrecedentFinding, find_appellate_split_candidates,
+    find_zombie_precedents,
+};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
@@ -47,6 +51,21 @@ pub struct AuditReport {
     pub temporal_gaps: Vec<TemporalGap>,
     /// Unresolved same-tier overlapping rule conflicts.
     pub static_conflicts: Vec<StaticConflict>,
+    /// Total judicial case-law holdings declared.
+    #[serde(default)]
+    pub total_holdings: usize,
+    /// Holdings explicitly overruled by higher/en-banc courts.
+    #[serde(default)]
+    pub overruled_holdings: Vec<String>,
+    /// Holdings statutorily abrogated by subsequent legislation.
+    #[serde(default)]
+    pub abrogated_holdings: Vec<String>,
+    /// Live holdings or rules transitively following overruled/abrogated precedent.
+    #[serde(default)]
+    pub zombie_precedents: Vec<ZombiePrecedentFinding>,
+    /// Pairs of live appellate circuits interpreting the same statutory target.
+    #[serde(default)]
+    pub potential_circuit_splits: Vec<CircuitSplitCandidate>,
 }
 
 /// Audit flag describing a retroactively enacted legal provision (`effective_start < enacted`).
@@ -133,6 +152,32 @@ pub fn audit_program(program: &CheckedProgram) -> AuditReport {
     let temporal_gaps = find_temporal_gaps(program);
     let static_conflicts = find_static_rule_conflicts(program);
 
+    let total_holdings = program.holdings.len();
+    let overruled_holdings: Vec<String> = program
+        .holdings
+        .iter()
+        .filter_map(|h| match &h.status {
+            PrecedentStatus::Overruled { by, on } => Some(on.as_ref().map_or_else(
+                || format!("`{}` ({}) overruled by `{by}`", h.name, h.court),
+                |d| format!("`{}` ({}) overruled by `{by}` on {d}", h.name, h.court),
+            )),
+            _ => None,
+        })
+        .collect();
+    let abrogated_holdings: Vec<String> = program
+        .holdings
+        .iter()
+        .filter_map(|h| match &h.status {
+            PrecedentStatus::AbrogatedByStatute { by, on } => Some(on.as_ref().map_or_else(
+                || format!("`{}` ({}) abrogated by `{by}`", h.name, h.court),
+                |d| format!("`{}` ({}) abrogated by `{by}` on {d}", h.name, h.court),
+            )),
+            _ => None,
+        })
+        .collect();
+    let zombie_precedents = find_zombie_precedents(program);
+    let potential_circuit_splits = find_appellate_split_candidates(program, None);
+
     AuditReport {
         source_name: program.source_name.clone(),
         package_name: program.package.as_ref().map(|p| p.name.clone()),
@@ -151,6 +196,11 @@ pub fn audit_program(program: &CheckedProgram) -> AuditReport {
         retroactive_rules,
         temporal_gaps,
         static_conflicts,
+        total_holdings,
+        overruled_holdings,
+        abrogated_holdings,
+        zombie_precedents,
+        potential_circuit_splits,
     }
 }
 
@@ -270,6 +320,62 @@ impl AuditReport {
                     "  - [CONFLICT] target `{}`: `{}` vs `{}` at {} ({})",
                     c.target, c.rule_a, c.rule_b, c.authority, c.overlap_description
                 );
+            }
+        }
+
+        if self.total_holdings > 0 {
+            let good_law = self
+                .total_holdings
+                .saturating_sub(self.overruled_holdings.len() + self.abrogated_holdings.len());
+            let _ = writeln!(
+                out,
+                "\nCase-Law Precedent Holdings: {} total ({good_law} GoodLaw, {} overruled, {} abrogated)",
+                self.total_holdings,
+                self.overruled_holdings.len(),
+                self.abrogated_holdings.len()
+            );
+            for ov in &self.overruled_holdings {
+                let _ = writeln!(out, "  - [OVERRULED] {ov}");
+            }
+            for ab in &self.abrogated_holdings {
+                let _ = writeln!(out, "  - [ABROGATED] {ab}");
+            }
+            if !self.zombie_precedents.is_empty() {
+                let _ = writeln!(
+                    out,
+                    "  Zombie Precedent Citations: {}",
+                    self.zombie_precedents.len()
+                );
+                for z in &self.zombie_precedents {
+                    let _ = writeln!(
+                        out,
+                        "    - [ZOMBIE] {} `{}` relies on dead precedent `{}` ({}) via {}",
+                        z.dependent_kind,
+                        z.dependent_name,
+                        z.dead_holding,
+                        z.dead_status,
+                        z.taint_chain.join(" -> ")
+                    );
+                }
+            }
+            if !self.potential_circuit_splits.is_empty() {
+                let _ = writeln!(
+                    out,
+                    "  Potential Appellate Circuit Splits: {}",
+                    self.potential_circuit_splits.len()
+                );
+                for cs in &self.potential_circuit_splits {
+                    let sym = if cs.executable_compatible {
+                        "Z3-verifiable via `verify { no_circuit_split }`"
+                    } else {
+                        "doctrinal / non-executable"
+                    };
+                    let _ = writeln!(
+                        out,
+                        "    - [SPLIT CANDIDATE] `{}` ({}) vs `{}` ({}) on `{}` ({sym})",
+                        cs.holding_a, cs.circuit_a, cs.holding_b, cs.circuit_b, cs.target
+                    );
+                }
             }
         }
 

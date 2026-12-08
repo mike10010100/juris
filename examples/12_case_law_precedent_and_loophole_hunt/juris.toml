@@ -1,0 +1,10 @@
+[package]
+name = "case-law-precedent-and-loophole-hunt"
+version = "0.8.0"
+jurisdiction = "United States Federal (APA 5 U.S.C. § 706, IRC 26 U.S.C. § 162(a), SCOTUS & Circuit Precedent)"
+description = "Case-law court hierarchy, Chevron -> Loper Bright overruling, zombie precedent auditing, Z3 symbolic circuit-split synthesis, and zero-config statutory loophole hunting."
+entry = "harmonized_post_loper_bright.law.md"
+
+[modules]
+statutes = "statutes/apa_and_irc_162.law.md"
+scotus = "cases/supreme_court_deference.law.md"

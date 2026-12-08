@@ -1,8 +1,9 @@
 use crate::deontic_smt::{format_finding_detail, verify_deontic_smt};
-use crate::emitter::{SmtEmitter, resolve_smt_type};
+use crate::emitter::{SmtEmitter, resolve_smt_type, smt_val_eq, ty_to_smt_sort};
 use crate::solver::{SmtRunResult, SmtStatus, SolverEngine, run_smt2_batch};
 use juris_core::bitemporal::{find_retroactive_items, find_static_rule_conflicts};
 use juris_core::ir::CheckedProgram;
+use juris_core::precedent::{find_appellate_split_candidates, find_zombie_precedents};
 use juris_eval::check_deontic_consistency;
 use juris_syntax::ast::{BinaryOp, Expr, ExprKind, VerifyDecl, VerifyKind};
 use serde::{Deserialize, Serialize};
@@ -640,6 +641,50 @@ fn verify_non_forall(program: &CheckedProgram, decl: &VerifyDecl) -> PropertyRes
                 }
             }
         }
+        VerifyKind::NoZombiePrecedent => {
+            let zombies = find_zombie_precedents(program);
+            if zombies.is_empty() {
+                PropertyResult {
+                    name: decl.name.clone(),
+                    outcome: VerifyOutcome::Proved,
+                    engine: "precedent taint analyzer".to_string(),
+                    summary: format!(
+                        "0 zombie precedent citations across {} holding(s) and {} rule(s)",
+                        program.holdings.len(),
+                        program.rules.len()
+                    ),
+                    counterexample: None,
+                    smt2_script: None,
+                }
+            } else {
+                let mut ce = BTreeMap::new();
+                for z in &zombies {
+                    ce.insert(
+                        format!("{}::{}", z.dependent_kind, z.dependent_name),
+                        format!(
+                            "follows dead `{}` ({}) via {}",
+                            z.dead_holding,
+                            z.dead_status,
+                            z.taint_chain.join(" -> ")
+                        ),
+                    );
+                }
+                PropertyResult {
+                    name: decl.name.clone(),
+                    outcome: VerifyOutcome::FailedStatic,
+                    engine: "precedent taint analyzer".to_string(),
+                    summary: format!(
+                        "ZOMBIE PRECEDENT VIOLATION: found {} live holding/rule reliance(s) on overruled or abrogated precedent",
+                        zombies.len()
+                    ),
+                    counterexample: Some(ce),
+                    smt2_script: None,
+                }
+            }
+        }
+        VerifyKind::NoCircuitSplit { target } => {
+            verify_circuit_split(program, &decl.name, target.as_deref())
+        }
         VerifyKind::Forall { .. } => PropertyResult {
             name: decl.name.clone(),
             outcome: VerifyOutcome::Inconclusive,
@@ -648,5 +693,244 @@ fn verify_non_forall(program: &CheckedProgram, decl: &VerifyDecl) -> PropertyRes
             counterexample: None,
             smt2_script: None,
         },
+    }
+}
+
+fn verify_circuit_split(
+    program: &CheckedProgram,
+    prop_name: &str,
+    target_filter: Option<&str>,
+) -> PropertyResult {
+    let candidates = find_appellate_split_candidates(program, target_filter);
+    if candidates.is_empty() {
+        return PropertyResult {
+            name: prop_name.to_string(),
+            outcome: VerifyOutcome::Proved,
+            engine: "precedent circuit-split analyzer".to_string(),
+            summary: format!(
+                "0 live appellate circuit pairs interpreting the same target{}",
+                target_filter.map_or_else(String::new, |t| format!(" (`{t}`)"))
+            ),
+            counterexample: None,
+            smt2_script: None,
+        };
+    }
+
+    let mut smt_pairs = Vec::new();
+    let mut non_exec_pairs = Vec::new();
+
+    for cand in &candidates {
+        if !cand.executable_compatible {
+            non_exec_pairs.push(cand.clone());
+            continue;
+        }
+        let (Some(ha), Some(hb)) = (
+            program.find_holding(&cand.holding_a),
+            program.find_holding(&cand.holding_b),
+        ) else {
+            continue;
+        };
+        let mut emitter = SmtEmitter::new(program);
+        let mut shared_vals = Vec::with_capacity(ha.param_types.len());
+        let mut emit_err: Option<String> = None;
+        for (pname, pty) in &ha.param_types {
+            match emitter.declare_var(pname, pty) {
+                Ok(v) => shared_vals.push((pname.clone(), v)),
+                Err(e) => {
+                    emit_err = Some(e);
+                    break;
+                }
+            }
+        }
+        if let Some(e) = emit_err {
+            return PropertyResult {
+                name: prop_name.to_string(),
+                outcome: VerifyOutcome::Inconclusive,
+                engine: "smt-emitter".to_string(),
+                summary: format!(
+                    "failed to lower circuit-split pair `{}` vs `{}`: {e}",
+                    cand.holding_a, cand.holding_b
+                ),
+                counterexample: None,
+                smt2_script: None,
+            };
+        }
+        let va = match emitter.inline_holding_with_vals(ha, shared_vals.clone()) {
+            Ok(v) => v,
+            Err(e) => {
+                return PropertyResult {
+                    name: prop_name.to_string(),
+                    outcome: VerifyOutcome::Inconclusive,
+                    engine: "smt-emitter".to_string(),
+                    summary: e,
+                    counterexample: None,
+                    smt2_script: None,
+                };
+            }
+        };
+        let vb = match emitter.inline_holding_with_vals(hb, shared_vals) {
+            Ok(v) => v,
+            Err(e) => {
+                return PropertyResult {
+                    name: prop_name.to_string(),
+                    outcome: VerifyOutcome::Inconclusive,
+                    engine: "smt-emitter".to_string(),
+                    summary: e,
+                    counterexample: None,
+                    smt2_script: None,
+                };
+            }
+        };
+        let eq_formula = match smt_val_eq(program, &va, &vb) {
+            Ok(eq) => eq,
+            Err(e) => {
+                return PropertyResult {
+                    name: prop_name.to_string(),
+                    outcome: VerifyOutcome::Inconclusive,
+                    engine: "smt-emitter".to_string(),
+                    summary: e,
+                    counterexample: None,
+                    smt2_script: None,
+                };
+            }
+        };
+
+        // Track both circuits' rulings in the witness model when scalar!
+        let mut tracked: Vec<String> = emitter
+            .tracked_vars
+            .iter()
+            .map(|(n, _)| n.clone())
+            .collect();
+        let ret_sort = ha
+            .return_type
+            .as_ref()
+            .and_then(|rt| ty_to_smt_sort(rt).ok());
+        if let (Some(sort), Ok(atom_a), Ok(atom_b)) = (ret_sort, va.as_atom(), vb.as_atom()) {
+            let sym_a = format!("__ruling_{}", cand.circuit_a);
+            let sym_b = format!("__ruling_{}", cand.circuit_b);
+            emitter
+                .declarations
+                .push(format!("(declare-const {sym_a} {sort})"));
+            emitter
+                .declarations
+                .push(format!("(declare-const {sym_b} {sort})"));
+            emitter
+                .extra_assertions
+                .push(format!("(assert (= {sym_a} {atom_a}))"));
+            emitter
+                .extra_assertions
+                .push(format!("(assert (= {sym_b} {atom_b}))"));
+            tracked.push(sym_a);
+            tracked.push(sym_b);
+        }
+
+        let script = emitter.build_script(&format!("(not {eq_formula})"));
+        let date_vars: std::collections::BTreeSet<String> = emitter
+            .tracked_vars
+            .iter()
+            .filter(|(_, ty)| *ty.base_type() == juris_core::types::Ty::Date)
+            .map(|(n, _)| n.clone())
+            .collect();
+        smt_pairs.push((cand.clone(), script, tracked, date_vars));
+    }
+
+    let queries: Vec<(String, Vec<String>)> = smt_pairs
+        .iter()
+        .map(|(_, script, tracked, _)| (script.clone(), tracked.clone()))
+        .collect();
+    let runs = run_smt2_batch(&queries);
+
+    let mut last_engine = "precedent circuit-split analyzer".to_string();
+    let mut last_script = None;
+
+    for ((cand, script, _, date_vars), run) in smt_pairs.into_iter().zip(runs) {
+        last_engine = run.engine.to_string();
+        last_script = Some(script);
+        match run.status {
+            SmtStatus::Sat(mut model) => {
+                for (k, v) in &mut model {
+                    if date_vars.contains(k)
+                        && let Ok(days) = v.trim().parse::<i64>()
+                    {
+                        *v = juris_core::date::civil_from_days(days).to_string();
+                    }
+                }
+                let mut ce = BTreeMap::new();
+                ce.insert(
+                    "split_circuits".to_string(),
+                    format!(
+                        "{} (`{}`) vs {} (`{}`) on `{}`",
+                        cand.circuit_a, cand.holding_a, cand.circuit_b, cand.holding_b, cand.target
+                    ),
+                );
+                for (k, v) in model {
+                    let clean_key = k
+                        .strip_prefix("__ruling_")
+                        .map_or_else(|| k.clone(), |c| format!("ruling[{c}]"));
+                    ce.insert(clean_key, v);
+                }
+                return PropertyResult {
+                    name: prop_name.to_string(),
+                    outcome: VerifyOutcome::CounterexampleFound,
+                    engine: format!("{last_engine} (circuit-split synthesis)"),
+                    summary: format!(
+                        "CIRCUIT SPLIT PROVED: `{}` ({}) and `{}` ({}) reach opposite rulings on `{}` under a concrete fact pattern!",
+                        cand.holding_a, cand.circuit_a, cand.holding_b, cand.circuit_b, cand.target
+                    ),
+                    counterexample: Some(ce),
+                    smt2_script: last_script,
+                };
+            }
+            SmtStatus::Unknown(reason) => {
+                return PropertyResult {
+                    name: prop_name.to_string(),
+                    outcome: VerifyOutcome::Inconclusive,
+                    engine: last_engine,
+                    summary: format!(
+                        "solver returned unknown checking circuit split `{}` vs `{}`: {reason}",
+                        cand.holding_a, cand.holding_b
+                    ),
+                    counterexample: None,
+                    smt2_script: last_script,
+                };
+            }
+            SmtStatus::Unsat => {}
+        }
+    }
+
+    if !non_exec_pairs.is_empty() {
+        let mut ce = BTreeMap::new();
+        for c in &non_exec_pairs {
+            ce.insert(
+                c.target.clone(),
+                format!(
+                    "{} (`{}`) vs {} (`{}`) — non-executable or mismatched signatures",
+                    c.circuit_a, c.holding_a, c.circuit_b, c.holding_b
+                ),
+            );
+        }
+        return PropertyResult {
+            name: prop_name.to_string(),
+            outcome: VerifyOutcome::FailedStatic,
+            engine: "precedent circuit-split analyzer".to_string(),
+            summary: format!(
+                "found {} doctrinal appellate circuit-split candidate(s) without compatible executable bodies",
+                non_exec_pairs.len()
+            ),
+            counterexample: Some(ce),
+            smt2_script: last_script,
+        };
+    }
+
+    PropertyResult {
+        name: prop_name.to_string(),
+        outcome: VerifyOutcome::Proved,
+        engine: format!("{last_engine} (circuit-split harmonization)"),
+        summary: format!(
+            "universally proved: all {} live appellate circuit pair(s) are semantically harmonized across every valid input",
+            candidates.len()
+        ),
+        counterexample: None,
+        smt2_script: last_script,
     }
 }

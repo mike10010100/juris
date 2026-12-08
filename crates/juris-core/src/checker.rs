@@ -1,9 +1,10 @@
 use crate::bitemporal::is_retroactive;
 use crate::ir::{
-    CheckedDeontic, CheckedProgram, CheckedRepeal, CheckedRule, DiscretionarySite, EffectSummary,
-    EnumInfo, ModuleSummary, StructInfo,
+    CheckedDeontic, CheckedHolding, CheckedProgram, CheckedRepeal, CheckedRule, DiscretionarySite,
+    EffectSummary, EnumInfo, ModuleSummary, PrecedentStatus, StructInfo,
 };
 use crate::manifest::PackageSummary;
+use crate::precedent::compute_holding_statuses;
 use crate::types::Ty;
 use juris_syntax::ast::{
     AuthorityTier, BinaryOp, Block, EffectSpec, EnumDecl, EvidenceStandard, Expr, ExprKind, Item,
@@ -100,6 +101,7 @@ struct Checker<'a> {
     adjudicators: BTreeSet<String>,
     parties: BTreeSet<String>,
     rules: Vec<CheckedRule>,
+    holdings: Vec<CheckedHolding>,
     repeals: Vec<CheckedRepeal>,
     deontics: Vec<CheckedDeontic>,
     verifies: Vec<VerifyDecl>,
@@ -125,6 +127,7 @@ impl<'a> Checker<'a> {
             adjudicators: BTreeSet::new(),
             parties: BTreeSet::new(),
             rules: Vec::new(),
+            holdings: Vec::new(),
             repeals: Vec::new(),
             deontics: Vec::new(),
             verifies: Vec::new(),
@@ -303,6 +306,29 @@ impl<'a> Checker<'a> {
                             decl: r.clone(),
                         });
                     }
+                    Item::Holding(h) => {
+                        let param_types: Vec<(String, Ty)> = h
+                            .params
+                            .iter()
+                            .map(|p| (p.name.clone(), self.resolve_type(&p.ty)))
+                            .collect();
+                        let return_type = h.return_type.as_ref().map(|rt| self.resolve_type(rt));
+                        self.holdings.push(CheckedHolding {
+                            name: h.name.clone(),
+                            source_file: unit.path.clone(),
+                            court: h.court.clone(),
+                            decided: h.decided,
+                            interprets: h.interprets.clone(),
+                            overrules: h.overrules.clone(),
+                            follows: h.follows.clone(),
+                            distinguishes: h.distinguishes.clone(),
+                            abrogated_by: h.abrogated_by.clone(),
+                            status: PrecedentStatus::GoodLaw,
+                            param_types,
+                            return_type,
+                            decl: (**h).clone(),
+                        });
+                    }
                     Item::Repeal(rep) => {
                         let (authority, non_derogable) = rep
                             .authority
@@ -354,9 +380,17 @@ impl<'a> Checker<'a> {
         // Pass 3: Check authority supremacy & non_derogable overrides/amends/repeals
         self.check_authority_and_targets();
 
+        // Pass 3b: Check case-law court hierarchy, holding references, dates, cycles, and statuses
+        self.check_holdings_and_precedent();
+
         // Pass 4: Type-check, evidence-check, and effect-check rule bodies
         for idx in 0..self.rules.len() {
             self.check_rule_body(idx);
+        }
+
+        // Pass 4b: Type-check executable holding bodies
+        for idx in 0..self.holdings.len() {
+            self.check_holding_body(idx);
         }
 
         // Pass 5: Check deontic bodies & statutory non-derogable floor violations
@@ -377,6 +411,7 @@ impl<'a> Checker<'a> {
                 adjudicators: self.adjudicators.clone(),
                 parties: self.parties.clone(),
                 rules: self.rules.clone(),
+                holdings: self.holdings.clone(),
                 repeals: self.repeals.clone(),
                 deontics: self.deontics.clone(),
                 verifies: self.verifies.clone(),
@@ -1729,12 +1764,239 @@ impl<'a> Checker<'a> {
             return target_rule.return_type.clone();
         }
 
+        // User-defined executable judicial holding lookup
+        if let Some(target_holding) = self
+            .holdings
+            .iter()
+            .find(|h| h.name == name && h.decl.body.is_some())
+            .cloned()
+        {
+            if args.len() == target_holding.param_types.len() {
+                for (arg, (pname, expected_ty)) in args.iter().zip(&target_holding.param_types) {
+                    let actual_ty = self.check_expr(arg, env, rule_name, adjs, sites);
+                    if let Err(msg) = actual_ty.is_assignable_to(expected_ty) {
+                        self.err(
+                            "E0142",
+                            format!("argument `{pname}` in call to holding `{name}`: {msg}"),
+                            arg.span.clone(),
+                        );
+                    }
+                }
+            } else {
+                self.err(
+                    "E0141",
+                    format!(
+                        "holding `{name}` expects {} argument(s), found {}",
+                        target_holding.param_types.len(),
+                        args.len()
+                    ),
+                    span.clone(),
+                );
+            }
+            return target_holding.return_type.unwrap_or(Ty::Any);
+        }
+
         self.err(
             "E0143",
             format!("call to undefined rule or function `{name}`"),
             span.clone(),
         );
         Ty::Any
+    }
+
+    fn check_holdings_and_precedent(&mut self) {
+        let mut by_name: BTreeMap<String, CheckedHolding> = BTreeMap::new();
+        for h in self.holdings.clone() {
+            if let Some(prev) = by_name.insert(h.name.clone(), h.clone()) {
+                self.err(
+                    "E0705",
+                    format!(
+                        "duplicate holding `{}` (already declared in `{}`)",
+                        h.name, prev.source_file
+                    ),
+                    h.decl.span,
+                );
+            }
+        }
+
+        let holdings_snap = self.holdings.clone();
+        for h in &holdings_snap {
+            // Validate `overrules` references, court hierarchy (`E0701`), dates (`E0703`), and self-overrule (`E0704`)
+            for target_name in &h.overrules {
+                if target_name == &h.name {
+                    self.err(
+                        "E0704",
+                        format!("holding `{}` cannot overrule itself", h.name),
+                        h.decl.span.clone(),
+                    );
+                    continue;
+                }
+                let Some(target) = by_name.get(target_name) else {
+                    self.err(
+                        "E0702",
+                        format!(
+                            "holding `{}` overrules unknown holding `{target_name}`",
+                            h.name
+                        ),
+                        h.decl.span.clone(),
+                    );
+                    continue;
+                };
+                if !h.court.can_overrule(&target.court) {
+                    self.err(
+                        "E0701",
+                        format!(
+                            "court hierarchy violation: `{}` ({}) lacks authority to overrule `{target_name}` ({})",
+                            h.name, h.court, target.court
+                        ),
+                        h.decl.span.clone(),
+                    );
+                }
+                if let (Some(d_new), Some(d_old)) = (h.decided, target.decided)
+                    && d_new < d_old
+                {
+                    self.err(
+                        "E0703",
+                        format!(
+                            "anachronistic overrule: `{}` (decided {d_new}) cannot overrule `{target_name}` (decided {d_old})",
+                            h.name
+                        ),
+                        h.decl.span.clone(),
+                    );
+                }
+            }
+
+            // Validate `follows` and `distinguishes` references
+            for (rel, refs) in [("follows", &h.follows), ("distinguishes", &h.distinguishes)] {
+                for target_name in refs {
+                    if target_name == &h.name {
+                        self.err(
+                            "E0704",
+                            format!("holding `{}` cannot {rel} itself", h.name),
+                            h.decl.span.clone(),
+                        );
+                    } else if !by_name.contains_key(target_name) {
+                        self.err(
+                            "E0702",
+                            format!("holding `{}` {rel} unknown holding `{target_name}`", h.name),
+                            h.decl.span.clone(),
+                        );
+                    }
+                }
+            }
+        }
+
+        // Validate `rule ... follows <holding>` references
+        for r in self.rules.clone() {
+            for target_name in &r.decl.follows {
+                if !by_name.contains_key(target_name) {
+                    self.err(
+                        "E0702",
+                        format!("rule `{}` follows unknown holding `{target_name}`", r.name),
+                        r.decl.span.clone(),
+                    );
+                }
+            }
+        }
+
+        // Detect cycles in `overrules` or `follows` graphs (`E0704`)
+        for (edge_label, use_overrules) in [("overrules", true), ("follows", false)] {
+            let mut visited: BTreeSet<String> = BTreeSet::new();
+            let mut stack: BTreeSet<String> = BTreeSet::new();
+            for h in &holdings_snap {
+                if !visited.contains(&h.name)
+                    && Self::detect_holding_cycle(
+                        &h.name,
+                        use_overrules,
+                        &by_name,
+                        &mut visited,
+                        &mut stack,
+                    )
+                {
+                    self.err(
+                        "E0704",
+                        format!(
+                            "cyclic `{edge_label}` precedent chain involving holding `{}`",
+                            h.name
+                        ),
+                        h.decl.span.clone(),
+                    );
+                }
+            }
+        }
+
+        compute_holding_statuses(&mut self.holdings);
+    }
+
+    fn detect_holding_cycle(
+        node: &str,
+        use_overrules: bool,
+        by_name: &BTreeMap<String, CheckedHolding>,
+        visited: &mut BTreeSet<String>,
+        stack: &mut BTreeSet<String>,
+    ) -> bool {
+        visited.insert(node.to_string());
+        stack.insert(node.to_string());
+        if let Some(h) = by_name.get(node) {
+            let neighbors = if use_overrules {
+                &h.overrules
+            } else {
+                &h.follows
+            };
+            for next in neighbors {
+                if stack.contains(next) {
+                    return true;
+                }
+                if !visited.contains(next)
+                    && Self::detect_holding_cycle(next, use_overrules, by_name, visited, stack)
+                {
+                    return true;
+                }
+            }
+        }
+        stack.remove(node);
+        false
+    }
+
+    fn check_holding_body(&mut self, holding_idx: usize) {
+        let holding = self.holdings[holding_idx].clone();
+        let (Some(body), Some(ret_ty)) = (&holding.decl.body, &holding.return_type) else {
+            return;
+        };
+        let mut env: BTreeMap<String, Ty> = BTreeMap::new();
+        for (pname, pty) in &holding.param_types {
+            env.insert(pname.clone(), pty.clone());
+        }
+        for party in &self.parties {
+            env.insert(party.clone(), Ty::Party);
+        }
+        let mut inferred_adjs: BTreeSet<String> = BTreeSet::new();
+        let mut sites: Vec<DiscretionarySite> = Vec::new();
+        let body_ty = self.check_block(
+            body,
+            &env,
+            ret_ty,
+            &holding.name,
+            &mut inferred_adjs,
+            &mut sites,
+        );
+        if let Err(msg) = body_ty.is_assignable_to(ret_ty) {
+            self.err(
+                "E0102",
+                format!("holding `{}` return type mismatch: {msg}", holding.name),
+                body.span.clone(),
+            );
+        }
+        if !inferred_adjs.is_empty() {
+            self.err(
+                "E0201",
+                format!(
+                    "executable judicial holding `{}` must be deterministic (cannot contain nested discretionary blocks for {:?})",
+                    holding.name, inferred_adjs
+                ),
+                holding.decl.span.clone(),
+            );
+        }
     }
 
     fn check_deontics(&mut self) {

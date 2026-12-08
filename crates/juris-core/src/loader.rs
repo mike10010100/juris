@@ -522,6 +522,9 @@ impl GraphLoader {
                     Item::Rule(r) => {
                         ex.rules.insert(r.name.clone());
                     }
+                    Item::Holding(h) => {
+                        ex.holdings.insert(h.name.clone());
+                    }
                     Item::Deontic(d) => {
                         ex.deontics.insert(d.name.clone());
                     }
@@ -560,6 +563,7 @@ struct ModuleExports {
     types: BTreeSet<String>,
     enums: BTreeSet<String>,
     rules: BTreeSet<String>,
+    holdings: BTreeSet<String>,
     deontics: BTreeSet<String>,
     parties: BTreeSet<String>,
 }
@@ -569,6 +573,7 @@ impl ModuleExports {
         self.types.extend(other.types.iter().cloned());
         self.enums.extend(other.enums.iter().cloned());
         self.rules.extend(other.rules.iter().cloned());
+        self.holdings.extend(other.holdings.iter().cloned());
         self.deontics.extend(other.deontics.iter().cloned());
         self.parties.extend(other.parties.iter().cloned());
     }
@@ -579,6 +584,8 @@ enum SymbolKind {
     Type,
     Enum,
     Rule,
+    Holding,
+    RuleOrHolding,
     Deontic,
     Party,
 }
@@ -589,6 +596,8 @@ impl SymbolKind {
             Self::Type => "type",
             Self::Enum => "enum",
             Self::Rule => "rule",
+            Self::Holding => "holding",
+            Self::RuleOrHolding => "rule or holding",
             Self::Deontic => "deontic contract",
             Self::Party => "party",
         }
@@ -624,6 +633,10 @@ impl AliasResolver<'_> {
                 SymbolKind::Type => ex.types.contains(symbol),
                 SymbolKind::Enum => ex.enums.contains(symbol),
                 SymbolKind::Rule => ex.rules.contains(symbol),
+                SymbolKind::Holding => ex.holdings.contains(symbol),
+                SymbolKind::RuleOrHolding => {
+                    ex.rules.contains(symbol) || ex.holdings.contains(symbol)
+                }
                 SymbolKind::Deontic => ex.deontics.contains(symbol),
                 SymbolKind::Party => ex.parties.contains(symbol),
             });
@@ -672,10 +685,64 @@ impl AliasResolver<'_> {
                     {
                         r.amends = Some(canon);
                     }
+                    for fol in &mut r.follows {
+                        if let Some(canon) =
+                            self.resolve_qualified_symbol(fol, SymbolKind::Holding, &r.span)
+                        {
+                            *fol = canon;
+                        }
+                    }
                     if let Some(gf) = &mut r.grandfather_if {
                         self.rewrite_expr(gf);
                     }
                     self.rewrite_block(&mut r.body);
+                }
+                Item::Holding(h) => {
+                    for p in &mut h.params {
+                        self.rewrite_type(&mut p.ty);
+                    }
+                    if let Some(rt) = &mut h.return_type {
+                        self.rewrite_type(rt);
+                    }
+                    for t in &mut h.interprets {
+                        if t.contains("::")
+                            && let Some(canon) =
+                                self.resolve_qualified_symbol(t, SymbolKind::Rule, &h.span)
+                        {
+                            *t = canon;
+                        }
+                    }
+                    for ov in &mut h.overrules {
+                        if let Some(canon) =
+                            self.resolve_qualified_symbol(ov, SymbolKind::Holding, &h.span)
+                        {
+                            *ov = canon;
+                        }
+                    }
+                    for fol in &mut h.follows {
+                        if let Some(canon) =
+                            self.resolve_qualified_symbol(fol, SymbolKind::Holding, &h.span)
+                        {
+                            *fol = canon;
+                        }
+                    }
+                    for dist in &mut h.distinguishes {
+                        if let Some(canon) =
+                            self.resolve_qualified_symbol(dist, SymbolKind::Holding, &h.span)
+                        {
+                            *dist = canon;
+                        }
+                    }
+                    if let Some(ab) = &mut h.abrogated_by
+                        && ab.by.contains("::")
+                        && let Some(canon) =
+                            self.resolve_qualified_symbol(&ab.by, SymbolKind::Rule, &h.span)
+                    {
+                        ab.by = canon;
+                    }
+                    if let Some(body) = &mut h.body {
+                        self.rewrite_block(body);
+                    }
                 }
                 Item::Repeal(rep) => {
                     if let Some(canon) =
@@ -712,7 +779,18 @@ impl AliasResolver<'_> {
                             *target = canon;
                         }
                     }
-                    VerifyKind::ForbidRetroactive { .. } | VerifyKind::NoConflicts => {}
+                    VerifyKind::NoCircuitSplit { target } => {
+                        if let Some(t) = target
+                            && t.contains("::")
+                            && let Some(canon) =
+                                self.resolve_qualified_symbol(t, SymbolKind::Rule, &v.span)
+                        {
+                            *t = canon;
+                        }
+                    }
+                    VerifyKind::ForbidRetroactive { .. }
+                    | VerifyKind::NoConflicts
+                    | VerifyKind::NoZombiePrecedent => {}
                 },
                 Item::Optimize(o) => {
                     for qv in &mut o.vars {
@@ -845,9 +923,11 @@ impl AliasResolver<'_> {
                         .any(|ex| ex.enums.contains(&segs[0]));
                     if !is_known_enum || self.alias_targets.contains_key(&segs[0]) {
                         let raw = format!("{}::{}", segs[0], segs[1]);
-                        if let Some(canon) =
-                            self.resolve_qualified_symbol(&raw, SymbolKind::Rule, &callee.span)
-                        {
+                        if let Some(canon) = self.resolve_qualified_symbol(
+                            &raw,
+                            SymbolKind::RuleOrHolding,
+                            &callee.span,
+                        ) {
                             callee.kind = ExprKind::Ident(canon);
                         }
                     }

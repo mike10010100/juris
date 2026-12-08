@@ -44,10 +44,12 @@
 //! ```
 
 use juris_core::decimal::ExactDecimal;
-use juris_core::ir::{CheckedProgram, CheckedRule};
+use juris_core::ir::{CheckedHolding, CheckedProgram, CheckedRule, PrecedentStatus};
+use juris_core::precedent::{find_appellate_split_candidates, find_zombie_precedents};
 use juris_core::types::Ty;
 use juris_syntax::ast::{
-    BinaryOp, Block, Expr, ExprKind, MatchArm, Pattern, Stmt, TypeExpr, UnaryOp, VerifyKind,
+    BinaryOp, Block, CourtTier, Expr, ExprKind, MatchArm, Pattern, Stmt, TypeExpr, UnaryOp,
+    VerifyKind,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -447,7 +449,7 @@ noncomputable def jurisIndex {α : Type} (xs : List α) (i : Int) : α :=
         .filter(|(_, fty)| matches!(fty.base_type(), Ty::Int | Ty::Date | Ty::Duration))
         .map(|(fname, _)| fname.clone())
         .collect();
-    let int_rules: BTreeSet<String> = program
+    let mut int_rules: BTreeSet<String> = program
         .rules
         .iter()
         .filter(|r| matches!(r.return_type.base_type(), Ty::Int | Ty::Date | Ty::Duration))
@@ -460,7 +462,7 @@ noncomputable def jurisIndex {α : Type} (xs : List α) (i : Int) : α :=
         .filter(|(_, fty)| *fty.base_type() == Ty::Date)
         .map(|(fname, _)| fname.clone())
         .collect();
-    let date_rules: BTreeSet<String> = program
+    let mut date_rules: BTreeSet<String> = program
         .rules
         .iter()
         .filter(|r| *r.return_type.base_type() == Ty::Date)
@@ -473,7 +475,7 @@ noncomputable def jurisIndex {α : Type} (xs : List α) (i : Int) : α :=
         .filter(|(_, fty)| *fty.base_type() == Ty::Duration)
         .map(|(fname, _)| fname.clone())
         .collect();
-    let dur_rules: BTreeSet<String> = program
+    let mut dur_rules: BTreeSet<String> = program
         .rules
         .iter()
         .filter(|r| *r.return_type.base_type() == Ty::Duration)
@@ -486,12 +488,28 @@ noncomputable def jurisIndex {α : Type} (xs : List α) (i : Int) : α :=
         .filter(|(_, fty)| matches!(fty.base_type(), Ty::Map(_, _)))
         .map(|(fname, _)| fname.clone())
         .collect();
-    let map_rules: BTreeSet<String> = program
+    let mut map_rules: BTreeSet<String> = program
         .rules
         .iter()
         .filter(|r| matches!(r.return_type.base_type(), Ty::Map(_, _)))
         .map(|r| r.name.clone())
         .collect();
+    for h in &program.holdings {
+        if let Some(rt) = &h.return_type {
+            if matches!(rt.base_type(), Ty::Int | Ty::Date | Ty::Duration) {
+                int_rules.insert(h.name.clone());
+            }
+            if *rt.base_type() == Ty::Date {
+                date_rules.insert(h.name.clone());
+            }
+            if *rt.base_type() == Ty::Duration {
+                dur_rules.insert(h.name.clone());
+            }
+            if matches!(rt.base_type(), Ty::Map(_, _)) {
+                map_rules.insert(h.name.clone());
+            }
+        }
+    }
     let mut enum_payloads = BTreeMap::new();
     for einfo in program.enums.values() {
         for (vname, pty_opt) in &einfo.variants {
@@ -532,9 +550,20 @@ noncomputable def jurisIndex {α : Type} (xs : List α) (i : Int) : α :=
         );
     }
 
+    // Emit Case-Law Precedent Holdings (metadata ontology + executable holding definitions)
+    if !program.holdings.is_empty() {
+        emit_precedent_section(&mut out, program, &disc_map, &mut disc_cursor, &lean_ctx);
+    }
+
     // Build rule call-graph for transitive proof unfolding and bound-axiom selection
     let rule_map: BTreeMap<&str, &CheckedRule> =
         program.rules.iter().map(|r| (r.name.as_str(), r)).collect();
+    let holding_map: BTreeMap<&str, &CheckedHolding> = program
+        .holdings
+        .iter()
+        .filter(|h| h.decl.body.is_some())
+        .map(|h| (h.name.as_str(), h))
+        .collect();
 
     // Emit Verification Theorems with synthesized zero-`sorry` Lean 4 tactic proofs,
     // tracking earlier helper theorems so later composite theorems can chain them via `grind [...]`.
@@ -627,7 +656,17 @@ noncomputable def jurisIndex {α : Type} (xs : List α) (i : Int) : α :=
                 collect_expr_calls(g, &mut direct_calls);
             }
             collect_expr_calls(body, &mut direct_calls);
-            let transitive_rules = collect_transitive_rules(&direct_calls, &rule_map);
+            let mut transitive_rules = collect_transitive_rules(&direct_calls, &rule_map);
+            for c in &direct_calls {
+                if let Some(h) = holding_map.get(c.as_str()) {
+                    transitive_rules.insert(h.name.clone());
+                    if let Some(hbody) = &h.decl.body {
+                        let mut hcalls = BTreeSet::new();
+                        collect_block_calls(hbody, &mut hcalls);
+                        transitive_rules.extend(collect_transitive_rules(&hcalls, &rule_map));
+                    }
+                }
+            }
 
             // Identify earlier verified theorems that characterize strict inner helper rules
             // (rules transitively called by this theorem but not directly invoked at top level).
@@ -722,11 +761,274 @@ noncomputable def jurisIndex {α : Type} (xs : List α) (i : Int) : α :=
             }
 
             prior_theorems.push((thm_name, direct_rule_calls));
+        } else if matches!(&v.kind, VerifyKind::NoZombiePrecedent) {
+            let thm_name = format!("verify_{}_{}", idx + 1, sanitize_lean_id(&v.name));
+            let _ = writeln!(out, "/-- Precedent verification: \"{}\" -/", v.name);
+            if program.holdings.is_empty() {
+                let _ = writeln!(out, "theorem {thm_name} : True := trivial\n");
+            } else {
+                let _ = writeln!(
+                    out,
+                    "theorem {thm_name} : zombiePrecedents = [] := by decide\n"
+                );
+            }
+        } else if let VerifyKind::NoCircuitSplit { target } = &v.kind {
+            let candidates = find_appellate_split_candidates(program, target.as_deref());
+            let base_thm = format!("verify_{}_{}", idx + 1, sanitize_lean_id(&v.name));
+            if candidates.is_empty() {
+                let _ = writeln!(out, "/-- Circuit-split verification: \"{}\" -/", v.name);
+                let _ = writeln!(out, "theorem {base_thm} : True := trivial\n");
+            } else {
+                for (cidx, cand) in candidates.iter().enumerate() {
+                    if !cand.executable_compatible {
+                        continue;
+                    }
+                    let (Some(ha), Some(hb)) = (
+                        program.find_holding(&cand.holding_a),
+                        program.find_holding(&cand.holding_b),
+                    ) else {
+                        continue;
+                    };
+                    let thm_name = format!(
+                        "{base_thm}_{}_{}_vs_{}",
+                        cidx + 1,
+                        sanitize_lean_id(&cand.circuit_a),
+                        sanitize_lean_id(&cand.circuit_b)
+                    );
+                    let _ = writeln!(
+                        out,
+                        "/-- Circuit-split harmonization: `{}` ({}) vs `{}` ({}) on `{}` -/",
+                        cand.holding_a, cand.circuit_a, cand.holding_b, cand.circuit_b, cand.target
+                    );
+                    let _ = write!(out, "theorem {thm_name}");
+                    let mut pnames = Vec::new();
+                    let mut enum_vars = Vec::new();
+                    let mut bound_hyps = Vec::new();
+                    let int_vars = BTreeSet::new();
+                    for p in &ha.decl.params {
+                        let pn = sanitize_lean_id(&p.name);
+                        let lt = type_expr_to_lean(&p.ty);
+                        if let TypeExpr::Named(n, _) = unwrap_type_expr(&p.ty)
+                            && program.enums.contains_key(n)
+                        {
+                            enum_vars.push(pn.clone());
+                        }
+                        if let TypeExpr::Bounded {
+                            min,
+                            max,
+                            inclusive,
+                            ..
+                        } = &p.ty
+                        {
+                            let lo = emit_expr_lean(
+                                min,
+                                &disc_map,
+                                &mut disc_cursor,
+                                false,
+                                &int_vars,
+                                &lean_ctx,
+                            );
+                            let hi = emit_expr_lean(
+                                max,
+                                &disc_map,
+                                &mut disc_cursor,
+                                false,
+                                &int_vars,
+                                &lean_ctx,
+                            );
+                            let op = if *inclusive { "≤" } else { "<" };
+                            bound_hyps.push(format!("({lo} ≤ {pn} ∧ {pn} {op} {hi})"));
+                        }
+                        let _ = write!(out, " ({pn} : {lt})");
+                        pnames.push(pn);
+                    }
+                    let first_id = sanitize_lean_id(&ha.name);
+                    let second_id = sanitize_lean_id(&hb.name);
+                    let arg_list = if pnames.is_empty() {
+                        String::new()
+                    } else {
+                        format!(" {}", pnames.join(" "))
+                    };
+                    let eq_goal = format!("{first_id}{arg_list} = {second_id}{arg_list}");
+                    if bound_hyps.is_empty() {
+                        let _ = writeln!(out, " :\n    {eq_goal} := by");
+                    } else {
+                        let _ =
+                            writeln!(out, " :\n    {} → {eq_goal} := by", bound_hyps.join(" → "));
+                    }
+                    let mut unfold = BTreeSet::new();
+                    unfold.insert(ha.name.clone());
+                    unfold.insert(hb.name.clone());
+                    if let Some(b) = &ha.decl.body {
+                        let mut calls = BTreeSet::new();
+                        collect_block_calls(b, &mut calls);
+                        unfold.extend(collect_transitive_rules(&calls, &rule_map));
+                    }
+                    if let Some(b) = &hb.decl.body {
+                        let mut calls = BTreeSet::new();
+                        collect_block_calls(b, &mut calls);
+                        unfold.extend(collect_transitive_rules(&calls, &rule_map));
+                    }
+                    let shape = ProofShape {
+                        has_hyps: !bound_hyps.is_empty(),
+                        body_is_conj: false,
+                        uses_list_ops: false,
+                        arith: ArithProofStrategy::Standard,
+                    };
+                    emit_synthesized_proof(
+                        &mut out,
+                        shape,
+                        &enum_vars,
+                        &unfold,
+                        &BTreeSet::new(),
+                        &[],
+                        &[],
+                    );
+                }
+            }
         }
     }
 
     let _ = writeln!(out, "end Juris.{module_title}");
     out
+}
+
+fn emit_precedent_section(
+    out: &mut String,
+    program: &CheckedProgram,
+    disc_map: &[DiscAxiomInfo],
+    disc_cursor: &mut usize,
+    lean_ctx: &LeanEmitCtx,
+) {
+    out.push_str(
+        "inductive CourtTier where
+  | Trial (district : String)
+  | Appellate (circuit : String)
+  | SupremeCourt
+  deriving DecidableEq, Repr
+
+inductive PrecedentStatus where
+  | GoodLaw
+  | Overruled (byHolding : String)
+  | AbrogatedByStatute (byStatute : String)
+  deriving DecidableEq, Repr
+
+structure HoldingMeta where
+  name : String
+  court : CourtTier
+  status : PrecedentStatus
+  follows : List String
+  overrules : List String
+  deriving DecidableEq, Repr
+
+",
+    );
+
+    out.push_str("def allHoldings : List HoldingMeta := [\n");
+    for (idx, h) in program.holdings.iter().enumerate() {
+        let court_expr = match &h.court {
+            CourtTier::SupremeCourt => "CourtTier.SupremeCourt".to_string(),
+            CourtTier::Appellate(c) => {
+                format!("CourtTier.Appellate \"{}\"", c.as_deref().unwrap_or(""))
+            }
+            CourtTier::Trial(d) => {
+                format!("CourtTier.Trial \"{}\"", d.as_deref().unwrap_or(""))
+            }
+        };
+        let status_expr = match &h.status {
+            PrecedentStatus::GoodLaw => "PrecedentStatus.GoodLaw".to_string(),
+            PrecedentStatus::Overruled { by, .. } => {
+                format!("PrecedentStatus.Overruled \"{}\"", by.replace('"', "\\\""))
+            }
+            PrecedentStatus::AbrogatedByStatute { by, .. } => {
+                format!(
+                    "PrecedentStatus.AbrogatedByStatute \"{}\"",
+                    by.replace('"', "\\\"")
+                )
+            }
+        };
+        let follows_list = h
+            .follows
+            .iter()
+            .map(|s| format!("\"{}\"", s.replace('"', "\\\"")))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let overrules_list = h
+            .overrules
+            .iter()
+            .map(|s| format!("\"{}\"", s.replace('"', "\\\"")))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let comma = if idx + 1 < program.holdings.len() {
+            ","
+        } else {
+            ""
+        };
+        let _ = writeln!(
+            out,
+            "  {{ name := \"{}\", court := {court_expr}, status := {status_expr}, follows := [{follows_list}], overrules := [{overrules_list}] }}{comma}",
+            h.name.replace('"', "\\\"")
+        );
+    }
+    out.push_str("]\n\n");
+
+    let zombies = find_zombie_precedents(program);
+    let zombie_list = zombies
+        .iter()
+        .map(|z| {
+            format!(
+                "\"{}::{} -> {}\"",
+                z.dependent_kind,
+                z.dependent_name.replace('"', "\\\""),
+                z.dead_holding.replace('"', "\\\"")
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(", ");
+    let _ = writeln!(
+        out,
+        "def zombiePrecedents : List String := [{zombie_list}]\n"
+    );
+
+    // Emit executable judicial holdings as total Lean 4 defs
+    for h in &program.holdings {
+        let (Some(body), Some(ret_expr)) = (&h.decl.body, &h.decl.return_type) else {
+            continue;
+        };
+        if let Some(c) = &h.decl.cite {
+            let _ = writeln!(out, "/-- Case-law holding ({}) — Citation: {c} -/", h.court);
+        } else {
+            let _ = writeln!(out, "/-- Case-law holding ({}) -/", h.court);
+        }
+        let mut h_ctx = lean_ctx.clone();
+        let mut int_vars = BTreeSet::new();
+        let hid = sanitize_lean_id(&h.name);
+        let _ = write!(out, "def {hid}");
+        for p in &h.decl.params {
+            let pn = sanitize_lean_id(&p.name);
+            let lt = type_expr_to_lean(&p.ty);
+            if lt == "Int" {
+                int_vars.insert(p.name.clone());
+            }
+            match unwrap_type_expr(&p.ty) {
+                TypeExpr::Named(n, _) if n == "Date" => {
+                    h_ctx.date_vars.insert(p.name.clone());
+                }
+                TypeExpr::Named(n, _) if n == "Duration" => {
+                    h_ctx.dur_vars.insert(p.name.clone());
+                }
+                TypeExpr::Map(_, _, _) => {
+                    h_ctx.map_vars.insert(p.name.clone());
+                }
+                _ => {}
+            }
+            let _ = write!(out, " ({pn} : {lt})");
+        }
+        let ret_lean = type_expr_to_lean(ret_expr);
+        let _ = writeln!(out, " : {ret_lean} :=");
+        let body_str = emit_block_lean(body, disc_map, disc_cursor, false, &int_vars, &h_ctx);
+        let _ = writeln!(out, "  {body_str}\n");
+    }
 }
 
 /// Kernel-verify a generated Lean 4 source module using the local `lean` binary (if installed).
@@ -2552,6 +2854,53 @@ verify "Total fuel-bounded fixpoint proves 2-hop reachability" {
             assert!(
                 report.verified,
                 "Lean 4 Phase 6 verification failed: errors={:?}",
+                report.errors
+            );
+            assert_eq!(report.sorry_count, 0);
+        }
+    }
+
+    #[test]
+    fn lean4_verifies_precedent_holdings_no_zombies_and_harmonized_circuits() {
+        let src = r#"
+holding chevron court SupremeCourt decided 1984-06-25;
+holding loper court SupremeCourt decided 2024-06-28 overrules chevron;
+
+holding ca2_ok
+  court Appellate(CA2)
+  decided 2025-01-01
+  interprets "IRC §162(a)"
+  follows loper
+  (x: Money<USD>, dedicated: Bool) -> Bool
+{
+    dedicated && x <= $10_000.00
+}
+
+holding ca9_ok
+  court Appellate(CA9)
+  decided 2025-02-01
+  interprets "IRC §162(a)"
+  follows loper
+  (x: Money<USD>, dedicated: Bool) -> Bool
+{
+    if x > $10_000.00 { false } else { dedicated }
+}
+
+verify "Zero zombie precedent" { no_zombie_precedent }
+verify "CA2 and CA9 harmonized" { no_circuit_split on "IRC §162(a)" }
+"#;
+        let prog = parse_source(src, "phase8_precedent.law").unwrap();
+        let checked = check_program(&prog).unwrap();
+        let lean = export_lean4(&checked);
+        assert!(lean.contains("inductive CourtTier"));
+        assert!(lean.contains("def zombiePrecedents : List String := []"));
+        assert!(!lean.contains("sorry"));
+
+        let report = verify_lean4(&lean);
+        if report.lean_available {
+            assert!(
+                report.verified,
+                "Lean 4 Phase 8 precedent verification failed: errors={:?}",
                 report.errors
             );
             assert_eq!(report.sorry_count, 0);

@@ -45,8 +45,8 @@ use juris_eval::{
 };
 use juris_lean::{export_lean4, verify_lean4};
 use juris_smt::{
-    DiffOptions, OptimizeDirection, RuleOptimizeOptions, abduce_rule, diff_programs, explain_rule,
-    optimize_program, optimize_rule, verify_program,
+    DiffOptions, HuntOptions, OptimizeDirection, RuleOptimizeOptions, abduce_rule, diff_programs,
+    explain_rule, hunt_program, optimize_program, optimize_rule, verify_program,
 };
 use juris_syntax::parse_source;
 use serde_json::{Value as JsonValue, json};
@@ -168,7 +168,8 @@ fn tool_schemas() -> JsonValue {
                     "inputs": { "type": "object", "description": "Parameter name -> JSON value (use null or \"unknown\" for unknown facts)" },
                     "event_date": { "type": "string", "description": "ISO date YYYY-MM-DD of real-world event" },
                     "as_of": { "type": "string", "description": "ISO date YYYY-MM-DD of governing law snapshot" },
-                    "oracles": { "type": "object", "description": "Optional map of discretionary citation -> ruling value" }
+                    "oracles": { "type": "object", "description": "Optional map of discretionary citation -> ruling value" },
+                    "court": { "type": "string", "description": "Optional forum court (e.g. SupremeCourt, CA2, CA9) for binding GoodLaw precedent resolution" }
                 }
             }
         },
@@ -340,7 +341,27 @@ fn tool_schemas() -> JsonValue {
                     "flip_to": { "type": "string", "description": "Optional desired flipped outcome (auto-flips Bool outcomes)" },
                     "event_date": { "type": "string" },
                     "as_of": { "type": "string" },
-                    "oracles": { "type": "object" }
+                    "oracles": { "type": "object" },
+                    "court": { "type": "string", "description": "Optional forum court for binding GoodLaw precedent resolution" }
+                }
+            }
+        },
+        {
+            "name": "juris_hunt",
+            "description": "Zero-config automated Z3 loophole & dead-law hunter: detects unreachable branches (H001), vacuous guards (H002), shadowed safe harbors (H003), unreachable discretionary blocks (H004), benefit cliffs (H005), extreme marginal tax spikes (H006), and entity/income-splitting arbitrage (H007).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string" },
+                    "source": { "type": "string" },
+                    "filename": { "type": "string" },
+                    "rule": { "type": "string", "description": "Optional single rule name filter" },
+                    "max_domain": { "type": "string", "description": "Upper numeric bound for unbounded parameters (default 1000000)" },
+                    "emtr_threshold": { "type": "number", "description": "Marginal drop/jump % threshold (default 100.0)" },
+                    "min_arbitrage": { "type": "string", "description": "Minimum splitting arbitrage magnitude (default 1.00)" },
+                    "enable_dead_code": { "type": "boolean" },
+                    "enable_cliffs": { "type": "boolean" },
+                    "enable_arbitrage": { "type": "boolean" }
                 }
             }
         }
@@ -416,6 +437,7 @@ fn handle_tool_call(params: &JsonValue) -> Result<JsonValue, (i32, String)> {
                 "package": checked.package.as_ref().map(|p| &p.name),
                 "modules": checked.modules.len(),
                 "rules": checked.rules.len(),
+                "holdings": checked.holdings.len(),
                 "deontics": checked.deontics.len(),
                 "verifies": checked.verifies.len(),
                 "optimizes": checked.optimizes.len(),
@@ -452,6 +474,10 @@ fn handle_tool_call(params: &JsonValue) -> Result<JsonValue, (i32, String)> {
                 }
                 opts.oracles = omap;
             }
+            opts.court = args
+                .get("court")
+                .and_then(JsonValue::as_str)
+                .map(ToString::to_string);
             let out =
                 eval_rule_from_json(&checked, rule, &inputs, opts).map_err(|e| e.to_string())?;
             serde_json::to_value(out).map_err(|e| format!("serialization error: {e}"))
@@ -817,6 +843,10 @@ fn handle_tool_call(params: &JsonValue) -> Result<JsonValue, (i32, String)> {
                     .and_then(JsonValue::as_str)
                     .map_or_else(|| Ok(default_today()), parse_iso_date)?,
                 oracles: oracle_map,
+                court: args
+                    .get("court")
+                    .and_then(JsonValue::as_str)
+                    .map(ToString::to_string),
             };
             let flip_to = args.get("flip_to").and_then(JsonValue::as_str);
             let report = explain_rule(&checked, rule, &input_map, opts, flip_to)?;
@@ -827,6 +857,37 @@ fn handle_tool_call(params: &JsonValue) -> Result<JsonValue, (i32, String)> {
                 obj.insert("plain_language".to_string(), json!(plain));
             }
             Ok(payload)
+        })(),
+        "juris_hunt" => (|| {
+            let checked = load_checked(&args)?;
+            let mut opts = HuntOptions::default();
+            if let Some(r) = args.get("rule").and_then(JsonValue::as_str) {
+                opts.rule_filter = Some(r.to_string());
+            }
+            if let Some(md) = args.get("max_domain").and_then(JsonValue::as_str) {
+                opts.max_domain = ExactDecimal::parse(
+                    &md.trim().trim_start_matches('$').replace([',', '_'], ""),
+                )?;
+            }
+            if let Some(et) = args.get("emtr_threshold").and_then(JsonValue::as_f64) {
+                opts.emtr_threshold_pct = et;
+            }
+            if let Some(ma) = args.get("min_arbitrage").and_then(JsonValue::as_str) {
+                opts.min_arbitrage_gain = ExactDecimal::parse(
+                    &ma.trim().trim_start_matches('$').replace([',', '_'], ""),
+                )?;
+            }
+            if let Some(b) = args.get("enable_dead_code").and_then(JsonValue::as_bool) {
+                opts.enable_dead_code = b;
+            }
+            if let Some(b) = args.get("enable_cliffs").and_then(JsonValue::as_bool) {
+                opts.enable_cliffs = b;
+            }
+            if let Some(b) = args.get("enable_arbitrage").and_then(JsonValue::as_bool) {
+                opts.enable_arbitrage = b;
+            }
+            let report = hunt_program(&checked, &opts);
+            serde_json::to_value(&report).map_err(|e| format!("serialization error: {e}"))
         })(),
         other => return Err((-32602, format!("Unknown tool: {other}"))),
     };
@@ -923,7 +984,7 @@ mod tests {
         assert_eq!(init["result"]["serverInfo"]["name"], "juris-mcp");
 
         let list = handle_request(&json!({"jsonrpc":"2.0","id":2,"method":"tools/list"})).unwrap();
-        assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 13);
+        assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 14);
 
         let src = r#"
 rule check_expense(amount: Money<USD>) -> Money<USD> ! Discretionary<TaxCourt> {
@@ -1103,5 +1164,24 @@ optimize "Max fee up to $2k" {
         let exp_text = exp_resp["result"]["content"][0]["text"].as_str().unwrap();
         assert!(exp_text.contains("\"scope\": \"x\""));
         assert!(exp_text.contains("How to Challenge or Change This Outcome"));
+
+        // Test `juris_hunt` MCP tool
+        let hunt_resp = handle_request(&json!({
+            "jsonrpc": "2.0",
+            "id": 12,
+            "method": "tools/call",
+            "params": {
+                "name": "juris_hunt",
+                "arguments": {
+                    "source": "pure rule cliff(x: Money<USD>) -> Money<USD> { if x <= $10_000.00 { $2_000.00 } else { $0.00 } }",
+                    "max_domain": "50000"
+                }
+            }
+        }))
+        .unwrap();
+        assert_eq!(hunt_resp["result"]["isError"], false);
+        let hunt_text = hunt_resp["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(hunt_text.contains("H005"));
+        assert!(hunt_text.contains("H007"));
     }
 }

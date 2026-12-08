@@ -26,6 +26,16 @@ pub enum NormativeEdgeKind {
     Repeals,
     /// Higher-authority `non_derogable` statutory floor constraining a lower-authority contract/ordinance.
     NonDerogableFloor,
+    /// Judicial holding overruling an earlier holding (`overrules`).
+    Overrules,
+    /// Holding or statutory/regulatory rule relying on a judicial holding (`follows`).
+    Follows,
+    /// Judicial holding distinguishing a prior holding (`distinguishes`).
+    Distinguishes,
+    /// Legislative abrogation overriding a judicial holding (`abrogated_by`).
+    Abrogates,
+    /// Judicial holding interpreting a statutory rule or citation (`interprets`).
+    Interprets,
 }
 
 impl NormativeEdgeKind {
@@ -36,6 +46,11 @@ impl NormativeEdgeKind {
             Self::Amends => "amends",
             Self::Repeals => "repeals",
             Self::NonDerogableFloor => "non_derogable floor over",
+            Self::Overrules => "overrules",
+            Self::Follows => "follows",
+            Self::Distinguishes => "distinguishes",
+            Self::Abrogates => "abrogates",
+            Self::Interprets => "interprets",
         }
     }
 }
@@ -153,6 +168,101 @@ impl StatuteGraph {
                         to_file: lower.source_file.clone(),
                         to_authority: lower.authority.to_string(),
                         cross_file: floor.source_file != lower.source_file,
+                    });
+                }
+            }
+        }
+
+        // Case-law precedent edges (`overrules`, `follows`, `distinguishes`, `abrogates`, `interprets`)
+        for h in &program.holdings {
+            let from_auth = h.court.to_string();
+            for ov in &h.overrules {
+                if let Some(target) = program.find_holding(ov) {
+                    normative_edges.push(NormativeEdge {
+                        kind: NormativeEdgeKind::Overrules,
+                        from_item: h.name.clone(),
+                        from_file: h.source_file.clone(),
+                        from_authority: from_auth.clone(),
+                        to_item: target.name.clone(),
+                        to_file: target.source_file.clone(),
+                        to_authority: target.court.to_string(),
+                        cross_file: h.source_file != target.source_file,
+                    });
+                }
+            }
+            for fol in &h.follows {
+                if let Some(target) = program.find_holding(fol) {
+                    normative_edges.push(NormativeEdge {
+                        kind: NormativeEdgeKind::Follows,
+                        from_item: h.name.clone(),
+                        from_file: h.source_file.clone(),
+                        from_authority: from_auth.clone(),
+                        to_item: target.name.clone(),
+                        to_file: target.source_file.clone(),
+                        to_authority: target.court.to_string(),
+                        cross_file: h.source_file != target.source_file,
+                    });
+                }
+            }
+            for dist in &h.distinguishes {
+                if let Some(target) = program.find_holding(dist) {
+                    normative_edges.push(NormativeEdge {
+                        kind: NormativeEdgeKind::Distinguishes,
+                        from_item: h.name.clone(),
+                        from_file: h.source_file.clone(),
+                        from_authority: from_auth.clone(),
+                        to_item: target.name.clone(),
+                        to_file: target.source_file.clone(),
+                        to_authority: target.court.to_string(),
+                        cross_file: h.source_file != target.source_file,
+                    });
+                }
+            }
+            if let Some(ab) = &h.abrogated_by {
+                let (by_file, by_auth) =
+                    program.rules.iter().find(|r| r.name == ab.by).map_or_else(
+                        || (h.source_file.clone(), "Statute".to_string()),
+                        |r| (r.source_file.clone(), r.authority.to_string()),
+                    );
+                normative_edges.push(NormativeEdge {
+                    kind: NormativeEdgeKind::Abrogates,
+                    from_item: ab.by.clone(),
+                    from_file: by_file.clone(),
+                    from_authority: by_auth,
+                    to_item: h.name.clone(),
+                    to_file: h.source_file.clone(),
+                    to_authority: from_auth.clone(),
+                    cross_file: by_file != h.source_file,
+                });
+            }
+            for interp in &h.interprets {
+                if let Some(rule) = program.rules.iter().find(|r| r.name == *interp) {
+                    normative_edges.push(NormativeEdge {
+                        kind: NormativeEdgeKind::Interprets,
+                        from_item: h.name.clone(),
+                        from_file: h.source_file.clone(),
+                        from_authority: from_auth.clone(),
+                        to_item: rule.name.clone(),
+                        to_file: rule.source_file.clone(),
+                        to_authority: rule.authority.to_string(),
+                        cross_file: h.source_file != rule.source_file,
+                    });
+                }
+            }
+        }
+        // Statutory/regulatory rules relying on judicial holdings (`rule ... follows <holding>`)
+        for r in &program.rules {
+            for fol in &r.decl.follows {
+                if let Some(target) = program.find_holding(fol) {
+                    normative_edges.push(NormativeEdge {
+                        kind: NormativeEdgeKind::Follows,
+                        from_item: r.name.clone(),
+                        from_file: r.source_file.clone(),
+                        from_authority: r.authority.to_string(),
+                        to_item: target.name.clone(),
+                        to_file: target.source_file.clone(),
+                        to_authority: target.court.to_string(),
+                        cross_file: r.source_file != target.source_file,
                     });
                 }
             }
