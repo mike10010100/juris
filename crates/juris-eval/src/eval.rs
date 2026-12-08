@@ -193,6 +193,7 @@ struct Evaluator<'a> {
     trace: ProofTrace,
     depth: usize,
     fixpoint: Option<FixpointFrame>,
+    type_scopes: Vec<BTreeMap<String, Ty>>,
 }
 
 impl<'a> Evaluator<'a> {
@@ -203,6 +204,156 @@ impl<'a> Evaluator<'a> {
             trace: ProofTrace::default(),
             depth: 0,
             fixpoint: None,
+            type_scopes: Vec::new(),
+        }
+    }
+
+    fn lookup_var_ty(&self, name: &str) -> Option<&Ty> {
+        for scope in self.type_scopes.iter().rev() {
+            if let Some(ty) = scope.get(name) {
+                return Some(ty);
+            }
+        }
+        None
+    }
+
+    fn infer_expr_ty(&self, expr: &Expr) -> Ty {
+        match &expr.kind {
+            ExprKind::BoolLit(_)
+            | ExprKind::Unary {
+                op: UnaryOp::Not, ..
+            }
+            | ExprKind::InList { .. } => Ty::Bool,
+            ExprKind::IntLit(_) => Ty::Int,
+            ExprKind::DecimalLit(_) => Ty::Decimal,
+            ExprKind::PercentLit(_) => Ty::Percent,
+            ExprKind::MoneyLit { currency, .. } => Ty::Money(currency.clone()),
+            ExprKind::PhysicalLit { unit, .. } => Ty::Physical(*unit),
+            ExprKind::DateLit(_) => Ty::Date,
+            ExprKind::DurationLit { .. } => Ty::Duration,
+            ExprKind::StringLit(_) => Ty::String,
+            ExprKind::StructLit { name, .. } => Ty::Struct(name.clone()),
+            ExprKind::Ident(n) => self.lookup_var_ty(n).cloned().unwrap_or(Ty::Any),
+            ExprKind::Path(segs)
+                if segs.len() == 2 && self.program.enums.contains_key(&segs[0]) =>
+            {
+                Ty::Enum(segs[0].clone())
+            }
+            ExprKind::FieldAccess { target, field } => {
+                if let Ty::Struct(sname) = self.infer_expr_ty(target).base_type()
+                    && let Some(sinfo) = self.program.structs.get(sname)
+                    && let Some((_, fty)) = sinfo.fields.iter().find(|(f, _)| f == field)
+                {
+                    return fty.base_type().clone();
+                }
+                for sinfo in self.program.structs.values() {
+                    if let Some((_, fty)) = sinfo.fields.iter().find(|(f, _)| f == field) {
+                        return fty.base_type().clone();
+                    }
+                }
+                Ty::Any
+            }
+            ExprKind::Index { target, .. } => match self.infer_expr_ty(target).base_type() {
+                Ty::List(el) => (**el).clone(),
+                Ty::Map(_, val) => (**val).clone(),
+                _ => Ty::Any,
+            },
+            ExprKind::ListLit(elems) => Ty::List(Box::new(
+                elems
+                    .first()
+                    .map_or(Ty::Any, |first| self.infer_expr_ty(first)),
+            )),
+            ExprKind::MapLit(entries) => {
+                let (k, v) = entries.first().map_or((Ty::Any, Ty::Any), |(ke, ve)| {
+                    (self.infer_expr_ty(ke), self.infer_expr_ty(ve))
+                });
+                Ty::Map(Box::new(k), Box::new(v))
+            }
+            ExprKind::Unary {
+                op: UnaryOp::Neg,
+                expr: inner,
+            } => self.infer_expr_ty(inner),
+            ExprKind::Binary { op, left, right } => match op {
+                BinaryOp::Eq
+                | BinaryOp::Ne
+                | BinaryOp::Lt
+                | BinaryOp::Le
+                | BinaryOp::Gt
+                | BinaryOp::Ge
+                | BinaryOp::And
+                | BinaryOp::Or => Ty::Bool,
+                BinaryOp::Mul => {
+                    let lt = self.infer_expr_ty(left);
+                    let rt = self.infer_expr_ty(right);
+                    if matches!(lt.base_type(), Ty::Money(_) | Ty::Physical(_)) {
+                        lt
+                    } else if matches!(rt.base_type(), Ty::Money(_) | Ty::Physical(_)) {
+                        rt
+                    } else if lt != Ty::Any {
+                        lt
+                    } else {
+                        rt
+                    }
+                }
+                _ => {
+                    let lt = self.infer_expr_ty(left);
+                    if lt == Ty::Any {
+                        self.infer_expr_ty(right)
+                    } else {
+                        lt
+                    }
+                }
+            },
+            ExprKind::If {
+                then_branch,
+                else_branch,
+                ..
+            } => {
+                let tt = then_branch
+                    .tail
+                    .as_deref()
+                    .map_or(Ty::Any, |t| self.infer_expr_ty(t));
+                if tt == Ty::Any {
+                    else_branch
+                        .as_deref()
+                        .map_or(Ty::Any, |e| self.infer_expr_ty(e))
+                } else {
+                    tt
+                }
+            }
+            ExprKind::Block(b) => b.tail.as_deref().map_or(Ty::Any, |t| self.infer_expr_ty(t)),
+            ExprKind::Call { callee, args } => match &callee.kind {
+                ExprKind::Path(segs)
+                    if segs.len() == 2 && self.program.enums.contains_key(&segs[0]) =>
+                {
+                    Ty::Enum(segs[0].clone())
+                }
+                ExprKind::Ident(n) => match n.as_str() {
+                    "len" | "days_between" => Ty::Int,
+                    "contains_key" | "any" | "all" => Ty::Bool,
+                    "filter" | "min" | "max" | "clamp" | "abs" | "floor_dollars"
+                    | "ceil_dollars" | "round_half_up" | "evidence" => {
+                        args.first().map_or(Ty::Any, |a| self.infer_expr_ty(a))
+                    }
+                    "get_or" => args.get(2).map_or(Ty::Any, |a| self.infer_expr_ty(a)),
+                    "fold" => args.get(1).map_or(Ty::Any, |a| self.infer_expr_ty(a)),
+                    _ => self
+                        .program
+                        .rules
+                        .iter()
+                        .find(|r| r.name == *n)
+                        .map(|r| r.return_type.base_type().clone())
+                        .or_else(|| {
+                            self.program
+                                .find_holding(n)
+                                .and_then(|h| h.return_type.as_ref())
+                                .map(|t| t.base_type().clone())
+                        })
+                        .unwrap_or(Ty::Any),
+                },
+                _ => Ty::Any,
+            },
+            _ => Ty::Any,
         }
     }
 
@@ -340,11 +491,18 @@ impl<'a> Evaluator<'a> {
         for ((pname, _), arg) in holding.param_types.iter().zip(args.iter()) {
             env.insert(pname.clone(), arg.clone());
         }
+        let mut tscope = BTreeMap::new();
+        for (pname, pty) in &holding.param_types {
+            tscope.insert(pname.clone(), pty.base_type().clone());
+        }
+        self.type_scopes.push(tscope);
         self.depth += 1;
-        let result = match self.eval_block(body, &env)? {
+        let flow = self.eval_block(body, &env);
+        self.depth = self.depth.saturating_sub(1);
+        self.type_scopes.pop();
+        let result = match flow? {
             ControlFlow::Value(v) | ControlFlow::Return(v) => v,
         };
-        self.depth = self.depth.saturating_sub(1);
         Ok(result)
     }
 
@@ -365,9 +523,16 @@ impl<'a> Evaluator<'a> {
         );
 
         let env = self.bind_params(rule, args);
+        let mut tscope = BTreeMap::new();
+        for (pname, pty) in &rule.param_types {
+            tscope.insert(pname.clone(), pty.base_type().clone());
+        }
+        self.type_scopes.push(tscope);
         self.depth += 1;
-        let flow = self.eval_block(&rule.decl.body, &env)?;
+        let flow = self.eval_block(&rule.decl.body, &env);
         self.depth = self.depth.saturating_sub(1);
+        self.type_scopes.pop();
+        let flow = flow?;
 
         let result = match flow {
             ControlFlow::Value(v) | ControlFlow::Return(v) => v,
@@ -427,7 +592,13 @@ impl<'a> Evaluator<'a> {
                     discovered: BTreeMap::new(),
                 });
                 let env = self.bind_params(rule, &args);
+                let mut tscope = BTreeMap::new();
+                for (pname, pty) in &rule.param_types {
+                    tscope.insert(pname.clone(), pty.base_type().clone());
+                }
+                self.type_scopes.push(tscope);
                 let flow = self.eval_block(&rule.decl.body, &env);
+                self.type_scopes.pop();
                 if let Some(frame) = self.fixpoint.take() {
                     for (dk, dv) in frame.discovered {
                         discovered_this_pass.entry(dk).or_insert(dv);
@@ -507,15 +678,30 @@ impl<'a> Evaluator<'a> {
         block: &Block,
         env: &BTreeMap<String, EvalVal>,
     ) -> Result<ControlFlow, EvalError> {
+        self.type_scopes.push(BTreeMap::new());
+        let res = self.eval_block_inner(block, env);
+        self.type_scopes.pop();
+        res
+    }
+
+    fn eval_block_inner(
+        &mut self,
+        block: &Block,
+        env: &BTreeMap<String, EvalVal>,
+    ) -> Result<ControlFlow, EvalError> {
         let mut local = env.clone();
         let mut last = EvalVal::known(Value::Unit);
 
         for stmt in &block.stmts {
             match stmt {
                 Stmt::Let { name, value, .. } => {
+                    let inferred_ty = self.infer_expr_ty(value);
                     let v = self.eval_expr(value, &mut local)?;
                     if let EvalVal::NeedsAdjudication(_) = &v {
                         return Ok(ControlFlow::Return(v));
+                    }
+                    if let Some(top) = self.type_scopes.last_mut() {
+                        top.insert(name.clone(), inferred_ty);
                     }
                     local.insert(name.clone(), v);
                 }
@@ -1853,7 +2039,27 @@ impl<'a> Evaluator<'a> {
                         },
                     });
                 }
-                Ok(acc.unwrap_or_else(|| EvalVal::known(Value::Percent(ExactDecimal::ZERO))))
+                if let Some(res) = acc {
+                    Ok(res)
+                } else {
+                    let elem_ty = match self.infer_expr_ty(&args[0]).base_type() {
+                        Ty::List(inner) => (**inner).clone(),
+                        _ => Ty::Any,
+                    };
+                    let mut lscope = BTreeMap::new();
+                    if let Some(p0) = params.first() {
+                        lscope.insert(p0.clone(), elem_ty);
+                    }
+                    self.type_scopes.push(lscope);
+                    let body_ty = self.infer_expr_ty(body);
+                    self.type_scopes.pop();
+                    let zero_val = if body_ty == Ty::Any {
+                        Value::Percent(ExactDecimal::ZERO)
+                    } else {
+                        Value::zero_for_ty(&body_ty)
+                    };
+                    Ok(EvalVal::known(zero_val))
+                }
             }
             "filter" => {
                 let ExprKind::Lambda { params, body } = &args[1].kind else {

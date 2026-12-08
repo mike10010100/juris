@@ -11,7 +11,7 @@ env:
 
 jobs:
   quality-gate:
-    name: Rust Quality Gate & Legal Verification
+    name: Rust Quality Gate, Z3 & Lean 4.36 Verification
     runs-on: ubuntu-latest
 
     steps:
@@ -29,16 +29,30 @@ jobs:
       - name: Install CI Cargo Utilities
         uses: taiki-e/install-action@v2
         with:
-          tool: cargo-nextest,cargo-llvm-cov,cargo-deny,cargo-audit,cargo-mutants
+          tool: cargo-nextest,cargo-llvm-cov,cargo-deny,cargo-audit
 
       - name: Install Z3 SMT Solver
         run: sudo apt-get update && sudo apt-get install -y z3
+
+      - name: Cache Lean 4.36.0 Toolchain
+        uses: actions/cache@v4
+        with:
+          path: ~/.elan
+          key: elan-lean4-v4.36.0-${{ runner.os }}-${{ runner.arch }}
+
+      - name: Install Lean 4.36.0 Toolchain (elan)
+        run: |
+          if [ ! -x "$HOME/.elan/bin/lean" ]; then
+            curl -sSf https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh | sh -s -- -y --default-toolchain leanprover/lean4:v4.36.0
+          fi
+          echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
+          "$HOME/.elan/bin/lean" --version
 
       - name: Enforce Code Formatting
         run: cargo fmt --all -- --check
 
       - name: Run Strict Clippy Lints
-        run: cargo clippy --all-targets --all-features -- -D warnings
+        run: cargo clippy --workspace --all-targets --all-features -- -D warnings
 
       - name: Dependency Policy Governance (cargo-deny)
         run: cargo deny check
@@ -46,13 +60,15 @@ jobs:
       - name: Security Vulnerability Scan (cargo-audit)
         run: cargo audit
 
-      - name: Run Test Suite (cargo-nextest)
+      - name: Run Full Test Suite + Three-Way Differential (eval == Z3 == Lean 4.36) + Schema Contracts
+        env:
+          JURIS_REQUIRE_LEAN: "1"
         run: cargo nextest run --all-features
 
       - name: Run Documentation Tests
         run: cargo test --doc --all-features
 
-      - name: Run Showcase Verification & In-File Legal Tests
+      - name: Run Showcase Verification (Z3 + Lean 4.36 Kernel) & In-File Legal Tests
         run: |
           cargo build --release
           for f in \
@@ -71,8 +87,7 @@ jobs:
             ./target/release/juris check "$f"
             ./target/release/juris audit "$f"
             ./target/release/juris verify "$f"
-            ./target/release/juris export "$f" --target lean4 -o "/tmp/$(basename "$f").lean"
-            ! grep -q "sorry" "/tmp/$(basename "$f").lean"
+            ./target/release/juris export "$f" --target lean4 --verify
           done
           ./target/release/juris verify examples/08_us_tax_benefit_cliff_stack/proposed_cliff_fix
           ./target/release/juris optimize examples/08_us_tax_benefit_cliff_stack/anomaly_hunt/real_us_tax_anomalies.law.md
@@ -103,9 +118,9 @@ jobs:
           ./target/release/juris graph examples/12_case_law_precedent_and_loophole_hunt
           ./target/release/juris hunt examples/12_case_law_precedent_and_loophole_hunt/loophole_hunt_crucible.law.md --max-domain 500000
           ./target/release/juris hunt examples/08_us_tax_benefit_cliff_stack/juris.toml --rule irc_32_eitc --max-domain 200000
-          ./target/release/juris lint examples/11_hr930_bill_lint_and_uslm/xml/usc_42_45_ssa_rra_extract.xml
+          ./target/release/juris lint examples/11_hr930_bill_lint_and_uslm/xml/usc_42_45_ssa_rra_extract.xml --verify-lean
           ./target/release/juris lint examples/11_hr930_bill_lint_and_uslm/xml/usc_42_45_ssa_rra_extract.xml \
-            --bill examples/11_hr930_bill_lint_and_uslm/xml/hr930_revised.xml
+            --bill examples/11_hr930_bill_lint_and_uslm/xml/hr930_revised.xml --verify-lean
           ./target/release/juris explain examples/11_hr930_bill_lint_and_uslm/hr930_revised.law.md \
             --rule ssdi_insured_status \
             --inputs '{"quarters_total": 40, "quarters_in_last_40": 15, "age": 45, "is_statutorily_blind": false}'
@@ -119,5 +134,32 @@ jobs:
       - name: Generate Code Coverage (cargo-llvm-cov)
         run: cargo llvm-cov --all-features --workspace --lcov --output-path lcov.info
 
-      - name: Run Mutation Testing Smoke Test (cargo-mutants)
-        run: cargo mutants --file crates/juris-core/src/date.rs -p juris-core
+  mutation-testing:
+    name: Mutation Testing (${{ matrix.file }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        file:
+          - crates/juris-core/src/date.rs
+          - crates/juris-core/src/decimal.rs
+          - crates/juris-core/src/bitemporal.rs
+          - crates/juris-core/src/precedent.rs
+
+    steps:
+      - name: Checkout Source Code
+        uses: actions/checkout@v4
+
+      - name: Install Rust Toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Enable Rust Cache
+        uses: Swatinem/rust-cache@v2
+
+      - name: Install cargo-nextest & cargo-mutants
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-nextest,cargo-mutants
+
+      - name: Run cargo-mutants on ${{ matrix.file }}
+        run: cargo mutants --file ${{ matrix.file }} -p juris-core

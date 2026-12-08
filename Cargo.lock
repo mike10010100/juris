@@ -273,7 +273,7 @@ checksum = "3bd1574e617a9a6c1f8f8181bd7e841e1f20e4277607ef28945765188d6284d4"
 
 [[package]]
 name = "juris-cli"
-version = "0.9.0"
+version = "1.0.0"
 dependencies = [
  "clap",
  "juris-core",
@@ -290,7 +290,7 @@ dependencies = [
 
 [[package]]
 name = "juris-core"
-version = "0.9.0"
+version = "1.0.0"
 dependencies = [
  "juris-syntax",
  "proptest",
@@ -302,7 +302,7 @@ dependencies = [
 
 [[package]]
 name = "juris-eval"
-version = "0.9.0"
+version = "1.0.0"
 dependencies = [
  "juris-core",
  "juris-syntax",
@@ -314,7 +314,7 @@ dependencies = [
 
 [[package]]
 name = "juris-lean"
-version = "0.9.0"
+version = "1.0.0"
 dependencies = [
  "juris-core",
  "juris-syntax",
@@ -324,7 +324,7 @@ dependencies = [
 
 [[package]]
 name = "juris-lsp"
-version = "0.9.0"
+version = "1.0.0"
 dependencies = [
  "juris-core",
  "juris-syntax",
@@ -334,7 +334,7 @@ dependencies = [
 
 [[package]]
 name = "juris-mcp"
-version = "0.9.0"
+version = "1.0.0"
 dependencies = [
  "juris-core",
  "juris-eval",
@@ -348,7 +348,7 @@ dependencies = [
 
 [[package]]
 name = "juris-smt"
-version = "0.9.0"
+version = "1.0.0"
 dependencies = [
  "juris-core",
  "juris-eval",
@@ -360,7 +360,7 @@ dependencies = [
 
 [[package]]
 name = "juris-syntax"
-version = "0.9.0"
+version = "1.0.0"
 dependencies = [
  "serde",
  "thiserror",

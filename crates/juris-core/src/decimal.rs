@@ -159,19 +159,23 @@ impl ExactDecimal {
 
     /// Format as exact SMT-LIB2 `Real` rational literal.
     pub fn to_smt_real(self) -> String {
-        if self.0 == 0 {
-            "0.0".to_string()
-        } else if self.0 % Self::SCALE == 0 {
-            let n = self.0 / Self::SCALE;
-            if n < 0 {
-                format!("(- {}.0)", n.saturating_neg())
-            } else {
-                format!("{n}.0")
+        match self.0.cmp(&0) {
+            Ordering::Equal => "0.0".to_string(),
+            Ordering::Greater => {
+                if self.0 % Self::SCALE == 0 {
+                    format!("{}.0", self.0 / Self::SCALE)
+                } else {
+                    format!("(/ {}.0 {}.0)", self.0, Self::SCALE)
+                }
             }
-        } else if self.0 < 0 {
-            format!("(- (/ {}.0 {}.0))", self.0.saturating_neg(), Self::SCALE)
-        } else {
-            format!("(/ {}.0 {}.0)", self.0, Self::SCALE)
+            Ordering::Less => {
+                let abs = self.0.saturating_neg();
+                if self.0 % Self::SCALE == 0 {
+                    format!("(- {}.0)", abs / Self::SCALE)
+                } else {
+                    format!("(- (/ {abs}.0 {}.0))", Self::SCALE)
+                }
+            }
         }
     }
 }
@@ -265,4 +269,159 @@ impl Neg for ExactDecimal {
 /// Compare two [`ExactDecimal`] values.
 pub fn cmp_decimal(a: ExactDecimal, b: ExactDecimal) -> Ordering {
     a.0.cmp(&b.0)
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, missing_docs)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_raw_percent_rounding_formatting_and_smt_real_cover_all_branches() {
+        assert_eq!(ExactDecimal::ZERO.raw(), 0);
+        assert_eq!(ExactDecimal::from_raw(42).raw(), 42);
+        assert_eq!(ExactDecimal::from_raw(-7).raw(), -7);
+
+        // 6-digit exact parsing + 7th-digit rounding boundary (<5, ==5, >5) + 8th digit ignored
+        assert_eq!(ExactDecimal::parse("1.123456").unwrap().raw(), 1_123_456);
+        assert_eq!(ExactDecimal::parse("1.0000014").unwrap().raw(), 1_000_001);
+        assert_eq!(ExactDecimal::parse("1.0000015").unwrap().raw(), 1_000_002);
+        assert_eq!(ExactDecimal::parse("1.0000019").unwrap().raw(), 1_000_002);
+        assert_eq!(ExactDecimal::parse("1.00000149").unwrap().raw(), 1_000_001);
+        assert_eq!(ExactDecimal::parse("+2.5").unwrap().raw(), 2_500_000);
+        assert_eq!(ExactDecimal::parse("-2.5").unwrap().raw(), -2_500_000);
+
+        // parse_percent
+        assert_eq!(ExactDecimal::parse_percent("12.5").unwrap().raw(), 125_000);
+        assert_eq!(ExactDecimal::parse_percent("5").unwrap().raw(), 50_000);
+
+        // round_half_up: digits >= 6, digits == 2, digits == 0, positive & negative
+        let tiny = ExactDecimal::from_raw(1_234_567);
+        assert_eq!(tiny.round_half_up(6), tiny);
+        assert_eq!(tiny.round_half_up(7), tiny);
+        assert_eq!(
+            ExactDecimal::parse("1.234").unwrap().round_half_up(2),
+            ExactDecimal::parse("1.23").unwrap()
+        );
+        assert_eq!(
+            ExactDecimal::parse("1.235").unwrap().round_half_up(2),
+            ExactDecimal::parse("1.24").unwrap()
+        );
+        assert_eq!(
+            ExactDecimal::parse("1.5").unwrap().round_half_up(0),
+            ExactDecimal::from_int(2)
+        );
+        assert_eq!(
+            ExactDecimal::parse("1.4").unwrap().round_half_up(0),
+            ExactDecimal::from_int(1)
+        );
+        assert_eq!(
+            ExactDecimal::parse("-1.5").unwrap().round_half_up(0),
+            ExactDecimal::from_int(-2)
+        );
+        assert_eq!(
+            ExactDecimal::parse("-1.4").unwrap().round_half_up(0),
+            ExactDecimal::from_int(-1)
+        );
+
+        // ceil_whole exact integer vs fractional
+        assert_eq!(
+            ExactDecimal::from_int(3).ceil_whole(),
+            ExactDecimal::from_int(3)
+        );
+        assert_eq!(
+            ExactDecimal::parse("3.01").unwrap().ceil_whole(),
+            ExactDecimal::from_int(4)
+        );
+        assert_eq!(
+            ExactDecimal::from_int(-3).ceil_whole(),
+            ExactDecimal::from_int(-3)
+        );
+        assert_eq!(
+            ExactDecimal::parse("-3.25").unwrap().ceil_whole(),
+            ExactDecimal::from_int(-3)
+        );
+
+        // to_int_trunc
+        assert_eq!(ExactDecimal::ZERO.to_int_trunc(), 0);
+        assert_eq!(ExactDecimal::parse("1.9").unwrap().to_int_trunc(), 1);
+        assert_eq!(ExactDecimal::parse("-1.9").unwrap().to_int_trunc(), -1);
+        assert_eq!(ExactDecimal::parse("42.5").unwrap().to_int_trunc(), 42);
+
+        // format_money (USD & non-USD, zero, positive, negative)
+        assert_eq!(ExactDecimal::ZERO.format_money("USD"), "$0.00");
+        assert_eq!(
+            ExactDecimal::parse("12.34").unwrap().format_money("USD"),
+            "$12.34"
+        );
+        assert_eq!(
+            ExactDecimal::parse("-12.34").unwrap().format_money("USD"),
+            "-$12.34"
+        );
+        assert_eq!(
+            ExactDecimal::parse("12.34").unwrap().format_money("EUR"),
+            "EUR 12.34"
+        );
+        assert_eq!(
+            ExactDecimal::parse("-0.05").unwrap().format_money("EUR"),
+            "-EUR 0.05"
+        );
+
+        // format_percent & Display
+        assert_eq!(
+            ExactDecimal::parse("0.125").unwrap().format_percent(),
+            "12.5%"
+        );
+        assert_eq!(ExactDecimal::ZERO.to_string(), "0");
+        assert_eq!(ExactDecimal::parse("-0.5").unwrap().to_string(), "-0.5");
+
+        // to_smt_real: zero, pos int, neg int, pos frac, neg frac
+        assert_eq!(ExactDecimal::ZERO.to_smt_real(), "0.0");
+        assert_eq!(ExactDecimal::from_int(5).to_smt_real(), "5.0");
+        assert_eq!(ExactDecimal::from_int(-5).to_smt_real(), "(- 5.0)");
+        assert_eq!(
+            ExactDecimal::parse("1.5").unwrap().to_smt_real(),
+            "(/ 1500000.0 1000000.0)"
+        );
+        assert_eq!(
+            ExactDecimal::parse("-1.5").unwrap().to_smt_real(),
+            "(- (/ 1500000.0 1000000.0))"
+        );
+    }
+
+    #[test]
+    fn mul_and_div_cover_standard_and_checked_overflow_split_paths() {
+        // Standard Mul & Div
+        let a = ExactDecimal::parse("12.5").unwrap();
+        let b = ExactDecimal::parse("3.25").unwrap();
+        assert_eq!(a * b, ExactDecimal::parse("40.625").unwrap());
+        assert_eq!(
+            ExactDecimal::parse("7.5").unwrap() / ExactDecimal::parse("2.5").unwrap(),
+            ExactDecimal::from_int(3)
+        );
+        assert_eq!(a / ExactDecimal::ZERO, ExactDecimal::ZERO);
+
+        // Overflow-fallback Mul: a.0 * b.0 overflows i128, but split exact product fits in i128!
+        let big_a =
+            ExactDecimal::from_raw(1_000_000_000_000_000_i128 * ExactDecimal::SCALE + 400_000);
+        let big_b =
+            ExactDecimal::from_raw(20_000_000_000_000_000_i128 * ExactDecimal::SCALE + 500_000);
+        assert!(big_a.raw().checked_mul(big_b.raw()).is_none());
+        let expected_mul_raw = (1_000_000_000_000_000_i128 * 20_000_000_000_000_000_i128)
+            * ExactDecimal::SCALE
+            + 1_000_000_000_000_000_i128 * 500_000
+            + 400_000 * 20_000_000_000_000_000_i128
+            + (400_000_i128 * 500_000_i128) / ExactDecimal::SCALE;
+        assert_eq!((big_a * big_b).raw(), expected_mul_raw);
+
+        // Overflow-fallback Div: num.0 * SCALE overflows i128, rhs = 7.0 leaves non-zero remainder!
+        let big_num = ExactDecimal::from_raw(3_000_000_000_000_000_000_000_000_000_000_003_i128);
+        assert!(big_num.raw().checked_mul(ExactDecimal::SCALE).is_none());
+        let div_by = ExactDecimal::from_int(7);
+        let q = big_num.raw() / div_by.raw();
+        let r = big_num.raw() % div_by.raw();
+        assert_ne!(r, 0);
+        let expected_div_raw = q * ExactDecimal::SCALE + (r * ExactDecimal::SCALE) / div_by.raw();
+        assert_eq!((big_num / div_by).raw(), expected_div_raw);
+    }
 }

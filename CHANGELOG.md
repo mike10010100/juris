@@ -1,0 +1,80 @@
+# Changelog
+
+All notable changes to `juris` are documented in this file.
+
+The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and `juris` adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html) starting at `1.0.0`.
+
+## [1.0.0] - 2026-12-08
+
+### Added
+- **Three-Way Differential Verification Suite** (`crates/juris-cli/tests/differential_three_way.rs`): verifies exact agreement across `juris-eval`, Z3 (`juris-smt`), and the Lean 4.36.0 kernel (`juris-lean`) over 84 deterministic and seeded-random vectors spanning signed statutory rounding, fixed-point arithmetic, structs, tagged enum payloads, `Date`/`Duration`, sparse filtered `List<T>` combinators, `Map<K, V>` shadowing, and bounded `fixpoint` recursion.
+- **In-Repo Integration & Schema Stability Suite** (`crates/juris-cli/tests/integration_e2e.rs`): freezes CLI `--json` top-level contracts across 10 subcommands, verifies all 14 MCP tool schemas and live JSON-RPC execution, tests live `Content-Length`-framed `juris lsp` sessions, and validates `juris fmt`, multi-span `E0302` diagnostics, and parser error recovery.
+- **Formal Language & Soundness Specification** ([docs/SPEC.md](docs/SPEC.md)): complete EBNF grammar, static/dynamic semantics, diagnostic/lint/hunt catalogs (`E0101`–`E0705`, `L001`–`L012`, `H001`–`H007`), and a transparent three-backend soundness & boundedness matrix.
+- **CI Lean 4.36 Kernel Verification & Parallel Mutation Matrix** (`.github/workflows/ci.yml`): installs Lean 4.36.0 via `elan` in CI to run `juris export --target lean4 --verify`, `juris lint --verify-lean`, and `JURIS_REQUIRE_LEAN=1` three-way differential tests, and runs `cargo mutants` in parallel across `date.rs`, `decimal.rs`, `bitemporal.rs`, and `precedent.rs`.
+- **Cross-Platform Release Automation** (`.github/workflows/release.yml`): tagged `v*.*.*` releases automatically build prebuilt binaries and `SHA256SUMS.txt` for Linux (`x86_64`), macOS (`aarch64`/`x86_64`), and Windows (`x86_64`).
+- **Dual License Files**: added [LICENSE-MIT](LICENSE-MIT) and [LICENSE-APACHE](LICENSE-APACHE).
+
+### Fixed
+- **Signed `round_half_up` Cross-Backend Alignment**: aligned `juris-smt` (Z3) and `juris-lean` (`jurisRoundHalfUp`) with `ExactDecimal::round_half_up` (round-half-away-from-zero) on negative half-dollar values (`-$1.50` -> `-$2.00`).
+- **Typed Empty `sum(...)` in `juris-eval`**: tracked lexical `type_scopes` inside `Evaluator` so `sum(empty_list, |x| ...)` returns the exact typed zero (`0`, `$0.00`, `0%`, etc.) instead of hardcoded `0%`.
+- **SMT Parameter Type Propagation on Empty Lists**: propagated declared `List<T>`/`Map<K, V>` parameter element types onto empty `ListLit` arguments in `SmtEmitter`.
+- **SMT `let` Variable Type Tracking**: recorded inferred `Date`/`Duration`/`List`/`Map` types for `Stmt::Let` bindings in `SmtEmitter` so chained `let d = filed + 72.hours; let g = d + 4.days;` scales days vs. hours accurately in Z3.
+
+## [0.9.0] - 2026-12-08
+
+### Added
+- **Pure-Rust Stdio Language Server (`crates/juris-lsp`, `juris lsp`)**: zero new external dependencies; provides live recovering syntax/type/lint diagnostics with cross-file `relatedInformation`, hover signatures & `PrecedentStatus`, cross-file go-to-definition, document symbols, completions, code lenses, and document formatting.
+- **Canonical Formatter (`juris fmt`)**: comment- and Markdown-preserving formatter (`--check`, `--stdout`) verified strictly idempotent across all showcases.
+- **Multi-Span Cross-File Diagnostics**: `RelatedSpan` + `Span::render_note_snippet` on `E0109`, `E0302`, `E0303`, `E0701`, `E0703`, and `E0705`.
+- **Top-Level Parser Error Recovery**: `parse_source_recovering` reports all top-level syntax errors in one pass.
+- **Sound SMT `List`/`Map` Indexing**: typed `ListLit`/`MapLit` inference and compacted prefix-rank lowering for sparse post-`filter` indexing (`filter(xs, ...)[i]`).
+- **Precedent-Aware `juris diff` (`PrecedentDelta`)**: tracks added/removed/overruled/abrogated holdings, new/resolved zombie precedents (`L012`), and Z3-verified new/resolved appellate circuit splits.
+
+## [0.8.0] - 2026-12-08
+
+### Added
+- **Automated Statutory Loophole & Dead-Law Hunter (`juris hunt` + `juris_hunt` MCP)**: zero-config Z3 SAT & `MaxSMT` sweep detecting dead branches (`H001`), vacuous guards (`H002`), shadowed safe harbors (`H003`), unreachable discretionary blocks (`H004`), benefit cliffs (`H005`), >100% marginal tax spikes (`H006`), and entity/income-splitting arbitrage (`H007`) via exact 4-point Cauchy non-additivity.
+- **Case-Law Precedent, Court Hierarchy & Circuit Splits (`holding`)**: `SupremeCourt > Appellate(Circuit) > Trial(District)` static stare decisis (`E0701`–`E0705`), transitive zombie-precedent detection (`L012` / `no_zombie_precedent`), Z3 circuit-split witness synthesis (`no_circuit_split`), bitemporal forum-aware `juris eval --court`, precedent edges in `juris graph`, zero-`sorry` Lean 4.36 precedent proofs, and Showcase #12.
+
+## [0.7.0] - 2026-12-07
+
+### Added
+- **Official Legislative XML Ingester (`juris ingest`)**: streaming `quick-xml` parser for OLRC USLM U.S. Code XML, Congress.gov Bill DTD XML, and eCFR XML scaffolding verbatim `.law.md`.
+- **Structural Corpus & Bill Amendment Linter (`juris lint`)**: `L001`–`L011` structural drafting checks with zero-`sorry` Lean 4.36 structural certificate export (`--verify-lean`).
+- **Plain-Language Counterfactual Explanations (`juris explain`)**: combines proof traces with single- and multi-factor Z3 abduction challenge paths.
+- **Showcase #11**: official U.S. Code Title 42/45 XML + H.R. 930 (*Stop the Wait Act of 2025*).
+
+## [0.6.0] - 2026-12-06
+
+### Added
+- **Tagged Enum Payloads & Exhaustive `match`**, **`Map<K, V>`**, **Canonical-Hours `Duration` (`Date +/- Duration`)**, and **Verified Bounded `fixpoint`s** in both Z3 (with explicit caveats) and Lean 4.36 (total fuel recursion, zero `sorry`s).
+- **Showcase #10**: Cross-border EU GDPR + California CCPA/CPRA + SaaS Vendor DPA.
+
+## [0.5.0] - 2026-12-05
+
+### Added
+- **Z3 Worst-Case Statutory Optimization (`juris optimize`)**: `optimize` declarations and ad-hoc `--rule` extrema via Z3 `Optimize` + certified `nlsat` bisection.
+- **Bounded Symbolic `List<T>` in Z3 & Unbounded List Induction in Lean 4.36** plus **Showcase #09**.
+
+## [0.4.0] - 2026-12-04
+
+### Added
+- **Automatic Bilinear Product-Monotonicity Tactics** in `juris-smt` and `juris-lean`.
+- **Real-Law Crucible Showcases #07 & #08**: Federal FLSA vs. California Labor Code overtime dominance and authentic 5-file US IRC Tax & Benefit Cliff Stack (`§§ 1, 24, 32, 36B, 63` + OBBBA).
+
+## [0.3.0] - 2026-12-03
+
+### Added
+- **Zero-`sorry` Lean 4.36 Proof Synthesis & Kernel Verification (`juris export --target lean4 --verify`)**.
+- **K-Step Symbolic Deontic SMT Model Checker (`deontic_consistent`)** and **Showcase #06**.
+
+## [0.2.0] - 2026-12-02
+
+### Added
+- **Multi-File Statute Graphs & `juris.toml` Packages** (`import`, aliases, diamond deduplication, cycle detection, cross-file authority isolation, `juris graph`).
+- **Z3 Legislative Bill Impact Diff (`juris diff`)** and **Showcase #05**.
+
+## [0.1.0] - 2026-12-01
+
+### Added
+- Initial standalone Rust workspace (`juris-syntax`, `juris-core`, `juris-eval`, `juris-smt`, `juris-lean`, `juris-mcp`, `juris-cli`) with dual `.law`/`.law.md` syntax, evidentiary lattice, `discretionary` effect boundaries, authority supremacy, bitemporal resolution, Kleene 3-valued evaluation, deontic simulation, Z3 verification/abduction, Lean 4 export, MCP server, and Showcases #01–#04.
