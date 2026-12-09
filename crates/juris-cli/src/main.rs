@@ -19,9 +19,10 @@ use clap::{Parser, Subcommand};
 use juris_core::date::{default_today, parse_iso_date};
 use juris_core::decimal::ExactDecimal;
 use juris_core::{
-    CheckedProgram, IngestOptions, StatuteGraph, StatutoryCorpus, XmlSchemaKind, audit_program,
-    corpus_to_law_md, lint_bill_against_corpus, lint_checked_program, lint_corpus,
-    load_and_check_path, parse_xml_file,
+    BaselineKey, BatchLintReport, CheckedProgram, IngestOptions, LintReport, StatuteGraph,
+    StatutoryCorpus, XmlSchemaKind, audit_program, baseline_finding_keys, corpus_to_law_md,
+    discover_usc_title_files, lint_bill_against_corpus, lint_bill_against_corpus_with_baseline,
+    lint_checked_program, lint_corpus, load_and_check_path, parse_xml_file, referenced_usc_titles,
 };
 use juris_eval::{
     EvalOptions, OracleMap, TimelineEvent, Value, eval_rule_from_json, run_tests, simulate_deontic,
@@ -31,7 +32,7 @@ use juris_smt::{
     DiffOptions, HuntOptions, OptimizeDirection, OptimizeOutcome, RuleOptimizeOptions, abduce_rule,
     diff_programs, explain_rule, hunt_program, optimize_program, optimize_rule, verify_program,
 };
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
@@ -231,15 +232,23 @@ enum Commands {
     },
     /// Structurally lint official XML corpora, pending bills against US Code XML, or `.law` programs
     Lint {
-        /// Base XML file(s) or a `.law`/`.law.md`/`juris.toml` target
-        #[arg(required = true)]
+        /// Base XML file(s) or a `.law`/`.law.md`/`juris.toml` target (omit when using `--usc-dir`)
         files: Vec<PathBuf>,
-        /// Optional pending Congress.gov Bill XML to apply structurally against base XML files
+        /// Optional directory of OLRC U.S. Code XML files (`usc01.xml`..`usc54.xml`) for full-code sweeps or lazy title loading
+        #[arg(long)]
+        usc_dir: Option<PathBuf>,
+        /// Optional pending Congress.gov Bill XML to apply structurally against base XML files or `--usc-dir`
         #[arg(long)]
         bill: Option<PathBuf>,
+        /// Optional directory of pending Congress.gov Bill XML files to batch-lint against `--usc-dir` or base XML files
+        #[arg(long)]
+        bills_dir: Option<PathBuf>,
         /// Optional section filter for streaming large USLM titles (repeatable)
         #[arg(long = "section")]
         sections: Vec<String>,
+        /// Optional path to write a Markdown structural lint audit summary
+        #[arg(long)]
+        report_md: Option<PathBuf>,
         /// Optional path to export a zero-`sorry` Lean 4.36 structural lint certificate
         #[arg(long)]
         export_lean: Option<PathBuf>,
@@ -911,30 +920,93 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
 
         Commands::Lint {
             files,
+            usc_dir,
             bill,
+            bills_dir,
             sections,
+            report_md,
             export_lean,
             verify_lean,
             json,
         } => {
-            let is_xml = files
-                .iter()
-                .all(|p| p.extension().is_some_and(|e| e.eq_ignore_ascii_case("xml")));
-            let report = if is_xml {
-                let base = load_xml_corpus(&files, &sections)?;
-                if let Some(bill_path) = &bill {
-                    let bill_corpus = parse_xml_file(bill_path, &[]).map_err(|e| e.to_string())?;
-                    lint_bill_against_corpus(&base, &bill_corpus)
+            if bill.is_some() && bills_dir.is_some() {
+                return Err("cannot specify both --bill and --bills-dir".to_string());
+            }
+            if files.is_empty() && usc_dir.is_none() {
+                return Err("provide at least one input file or --usc-dir <DIR>".to_string());
+            }
+
+            // Batch modes: `--bills-dir` sweep or full `--usc-dir` corpus sweep without `--bill`
+            if bills_dir.is_some() || (usc_dir.is_some() && bill.is_none() && files.is_empty()) {
+                if export_lean.is_some() || verify_lean {
+                    return Err(
+                        "--export-lean / --verify-lean apply to single-target `juris lint` runs, not directory batch sweeps"
+                            .to_string(),
+                    );
+                }
+                let batch = if let Some(bdir) = &bills_dir {
+                    run_bills_dir_sweep(usc_dir.as_deref(), &files, bdir, &sections)?
+                } else if let Some(udir) = &usc_dir {
+                    run_usc_dir_sweep(udir, &sections)?
                 } else {
-                    lint_corpus(&base)
+                    return Err("invalid batch lint configuration".to_string());
+                };
+                if let Some(md_path) = &report_md {
+                    std::fs::write(md_path, batch.render_markdown()).map_err(|e| {
+                        format!(
+                            "failed to write Markdown report `{}`: {e}",
+                            md_path.display()
+                        )
+                    })?;
                 }
+                if json {
+                    println!("{}", to_pretty_json(&batch)?);
+                } else {
+                    print!("{}", batch.render_text());
+                }
+                return Ok(if batch.is_clean() {
+                    ExitCode::SUCCESS
+                } else {
+                    ExitCode::from(2)
+                });
+            }
+
+            // Single-report modes: explicit files, or `--usc-dir` + `--bill` (lazy title loading)
+            let report = if let (Some(udir), Some(bill_path)) = (&usc_dir, &bill) {
+                let mut cache = UscTitleCache::from_dir(udir)?;
+                let bill_corpus = parse_xml_file(bill_path, &[]).map_err(|e| e.to_string())?;
+                let (_loaded, rep) = lint_bill_with_usc_cache(&mut cache, &bill_corpus, &sections)?;
+                rep
             } else {
-                if bill.is_some() {
-                    return Err("--bill requires base USLM/eCFR XML file(s)".to_string());
+                let is_xml = files
+                    .iter()
+                    .all(|p| p.extension().is_some_and(|e| e.eq_ignore_ascii_case("xml")));
+                if is_xml {
+                    let base = load_xml_corpus(&files, &sections)?;
+                    if let Some(bill_path) = &bill {
+                        let bill_corpus =
+                            parse_xml_file(bill_path, &[]).map_err(|e| e.to_string())?;
+                        lint_bill_against_corpus(&base, &bill_corpus)
+                    } else {
+                        lint_corpus(&base)
+                    }
+                } else {
+                    if bill.is_some() {
+                        return Err("--bill requires base USLM/eCFR XML file(s)".to_string());
+                    }
+                    let checked = load_program(&files[0])?;
+                    lint_checked_program(&checked)
                 }
-                let checked = load_program(&files[0])?;
-                lint_checked_program(&checked)
             };
+
+            if let Some(md_path) = &report_md {
+                std::fs::write(md_path, report.render_markdown()).map_err(|e| {
+                    format!(
+                        "failed to write Markdown report `{}`: {e}",
+                        md_path.display()
+                    )
+                })?;
+            }
 
             let mut lean_verified_ok = true;
             let mut lean_report_val: Option<serde_json::Value> = None;
@@ -1238,4 +1310,224 @@ fn load_xml_corpus(files: &[PathBuf], sections: &[String]) -> Result<StatutoryCo
         }
     }
     Ok(combined)
+}
+
+fn natural_title_sort_key(key: &str) -> (u32, bool) {
+    let digits: String = key.chars().take_while(char::is_ascii_digit).collect();
+    let num = digits.parse::<u32>().unwrap_or(u32::MAX);
+    let is_app = key.ends_with('a');
+    (num, is_app)
+}
+
+struct UscTitleCache {
+    title_files: BTreeMap<String, PathBuf>,
+    entries: BTreeMap<String, (StatutoryCorpus, BTreeSet<BaselineKey>)>,
+    order: VecDeque<String>,
+    max_entries: usize,
+}
+
+impl UscTitleCache {
+    fn from_dir(dir: &Path) -> Result<Self, String> {
+        let title_files = discover_usc_title_files(dir).map_err(|e| {
+            format!(
+                "failed to discover U.S. Code XML files in `{}`: {e}",
+                dir.display()
+            )
+        })?;
+        if title_files.is_empty() {
+            return Err(format!(
+                "no OLRC U.S. Code XML files found in `{}`",
+                dir.display()
+            ));
+        }
+        Ok(Self {
+            title_files,
+            entries: BTreeMap::new(),
+            order: VecDeque::new(),
+            max_entries: 6,
+        })
+    }
+
+    fn get_or_load(
+        &mut self,
+        title_key: &str,
+        sections: &[String],
+    ) -> Result<Option<&(StatutoryCorpus, BTreeSet<BaselineKey>)>, String> {
+        if !self.entries.contains_key(title_key) {
+            let Some(path) = self.title_files.get(title_key).cloned() else {
+                return Ok(None);
+            };
+            let corpus = parse_xml_file(&path, sections).map_err(|e| e.to_string())?;
+            let baseline = baseline_finding_keys(&lint_corpus(&corpus));
+            if self.entries.len() >= self.max_entries
+                && let Some(oldest) = self.order.pop_front()
+            {
+                self.entries.remove(&oldest);
+            }
+            self.entries
+                .insert(title_key.to_string(), (corpus, baseline));
+            self.order.push_back(title_key.to_string());
+        }
+        Ok(self.entries.get(title_key))
+    }
+}
+
+fn lint_bill_with_usc_cache(
+    cache: &mut UscTitleCache,
+    bill: &StatutoryCorpus,
+    sections: &[String],
+) -> Result<(Vec<String>, LintReport), String> {
+    let mut matched_titles: Vec<String> = referenced_usc_titles(bill)
+        .into_iter()
+        .filter(|t| cache.title_files.contains_key(t))
+        .collect();
+    matched_titles.sort_by_key(|k| natural_title_sort_key(k));
+
+    if matched_titles.is_empty() {
+        let empty = StatutoryCorpus::new("No matching U.S. Code titles", XmlSchemaKind::Uslm);
+        return Ok((Vec::new(), lint_bill_against_corpus(&empty, bill)));
+    }
+    if matched_titles.len() == 1 {
+        let key = &matched_titles[0];
+        if let Some((base, baseline)) = cache.get_or_load(key, sections)? {
+            let rep = lint_bill_against_corpus_with_baseline(base, bill, baseline);
+            return Ok((matched_titles, rep));
+        }
+    }
+
+    let mut merged = StatutoryCorpus::new("", XmlSchemaKind::Uslm);
+    for (idx, key) in matched_titles.iter().enumerate() {
+        if let Some((part, _)) = cache.get_or_load(key, sections)? {
+            if idx == 0 {
+                merged = part.clone();
+            } else {
+                merged.merge(part.clone());
+            }
+        }
+    }
+    let rep = lint_bill_against_corpus(&merged, bill);
+    Ok((matched_titles, rep))
+}
+
+fn run_usc_dir_sweep(usc_dir: &Path, sections: &[String]) -> Result<BatchLintReport, String> {
+    let title_files = discover_usc_title_files(usc_dir).map_err(|e| {
+        format!(
+            "failed to discover U.S. Code XML files in `{}`: {e}",
+            usc_dir.display()
+        )
+    })?;
+    if title_files.is_empty() {
+        return Err(format!(
+            "no OLRC U.S. Code XML files found in `{}`",
+            usc_dir.display()
+        ));
+    }
+    let mut keys: Vec<String> = title_files.keys().cloned().collect();
+    keys.sort_by_key(|k| natural_title_sort_key(k));
+
+    let mut batch = BatchLintReport::new("usc-dir");
+    for key in keys {
+        let Some(path) = title_files.get(&key) else {
+            continue;
+        };
+        let corpus = parse_xml_file(path, sections).map_err(|e| e.to_string())?;
+        let report = lint_corpus(&corpus);
+        let name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or(&key)
+            .to_string();
+        batch.push_report(name, vec![key], report);
+    }
+    Ok(batch)
+}
+
+fn run_bills_dir_sweep(
+    usc_dir: Option<&Path>,
+    base_files: &[PathBuf],
+    bills_dir: &Path,
+    sections: &[String],
+) -> Result<BatchLintReport, String> {
+    let mut bill_paths = Vec::new();
+    let entries = std::fs::read_dir(bills_dir).map_err(|e| {
+        format!(
+            "failed to read bills directory `{}`: {e}",
+            bills_dir.display()
+        )
+    })?;
+    for entry_res in entries {
+        let entry = entry_res
+            .map_err(|e| format!("failed to read entry in `{}`: {e}", bills_dir.display()))?;
+        let path = entry.path();
+        if path.is_file()
+            && path
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("xml"))
+        {
+            bill_paths.push(path);
+        }
+    }
+    bill_paths.sort();
+    if bill_paths.is_empty() {
+        return Err(format!(
+            "no bill XML files found in `{}`",
+            bills_dir.display()
+        ));
+    }
+
+    let mut batch = BatchLintReport::new("bills-against-usc-dir");
+    if let Some(udir) = usc_dir {
+        let mut cache = UscTitleCache::from_dir(udir)?;
+        // Parse bills upfront (fast, kilobytes each) and sort by primary referenced U.S. Code title
+        // so large U.S. Code titles hit the bounded LRU cache maximally.
+        let mut parsed_bills: Vec<(String, Vec<String>, StatutoryCorpus)> = Vec::new();
+        for path in &bill_paths {
+            let bill = parse_xml_file(path, &[]).map_err(|e| e.to_string())?;
+            let mut titles: Vec<String> = referenced_usc_titles(&bill)
+                .into_iter()
+                .filter(|t| cache.title_files.contains_key(t))
+                .collect();
+            titles.sort_by_key(|k| natural_title_sort_key(k));
+            let name = path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("bill.xml")
+                .to_string();
+            parsed_bills.push((name, titles, bill));
+        }
+        parsed_bills.sort_by(|a, b| {
+            let ka =
+                a.1.first()
+                    .map_or((u32::MAX, false), |k| natural_title_sort_key(k));
+            let kb =
+                b.1.first()
+                    .map_or((u32::MAX, false), |k| natural_title_sort_key(k));
+            ka.cmp(&kb).then_with(|| a.0.cmp(&b.0))
+        });
+
+        let mut results: Vec<(String, Vec<String>, LintReport)> = Vec::new();
+        for (name, _hint_titles, bill) in parsed_bills {
+            let (loaded, rep) = lint_bill_with_usc_cache(&mut cache, &bill, sections)?;
+            results.push((name, loaded, rep));
+        }
+        // Restore deterministic filename ordering in output report
+        results.sort_by(|a, b| a.0.cmp(&b.0));
+        for (name, loaded, rep) in results {
+            batch.push_report(name, loaded, rep);
+        }
+    } else {
+        let base = load_xml_corpus(base_files, sections)?;
+        let baseline = baseline_finding_keys(&lint_corpus(&base));
+        for path in &bill_paths {
+            let bill = parse_xml_file(path, &[]).map_err(|e| e.to_string())?;
+            let rep = lint_bill_against_corpus_with_baseline(&base, &bill, &baseline);
+            let name = path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("bill.xml")
+                .to_string();
+            batch.push_report(name, Vec::new(), rep);
+        }
+    }
+    Ok(batch)
 }

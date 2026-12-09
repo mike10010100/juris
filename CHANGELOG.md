@@ -4,6 +4,23 @@ All notable changes to `juris` are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and `juris` adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html) starting at `1.0.0`.
 
+## [1.2.0] - 2026-12-09
+
+### Added
+- **Full-Code Directory Mode, Lazy LRU Title Loading & Markdown Audit Reports (`juris lint --usc-dir`, `--bills-dir`, `--report-md`)**:
+  - `juris lint --usc-dir <DIR>` streams all 58 OLRC U.S. Code XML files (`usc01.xml`–`usc54.xml` plus appendix titles `usc05A.xml`/`usc11a.xml`/`usc18a.xml`/`usc28a.xml`/`usc50A.xml`, 698.02 MB, 772,486 provisions) in ~10–12 s at ~170 MB peak RSS.
+  - `juris lint --usc-dir <DIR> --bill <BILL.xml>` and `--bills-dir <BILLS_DIR>` inspect referenced U.S. Code titles upfront, load only the titles each bill touches via a bounded LRU cache with cached single-title baselines, and emit structured JSON, terminal, or Markdown (`--report-md`) batch reports (`BatchLintReport`, `discover_usc_title_files`, `referenced_usc_titles`, `lint_bill_against_corpus_with_baseline`).
+- **All-58-File U.S. Code & 200-Active-Bill Audit Findings** ([docs/REAL_CORPORA_AUDIT.md](docs/REAL_CORPORA_AUDIT.md)): documents primary-source-verified findings across the entire 698.02 MB U.S. Code (Release Point `119-154`, including 3 enacted `18 U.S.C.` `L008` drafting typos) and 200 non-enrolled 119th Congress Session 2 advanced bills (`eh`/`es`/`rh`/`rs`, 6/6 verified findings with 0 false positives, including live House-passed `L010` silent cross-reference redirections in H.R. 9086 and H.R. 7726 and an `L004` collision in H.R. 2406, plus 26 cross-title `L004` collisions in H.R. 185 across 7 U.S. Code titles).
+
+### Fixed
+- **OLRC U.S. Code All-Title Hardening (`crates/juris-core/src/xml_ingest.rs`, `crates/juris-core/src/lint.rs`)**:
+  - Replaced substring heading checks (`hl.contains("reserved")` / `"transferred"`) with strict `detect_status_from_heading`, eliminating false `L002` findings on live statutes whose substantive headings contain those words (e.g., `30 U.S.C. § 181` *"helium rights reserved"*, `5 U.S.C. § 5724` *"employees transferred"*, `50 U.S.C. § 4309`).
+  - Resolved OLRC en-dash section range `<ref>` targets (`16 U.S.C. 528–531`, `16 U.S.C. 1–4`), NEPA chapeau-run-in skipped segments (`42 U.S.C. § 4332(2)(C)` → `/us/usc/t42/s4332/C`), and Medicaid single-child run-in siblings (`42 U.S.C. § 1396d(a)(4)(B)–(E)` inside `/s1396d/a/4/A`).
+- **Pending-Bill Amendment Simulation Across 200 Passed-Chamber Bills (`crates/juris-core/src/lint.rs`)**:
+  - Supported positional `"by inserting after/before ... the following:"` insertions and tracked redesignated-and-replaced slots in `rebound_ids` so un-updated citations trigger exact `L010` (`SilentCrossReferenceRedirect`) alerts (catching House-passed H.R. 9086 `22 U.S.C. § 4341(4)` → `§ 3902(3)` and H.R. 7726 `42 U.S.C. § 1760(r)` → `§ 1766(d)(5)(E)`).
+  - Excluded uncodified statutory `note` amendments (`(33 U.S.C. 652 note)`, `(21 U.S.C. 360ee note)`, `(31 U.S.C. 6101 note)`) and `Section`-level `<quoted-block>` additions against `et seq.` Title targets.
+  - Added multi-section context switching (`in section 12311 (33 U.S.C. 3610)—`), chained lead-in refinement (`in subsection (a)(2)—`), chained strike paths (`by striking paragraph (39)(B)`), comma-separated and Roman-numeral redesignation lists (`paragraphs (7), (8), ..., and (16)` / `clauses (i) through (iii)`), comma-less `"and inserting"` redesignation terminators, duplicate-disambiguation redesignations (`the second paragraph designated as paragraph (10)`), prose-only citation replacement guards, forward intra-bill dependency guards (`as amended by section X`), and short-token guards on conforming reference rewrites.
+
 ## [1.1.1] - 2026-12-09
 
 ### Added
