@@ -922,4 +922,197 @@ pure rule second_broken(y: Bool) -> { y }
             bill_rep.findings
         );
     }
+
+    #[test]
+    fn handles_real_world_olrc_usc_ranges_runins_grandfathering_and_anaphora() {
+        let usc_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<uscDoc xmlns="http://xml.house.gov/schemas/uslm/1.0">
+  <main>
+    <title identifier="/us/usc/t45">
+      <section identifier="/us/usc/t45/s100">
+        <num value="100">§ 100.</num><heading>Range, Run-In, Grandfathering, and Short Title</heading>
+        <subsection identifier="/us/usc/t45/s100/a">
+          <num value="a">(a)</num>
+          <paragraph identifier="/us/usc/t45/s100/a/1">
+            <num value="1">(1)</num>
+            <content>Cross-ref to repealed range <ref href="/us/usc/t45/s762">section 762</ref> and run-in <ref href="/us/usc/t45/s100/a/2/A">paragraph (2)(A)</ref>.</content>
+          </paragraph>
+          <paragraph identifier="/us/usc/t45/s100/a/6">
+            <num value="6">(6)</num>
+            <content>Historical ref <ref href="/us/usc/t45/s763">section 763</ref> as such sections were in effect before September 30, 1996.</content>
+          </paragraph>
+          <paragraph identifier="/us/usc/t45/s100/a/2">
+            <num value="2">(2)</num>
+            <content>The term means (A) any person described in section 100 et seq., and (B) any spouse. This subsection may be cited as the “Doug Bereuter Section 502 Single Family Housing Loan Guarantee Act”.</content>
+          </paragraph>
+          <paragraph identifier="/us/usc/t45/s100/a/3">
+            <num value="3">(3)</num>
+            <content>In applying subparagraph (C) of section 318(a)(2), stock used in subparagraph (C) is excluded. Paragraph (4) (other than subparagraph (B)(i)) also applies.</content>
+          </paragraph>
+          <paragraph identifier="/us/usc/t45/s100/a/4">
+            <num value="4">(4)</num>
+            <chapeau>For purposes of this chapter, subsection (g) of section 3121 shall be treated as reading:</chapeau>
+            <subparagraph identifier="/us/usc/t45/s100/a/4/B">
+              <num value="B">(B)</num>
+              <content>in the performance of service described in subparagraph (A).</content>
+            </subparagraph>
+          </paragraph>
+          <paragraph identifier="/us/usc/t45/s100/a/5">
+            <num value="5">(5)</num>
+            <content>Repealed. Pub. L. 97–304, § 4(b), Oct. 13, 1982, 96 Stat. 1420.</content>
+          </paragraph>
+        </subsection>
+        <subsection identifier="/us/usc/t45/s100/b">
+          <num value="b">(b)</num>
+          <paragraph identifier="/us/usc/t45/s100/b/4">
+            <num value="4">(4)</num>
+            <subparagraph identifier="/us/usc/t45/s100/b/4/A"><num value="A">(A)</num><content>First copy.</content></subparagraph>
+          </paragraph>
+          <paragraph identifier="/us/usc/t45/s100/b/4">
+            <num value="4">(4)</num>
+            <subparagraph identifier="/us/usc/t45/s100/b/4/A"><num value="A">(A)</num><content>Second copy (descendant L004 must be suppressed).</content></subparagraph>
+          </paragraph>
+        </subsection>
+        <subsection identifier="/us/usc/t45/s100/c">
+          <num value="c">(c)</num>
+          <content>Section 3(2) Endangered Species Act of 1973 requires consultation.</content>
+        </subsection>
+      </section>
+      <section identifier="/us/usc/t45/s761...769c" status="repealed">
+        <num value="761...769c">§§ 761 to 769c.</num><heading>Repealed.</heading>
+      </section>
+    </title>
+  </main>
+</uscDoc>"#;
+        let corpus = parse_xml_str(usc_xml, "usc45.xml", &[]).unwrap();
+        assert_eq!(
+            corpus.provisions["/us/usc/t45/s100/a/5"].status,
+            ProvisionStatus::Repealed
+        );
+        let rep = lint_corpus(&corpus);
+        assert_eq!(
+            rep.findings.len(),
+            3,
+            "expected exactly 1 L002 (s762 in range s761...769c), 1 non-cascading L004 (s100/b/4), and 1 L008 (Section 3(2) Endangered Species Act); got: {:?}",
+            rep.findings
+        );
+        assert!(rep.findings.iter().any(|f| {
+            f.kind == LintKind::RepealedOrReservedReference
+                && f.target.as_deref() == Some("/us/usc/t45/s762")
+        }));
+        assert_eq!(
+            rep.findings
+                .iter()
+                .filter(|f| f.kind == LintKind::DuplicateDesignation)
+                .count(),
+            1,
+            "cascading child L004 under duplicated parent must be suppressed"
+        );
+        assert!(rep.findings.iter().any(|f| {
+            f.kind == LintKind::DraftingTypo
+                && f.message.contains("Section 3(2) Endangered Species Act")
+        }));
+    }
+
+    #[test]
+    fn handles_real_world_bill_amendment_simulation_and_baseline_diff() {
+        let base_usc = r#"<?xml version="1.0" encoding="UTF-8"?>
+<uscDoc xmlns="http://xml.house.gov/schemas/uslm/1.0">
+  <main>
+    <title identifier="/us/usc/t26">
+      <section identifier="/us/usc/t26/s45E">
+        <num value="45E">§ 45E.</num><heading>Startup Credit</heading>
+        <subsection identifier="/us/usc/t26/s45E/e">
+          <num value="e">(e)</num>
+          <paragraph identifier="/us/usc/t26/s45E/e/4"><num value="4">(4)</num><content>Existing SECURE 2.0 paragraph.</content></paragraph>
+        </subsection>
+      </section>
+      <section identifier="/us/usc/t26/s1202">
+        <num value="1202">§ 1202.</num><heading>Pre-Existing Baseline Duplicate</heading>
+        <subsection identifier="/us/usc/t26/s1202/b">
+          <num value="b">(b)</num>
+          <paragraph identifier="/us/usc/t26/s1202/b/4"><num value="4">(4)</num><content>First.</content></paragraph>
+          <paragraph identifier="/us/usc/t26/s1202/b/4"><num value="4">(4)</num><content>Second.</content></paragraph>
+        </subsection>
+      </section>
+    </title>
+    <title identifier="/us/usc/t20">
+      <section identifier="/us/usc/t20/s1094">
+        <num value="1094">§ 1094.</num><heading>Higher Education Act</heading>
+        <subsection identifier="/us/usc/t20/s1094/a">
+          <num value="a">(a)</num>
+          <paragraph identifier="/us/usc/t20/s1094/a/1"><num value="1">(1)</num><content>First.</content></paragraph>
+          <paragraph identifier="/us/usc/t20/s1094/a/2"><num value="2">(2)</num><content>Second.</content></paragraph>
+        </subsection>
+      </section>
+    </title>
+    <title identifier="/us/usc/t16">
+      <section identifier="/us/usc/t16/s1532">
+        <num value="1532">§ 1532.</num><heading>Definitions</heading>
+        <paragraph identifier="/us/usc/t16/s1532/5"><num value="5">(5)</num><content>Fifth.</content></paragraph>
+        <paragraph identifier="/us/usc/t16/s1532/6">
+          <num value="6">(6)</num>
+          <subparagraph identifier="/us/usc/t16/s1532/6/A"><num value="A">(A)</num><content>Sub A.</content></subparagraph>
+          <subparagraph identifier="/us/usc/t16/s1532/6/B"><num value="B">(B)</num><content>As defined in subparagraph (A).</content></subparagraph>
+        </paragraph>
+        <paragraph identifier="/us/usc/t16/s1532/7"><num value="7">(7)</num><content>Repealed. Pub. L. 97–304.</content></paragraph>
+      </section>
+      <section identifier="/us/usc/t16/s6542">
+        <num value="6542">§ 6542.</num><heading>Watershed Agreements</heading>
+        <subsection identifier="/us/usc/t16/s6542/a"><num value="a">(a)</num><content>Old A.</content></subsection>
+        <subsection identifier="/us/usc/t16/s6542/b"><num value="b">(b)</num><content>Old B.</content></subsection>
+      </section>
+    </title>
+  </main>
+</uscDoc>"#;
+
+        let bill_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<bill>
+  <form><legis-num>H. R. 9999</legis-num></form>
+  <legis-body>
+    <section id="S1"><enum>1.</enum><header>Collision via display-text xref</header>
+      <text><external-xref legal-doc="usc" parsable-cite="usc/26/45E">Section 45E(e)</external-xref> of the Internal Revenue Code of 1986 is amended by adding at the end the following new paragraph:</text>
+      <quoted-block><paragraph><enum>(4)</enum><text>Colliding paragraph.</text></paragraph></quoted-block>
+    </section>
+    <section id="S2"><enum>2.</enum><header>Bare USC section refined by Act cite</header>
+      <text>Section 487(a) of the Higher Education Act of 1965 (<external-xref legal-doc="usc" parsable-cite="usc/20/1094">20 U.S.C. 1094</external-xref>) is amended by adding at the end the following:</text>
+      <quoted-block><paragraph><enum>(3)</enum><text>Valid new paragraph.</text></paragraph></quoted-block>
+    </section>
+    <section id="S3"><enum>3.</enum><header>Range redesignation into vacated Repealed slot + L008</header>
+      <text>Section 3(2) Endangered Species Act of 1973 (<external-xref legal-doc="usc" parsable-cite="usc/16/1532">16 U.S.C. 1532</external-xref>) is amended by redesignating paragraphs (5) through (6) as paragraphs (6) through (7), respectively, and inserting after paragraph (4) the following:</text>
+      <quoted-block><paragraph><enum>(5)</enum><text>New fifth.</text></paragraph></quoted-block>
+    </section>
+    <section id="S4"><enum>4.</enum><header>Plural strike + inline insert + add at end</header>
+      <text>Section 303 (<external-xref legal-doc="usc" parsable-cite="usc/16/6542">16 U.S.C. 6542</external-xref>) is amended—</text>
+      <paragraph id="S4P1"><enum>(1)</enum><text>by striking subsections (a) and (b) and inserting the following:</text>
+        <quoted-block><subsection><enum>(a)</enum><text>New A.</text></subsection><subsection><enum>(b)</enum><text>New B.</text><paragraph><enum>(1)</enum><text>Inline first.</text></paragraph></subsection></quoted-block>
+      </paragraph>
+      <paragraph id="S4P2"><enum>(2)</enum><text>in subsection (b), by adding at the end the following:</text>
+        <quoted-block><paragraph><enum>(2)</enum><text>Second after inline first.</text></paragraph></quoted-block>
+      </paragraph>
+    </section>
+  </legis-body>
+</bill>"#;
+
+        let base = parse_xml_str(base_usc, "usc_combo.xml", &[]).unwrap();
+        let bill = parse_xml_str(bill_xml, "hr9999.xml", &[]).unwrap();
+        // Verify baseline itself has the pre-existing L004 on 26 USC 1202(b)(4)
+        assert_eq!(lint_corpus(&base).findings.len(), 1);
+
+        let rep = lint_bill_against_corpus(&base, &bill);
+        assert_eq!(
+            rep.findings.len(),
+            2,
+            "expected exactly 1 new L004 (s45E/e/4) and 1 L008 (Endangered Species Act), with baseline s1202/b/4 filtered and all other edits clean; got: {:?}",
+            rep.findings
+        );
+        assert!(rep.findings.iter().any(|f| {
+            f.kind == LintKind::DuplicateDesignation
+                && f.target.as_deref() == Some("/us/usc/t26/s45E/e/4")
+        }));
+        assert!(rep.findings.iter().any(|f| {
+            f.kind == LintKind::DraftingTypo
+                && f.message.contains("Section 3(2) Endangered Species Act")
+        }));
+    }
 }

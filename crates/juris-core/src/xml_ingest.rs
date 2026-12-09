@@ -264,6 +264,10 @@ pub struct StatutoryCorpus {
     pub section_order: Vec<String>,
     /// Duplicate identifiers detected directly during ingestion: `(parent_id, duplicate_id, num)`.
     pub duplicate_ids: Vec<(String, String, String)>,
+    /// OLRC section-range entries `(title_prefix, start_sec, end_sec, range_node_id)` for
+    /// collapsed repealed/omitted ranges such as `/us/usc/t45/s761...769c`.
+    #[serde(default)]
+    pub range_sections: Vec<(String, String, String, String)>,
 }
 
 impl StatutoryCorpus {
@@ -277,6 +281,7 @@ impl StatutoryCorpus {
             provisions: BTreeMap::new(),
             section_order: Vec::new(),
             duplicate_ids: Vec::new(),
+            range_sections: Vec::new(),
         }
     }
 
@@ -299,9 +304,29 @@ impl StatutoryCorpus {
             }
         }
         self.duplicate_ids.extend(other.duplicate_ids);
+        self.range_sections.extend(other.range_sections);
         for (id, node) in other.provisions {
             self.provisions.insert(id, node);
         }
+    }
+
+    /// Resolve a section or subdivision URI (e.g., `"/us/usc/t45/s761"`) against OLRC
+    /// collapsed section ranges (e.g., `"/us/usc/t45/s761...769c"`).
+    pub fn resolve_section_range(&self, target_id: &str) -> Option<&ProvisionNode> {
+        let sec_uri = section_prefix(target_id);
+        let (title_prefix, sec_seg) = sec_uri.rsplit_once("/s")?;
+        if sec_seg.is_empty() || sec_seg.contains("...") {
+            return None;
+        }
+        for (tp, start_sec, end_sec, range_id) in &self.range_sections {
+            if tp == title_prefix
+                && compare_usc_sec(sec_seg, start_sec) != std::cmp::Ordering::Less
+                && compare_usc_sec(sec_seg, end_sec) != std::cmp::Ordering::Greater
+            {
+                return self.provisions.get(range_id);
+            }
+        }
+        None
     }
 
     /// Total number of sections indexed in this corpus.
@@ -895,6 +920,7 @@ fn parse_xml_reader<R: std::io::BufRead>(
                                 &mut corpus,
                                 is_public_law,
                                 &ecfr_title_num,
+                                None,
                                 &mut unnumbered_seq,
                             );
                         }
@@ -960,12 +986,17 @@ fn parse_xml_reader<R: std::io::BufRead>(
                         }
                         "ref" | "external-xref" => {
                             if let Some((href, disp)) = top.active_ref.take() {
-                                let target_id = normalize_href(&href);
+                                let disp_clean = normalize_ws(&disp);
+                                let mut target_id = normalize_href(&href);
+                                if tag == "external-xref" && !target_id.is_empty() {
+                                    target_id =
+                                        append_display_subdivisions(&target_id, &disp_clean);
+                                }
                                 if !target_id.is_empty() {
                                     top.node.cross_refs.push(CrossRef {
                                         raw_href: href,
                                         target_id,
-                                        display_text: normalize_ws(&disp),
+                                        display_text: disp_clean,
                                         kind: CrossRefKind::ExplicitHref,
                                     });
                                 }
@@ -995,11 +1026,13 @@ fn parse_xml_reader<R: std::io::BufRead>(
                             open.node.id.clone(),
                         ));
                     }
+                    let parent_text = stack.last().map(|p| p.node.text.clone());
                     finalize_node(
                         &mut open,
                         &mut corpus,
                         is_public_law,
                         &ecfr_title_num,
+                        parent_text.as_deref(),
                         &mut unnumbered_seq,
                     );
                 }
@@ -1079,10 +1112,32 @@ fn finalize_node(
     corpus: &mut StatutoryCorpus,
     is_public_law: bool,
     ecfr_title_num: &str,
+    parent_text: Option<&str>,
     unnumbered_seq: &mut usize,
 ) {
     open.node.text = normalize_ws(&open.node.text);
     open.node.continuation_text = normalize_ws(&open.node.continuation_text);
+
+    // Detect OLRC inline-content repealed/omitted/reserved/transferred markers on childless
+    // subdivisions lacking a `<heading>` (e.g., `16 U.S.C. § 1532(11): "Repealed. Pub. L. 97-304..."`).
+    if open.node.status == ProvisionStatus::InForce
+        && open.node.heading.is_none()
+        && open.node.children.is_empty()
+    {
+        let tl = open.node.text.trim_start_matches('[').to_ascii_lowercase();
+        if tl.starts_with("repealed.") || tl.starts_with("repealed]") || tl == "repealed" {
+            open.node.status = ProvisionStatus::Repealed;
+        } else if tl.starts_with("omitted.") || tl.starts_with("omitted]") || tl == "omitted" {
+            open.node.status = ProvisionStatus::Omitted;
+        } else if tl.starts_with("reserved.") || tl.starts_with("reserved]") || tl == "reserved" {
+            open.node.status = ProvisionStatus::Reserved;
+        } else if tl.starts_with("transferred.")
+            || tl.starts_with("transferred]")
+            || tl == "transferred"
+        {
+            open.node.status = ProvisionStatus::Transferred;
+        }
+    }
 
     // Assign a distinct ID to unnumbered sections/provisions (e.g., appropriations headings)
     // so they never collide with each other as false-positive `L004` duplicates.
@@ -1095,16 +1150,25 @@ fn finalize_node(
     }
 
     // Extract relative internal cross-references from codified U.S. Code provisions
-    // (skipping amendment instructions inside bills/Public Laws targeting external Acts).
+    // (skipping amendment/modification instructions targeting external provisions).
     let is_amending_doc = corpus.schema == XmlSchemaKind::CongressBill || is_public_law;
-    extract_relative_refs(
-        &open.node.id,
-        open.node.parent_id.as_deref(),
-        open.node.kind,
-        &open.node.text,
-        is_amending_doc,
-        &mut open.node.cross_refs,
-    );
+    let parent_is_modification = parent_text.is_some_and(|pt| {
+        let pl = pt.to_ascii_lowercase();
+        pl.contains("shall be applied")
+            || pl.contains("is amended")
+            || pl.contains("are amended")
+            || pl.contains("treated as reading")
+    });
+    if !parent_is_modification {
+        extract_relative_refs(
+            &open.node.id,
+            open.node.parent_id.as_deref(),
+            open.node.kind,
+            &open.node.text,
+            is_amending_doc,
+            &mut open.node.cross_refs,
+        );
+    }
 
     // Extract intra-title `§ <part>.<section>` cross-references from eCFR regulatory prose.
     if corpus.schema == XmlSchemaKind::Ecfr && !ecfr_title_num.is_empty() {
@@ -1117,8 +1181,22 @@ fn finalize_node(
     }
 
     let id = open.node.id.clone();
-    if open.node.kind == SubdivisionKind::Section && !corpus.section_order.contains(&id) {
-        corpus.section_order.push(id.clone());
+    if open.node.kind == SubdivisionKind::Section {
+        if !corpus.section_order.contains(&id) {
+            corpus.section_order.push(id.clone());
+        }
+        if let Some((tp, sec_seg)) = id.rsplit_once("/s")
+            && let Some((start_sec, end_sec)) = sec_seg.split_once("...")
+            && !start_sec.is_empty()
+            && !end_sec.is_empty()
+        {
+            corpus.range_sections.push((
+                tp.to_string(),
+                start_sec.to_string(),
+                end_sec.to_string(),
+                id.clone(),
+            ));
+        }
     }
     match corpus.provisions.entry(id) {
         std::collections::btree_map::Entry::Occupied(entry) => {
@@ -1166,21 +1244,57 @@ fn extract_relative_refs(
         ("subparagraph (", SubdivisionKind::Subparagraph),
         ("subparagraphs (", SubdivisionKind::Subparagraph),
     ];
-    for (pat, _kind) in patterns {
-        let mut search_start = 0usize;
-        while let Some(rel) = lower[search_start..].find(pat) {
-            let idx = search_start + rel;
+    // First pass: collect designations explicitly qualified elsewhere in the same provision
+    // (e.g. `"In applying subparagraph (C) of section 318(a)(2), ... used in subparagraph (C)"`
+    // or `"under subparagraph (F), (J), (M), or (Q) of section 101(a)(15) ... in subparagraph (F), (J), (M), or (Q)"`)
+    // so anaphoric back-references in the same prose are not treated as local children.
+    let mut external_anaphora: BTreeSet<String> = BTreeSet::new();
+    for (pat, _) in patterns {
+        let mut s = 0usize;
+        while let Some(rel) = lower[s..].find(pat) {
+            let idx = s + rel;
             let after = &text[idx + pat.len()..];
             if let Some(close) = after.find(')') {
                 let first_desig = after[..close].trim();
                 let post_first = &after[close + 1..];
                 let list_tail = tail_after_desig_list(post_first);
+                if is_simple_desig(first_desig)
+                    && (is_external_qualifier(post_first) || is_external_qualifier(list_tail))
+                {
+                    external_anaphora.insert(first_desig.to_string());
+                    for extra in collect_list_desigs(post_first) {
+                        external_anaphora.insert(extra);
+                    }
+                }
+            }
+            s = idx + pat.len();
+        }
+    }
+
+    for (pat, _kind) in patterns {
+        let mut search_start = 0usize;
+        while let Some(rel) = lower[search_start..].find(pat) {
+            let idx = search_start + rel;
+            let before_clause = lower[..idx].trim_end();
+            // Skip parenthetical exceptions directly qualifying another paragraph/subsection
+            // (e.g. `"Paragraph (4) (other than subparagraph (B)(i))"`).
+            let in_other_than_external = before_clause.ends_with("other than")
+                && (before_clause.contains("paragraph (")
+                    || before_clause.contains("subsection (")
+                    || before_clause.contains("section "));
+            let after = &text[idx + pat.len()..];
+            if !in_other_than_external && let Some(close) = after.find(')') {
+                let first_desig = after[..close].trim();
+                let post_first = &after[close + 1..];
+                let list_tail = tail_after_desig_list(post_first);
                 // Skip references explicitly qualified by another paragraph/subsection/section/Act
                 // (e.g., `"subparagraph (A) of paragraph (2)"`, `"subparagraph (B) or (C) of paragraph (1)"`,
+                // `"subparagraph (B) or (A), as the case may be, of paragraph (1)"`,
                 // or `"subparagraph (A) through (E) of paragraph (1)"`), while keeping local phrases
                 // like `"subparagraph (A) or (B) of such sentence"`.
-                let qualified_elsewhere =
-                    is_external_qualifier(post_first) || is_external_qualifier(list_tail);
+                let qualified_elsewhere = is_external_qualifier(post_first)
+                    || is_external_qualifier(list_tail)
+                    || external_anaphora.contains(first_desig);
                 if is_simple_desig(first_desig) && !qualified_elsewhere {
                     let target = format!("{base_prefix}/{first_desig}");
                     if target != node_id {
@@ -1200,7 +1314,8 @@ fn extract_relative_refs(
                             let second_desig = rest[..c2].trim();
                             let t2 = &rest[c2 + 1..];
                             let qual2 = is_external_qualifier(t2)
-                                || is_external_qualifier(tail_after_desig_list(t2));
+                                || is_external_qualifier(tail_after_desig_list(t2))
+                                || external_anaphora.contains(second_desig);
                             if is_simple_desig(second_desig) && !qual2 {
                                 let target2 = format!("{base_prefix}/{second_desig}");
                                 if target2 != node_id {
@@ -1224,10 +1339,46 @@ fn extract_relative_refs(
     }
 }
 
+fn strip_prefix_ci<'a>(s: &'a str, prefixes: &[&str]) -> Option<&'a str> {
+    let lower = s.to_ascii_lowercase();
+    for p in prefixes {
+        if let Some(rest) = lower.strip_prefix(p) {
+            return Some(&s[s.len() - rest.len()..]);
+        }
+    }
+    None
+}
+
+fn collect_list_desigs(mut s: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    loop {
+        let trimmed = s.trim_start_matches(|c: char| c.is_whitespace() || c == ',');
+        let after_conj =
+            strip_prefix_ci(trimmed, &["through", "and", "or", "to"]).unwrap_or(trimmed);
+        let after_lvl = strip_optional_subpara_word(after_conj.trim_start());
+        if let Some(in_paren) = after_lvl.strip_prefix('(')
+            && let Some(close) = in_paren.find(')')
+        {
+            let d = in_paren[..close].trim();
+            if is_simple_desig(d) {
+                out.push(d.to_string());
+                s = &in_paren[close + 1..];
+                continue;
+            }
+        }
+        break;
+    }
+    out
+}
+
+fn strip_optional_subpara_word(s: &str) -> &str {
+    strip_prefix_ci(s, &["subparagraphs ", "subparagraph "]).map_or(s, str::trim_start)
+}
+
 fn tail_after_desig_list(mut s: &str) -> &str {
     loop {
         let trimmed = s.trim_start_matches(|c: char| c.is_whitespace() || c == ',');
-        // Handle chained parenthetical subdivisions such as `(B)(i)` before conjunctions.
+        // Handle chained parenthetical subdivisions such as `(B)(i)` or comma-lists `(A), (B), (C)`.
         if let Some(in_paren) = trimmed.strip_prefix('(')
             && let Some(close) = in_paren.find(')')
             && is_simple_desig(in_paren[..close].trim())
@@ -1235,19 +1386,14 @@ fn tail_after_desig_list(mut s: &str) -> &str {
             s = &in_paren[close + 1..];
             continue;
         }
-        let lower = trimmed.to_ascii_lowercase();
-        let after_conj = if let Some(rest) = lower.strip_prefix("through") {
-            &trimmed[trimmed.len() - rest.len()..]
-        } else if let Some(rest) = lower.strip_prefix("and") {
-            &trimmed[trimmed.len() - rest.len()..]
-        } else if let Some(rest) = lower.strip_prefix("or") {
-            &trimmed[trimmed.len() - rest.len()..]
-        } else if let Some(rest) = lower.strip_prefix("to") {
-            &trimmed[trimmed.len() - rest.len()..]
-        } else {
-            return s;
+        if let Some(rest) = strip_prefix_ci(trimmed, &["as the case may be"]) {
+            s = rest;
+            continue;
+        }
+        let Some(after_conj) = strip_prefix_ci(trimmed, &["through", "and", "or", "to"]) else {
+            return trimmed;
         };
-        let after_ws = after_conj.trim_start();
+        let after_ws = strip_optional_subpara_word(after_conj.trim_start());
         if let Some(in_paren) = after_ws.strip_prefix('(')
             && let Some(close) = in_paren.find(')')
             && is_simple_desig(in_paren[..close].trim())
@@ -1255,7 +1401,7 @@ fn tail_after_desig_list(mut s: &str) -> &str {
             s = &in_paren[close + 1..];
             continue;
         }
-        return s;
+        return trimmed;
     }
 }
 
@@ -1504,6 +1650,54 @@ fn normalize_parsable_cite(cite: &str) -> String {
         }
     }
     trimmed.to_string()
+}
+
+/// Append trailing subdivision path segments from GPO `<external-xref>` display text
+/// (e.g., `parsable-cite="usc/26/45E"` with display `"Section 45E(e)"` -> `"/us/usc/t26/s45E/e"`,
+/// or `parsable-cite="usc/16/1539"` with display `"16 U.S.C. 1539(a)(2)"` -> `"/us/usc/t16/s1539/a/2"`).
+fn append_display_subdivisions(target_id: &str, display_text: &str) -> String {
+    // Only refine bare section-level `/us/usc/t<N>/s<sec>` URIs.
+    if target_id.bytes().filter(|&b| b == b'/').count() != 4 {
+        return target_id.to_string();
+    }
+    let Some((_, sec_num)) = target_id.rsplit_once("/s") else {
+        return target_id.to_string();
+    };
+    if sec_num.is_empty() {
+        return target_id.to_string();
+    }
+    let needle = format!("{sec_num}(");
+    let Some(pos) = display_text.find(&needle) else {
+        return target_id.to_string();
+    };
+    let mut rem = &display_text[pos + sec_num.len()..];
+    let mut out = target_id.to_string();
+    while let Some(after_open) = rem.strip_prefix('(') {
+        let Some(close) = after_open.find(')') else {
+            break;
+        };
+        let seg = after_open[..close].trim();
+        if is_simple_desig(seg) {
+            out.push('/');
+            out.push_str(seg);
+            rem = &after_open[close + 1..];
+        } else {
+            break;
+        }
+    }
+    out
+}
+
+/// Natural ordering for U.S. Code section designations (e.g. `"228e" < "228f" < "228z–1"`, `"761" < "769c"`).
+fn compare_usc_sec(a: &str, b: &str) -> std::cmp::Ordering {
+    fn split(s: &str) -> (u64, &str) {
+        let idx = s.find(|c: char| !c.is_ascii_digit()).unwrap_or(s.len());
+        let num = s[..idx].parse::<u64>().unwrap_or(0);
+        (num, &s[idx..])
+    }
+    let (na, sa) = split(a);
+    let (nb, sb) = split(b);
+    na.cmp(&nb).then_with(|| sa.cmp(sb))
 }
 
 /// Normalize a USLM `href` attribute (stripping fragment/range suffixes where appropriate).

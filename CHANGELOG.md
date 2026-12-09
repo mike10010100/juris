@@ -4,6 +4,23 @@ All notable changes to `juris` are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and `juris` adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html) starting at `1.0.0`.
 
+## [1.1.1] - 2026-12-09
+
+### Added
+- **Full OLRC U.S. Code & Pending-Bill Audit Benchmarks** ([docs/REAL_CORPORA_AUDIT.md](docs/REAL_CORPORA_AUDIT.md)): verified `juris lint` across 9 full unmodified OLRC USLM U.S. Code titles (332.09 MB, 385,608 provisions, 47,141 intra-title refs in 6.83 s) and 24 unmodified 119th Congress bills applied directly against full U.S. Code XMLs (catching all 9 H.R. 930 defects in 3.20 s against 116.84 MB `usc42.xml` + `usc45.xml`, 16/16 live SECURE 2.0 `L004` collisions in H.R. 185 against `usc26.xml`, and `L008` in H.R. 1897 against `usc16.xml`).
+- **Missing `of the` Statutory Citation Detection (`L008`)**: catches omitted `of the` before multi-word Act names (e.g., `Section 3(2) Endangered Species Act of 1973`) while skipping quoted Act/program short titles (`“Doug Bereuter Section 502 Single Family Housing Loan Guarantee Act”`).
+- **Baseline-Diff Filtering for `--bill` Linting (`lint_bill_against_corpus`)**: filters out pre-existing baseline findings in full multi-tens-of-MB U.S. Code titles so `--bill` reports only bill-specific and newly-introduced defects.
+
+### Fixed
+- **OLRC U.S. Code Structural Fidelity (`crates/juris-core/src/xml_ingest.rs`, `crates/juris-core/src/lint.rs`)**:
+  - Resolved OLRC range-collapsed repealed/omitted sections (e.g., `/us/usc/t45/s761...769c`) using natural section ordering so references inside collapsed repealed ranges report `L002` instead of false `L001`.
+  - Resolved OLRC inline run-in subdivisions (e.g., `8 U.S.C. § 1101(a)(42)(A)`) without falsely matching dangling citations or chained parentheticals (`paragraph (1)(A)`).
+  - Detected childless inline-content OLRC `Repealed.` / `Omitted.` / `Reserved.` / `Transferred.` markers lacking `<heading>` tags (e.g., `16 U.S.C. § 1532(11)`).
+  - Filtered benign `"et seq."` self-citations, historical grandfathering references (`"as such sections were in effect before..."`, `"prior to its repeal"`), statutory modification/deeming chapeaus (`"shall be applied"`, `"treated as reading"`), intra-provision external anaphora, `"other than"` external parentheticals, and cascading `L004` duplicates on children of already-duplicated siblings.
+- **GPO Bill Amendment Simulation (`crates/juris-core/src/xml_ingest.rs`, `crates/juris-core/src/lint.rs`)**:
+  - Extracted subdivision paths from `<external-xref>` display text when `parsable-cite` only encodes a bare section (`Section 45E(e)` → `/us/usc/t26/s45E/e`) and refined bare U.S. Code section parentheticals from paired popular-Act cites (`Section 487(a) of the Higher Education Act of 1965 (20 U.S.C. 1094)` → `/us/usc/t20/s1094/a`).
+  - Supported plural and `"through"`-range strikes and redesignations (`subsections (a) and (b)`, `paragraphs (5) through (10) as paragraphs (6) through (11)`), inline `<quoted-block>` insertions after `"by striking ... and inserting the following:"`, vacated `[Repealed]` slot replacement, and `CrossRefKind::RelativeInternal` target-prefix rekeying during redesignation.
+
 ## [1.1.0] - 2026-12-08
 
 ### Added
