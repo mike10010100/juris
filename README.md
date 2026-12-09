@@ -104,6 +104,10 @@ cargo build --release
   --bill examples/11_hr930_bill_lint_and_uslm/xml/hr930_as_introduced.xml --verify-lean
 ./target/release/juris lint examples/11_hr930_bill_lint_and_uslm/xml/usc_42_45_ssa_rra_extract.xml \
   --bill examples/11_hr930_bill_lint_and_uslm/xml/hr930_revised.xml --verify-lean
+# Sweep an entire OLRC U.S. Code directory (all 58 XML files) or batch-lint bills with lazy LRU title loading:
+# ./target/release/juris lint --usc-dir ./usc_all --report-md usc_audit.md
+# ./target/release/juris lint --usc-dir ./usc_all --bill BILLS-119hr9086eh.xml
+# ./target/release/juris lint --usc-dir ./usc_all --bills-dir ./active_bills --report-md bills_audit.md
 ./target/release/juris verify examples/11_hr930_bill_lint_and_uslm/hr930_as_introduced.law.md
 ./target/release/juris verify examples/11_hr930_bill_lint_and_uslm/hr930_revised.law.md
 ./target/release/juris export examples/11_hr930_bill_lint_and_uslm/hr930_revised.law.md --target lean4 --verify

@@ -16,6 +16,7 @@ use juris_syntax::ast::{Block, Expr, ExprKind, Stmt};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
+use std::path::{Path, PathBuf};
 
 /// Epistemic basis describing how a lint finding was established.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -229,6 +230,52 @@ impl LintReport {
             if let Some(s) = &f.suggestion {
                 let _ = writeln!(out, "     fix: {s}");
             }
+        }
+        out
+    }
+
+    /// Format a Markdown audit report summarizing this single lint run.
+    pub fn render_markdown(&self) -> String {
+        let mut out = String::new();
+        let _ = writeln!(out, "# Juris Structural Lint Report: {}\n", self.title);
+        let _ = writeln!(out, "- **Provisions checked:** {}", self.provisions_checked);
+        let _ = writeln!(
+            out,
+            "- **In-scope references checked:** {}",
+            self.references_checked
+        );
+        let _ = writeln!(
+            out,
+            "- **External references skipped:** {}",
+            self.external_refs_skipped
+        );
+        let _ = writeln!(out, "- **Amendments applied:** {}", self.amendments_applied);
+        let _ = writeln!(
+            out,
+            "- **Findings:** {} ({} structural-proof, {} mechanical-pattern)\n",
+            self.findings.len(),
+            self.structural_proof_count(),
+            self.mechanical_pattern_count()
+        );
+        if self.findings.is_empty() {
+            out.push_str("0 structural or drafting defects found.\n");
+            return out;
+        }
+        out.push_str("| # | Code | Basis | Site | Target | Message |\n");
+        out.push_str("| ---: | --- | --- | --- | --- | --- |\n");
+        for (idx, f) in self.findings.iter().enumerate() {
+            let target = f.target.as_deref().unwrap_or("-");
+            let msg = f.message.replace('|', "\\|").replace('\n', " ");
+            let _ = writeln!(
+                out,
+                "| {} | `{}` | {} | `{}` | `{}` | {} |",
+                idx + 1,
+                f.code,
+                f.basis,
+                f.site,
+                target,
+                msg
+            );
         }
         out
     }
@@ -457,6 +504,7 @@ pub fn lint_corpus(corpus: &StatutoryCorpus) -> LintReport {
                         .provisions
                         .get(&xref.target_id)
                         .or_else(|| corpus.resolve_section_range(&xref.target_id))
+                        .or_else(|| resolve_dash_section_range(corpus, &xref.target_id))
                         .or_else(|| resolve_inline_run_in_ancestor(corpus, &xref.target_id))
                     {
                         references_checked += 1;
@@ -554,6 +602,342 @@ pub fn lint_corpus(corpus: &StatutoryCorpus) -> LintReport {
     }
 }
 
+/// Canonical finding key used for baseline-diff filtering when simulating bills against a full U.S. Code corpus.
+pub type BaselineKey = (LintKind, String, Option<String>);
+
+/// Extract the set of baseline finding keys from a [`LintReport`] so repeated bill sweeps
+/// against the same base corpus can reuse precomputed baseline sets.
+pub fn baseline_finding_keys(report: &LintReport) -> BTreeSet<BaselineKey> {
+    report
+        .findings
+        .iter()
+        .map(|f| (f.kind, f.site.clone(), f.target.clone()))
+        .collect()
+}
+
+/// Summary entry for a single title or bill inside a [`BatchLintReport`].
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BatchLintEntry {
+    /// File or bill identifier.
+    pub name: String,
+    /// Canonical U.S. Code title keys loaded for this item (e.g., `["42", "45"]`).
+    pub titles_loaded: Vec<String>,
+    /// Number of provisions checked.
+    pub provisions_checked: usize,
+    /// Number of in-scope cross-references checked.
+    pub references_checked: usize,
+    /// Number of bill amendment instructions applied (0 for standalone corpus sweeps).
+    pub amendments_applied: usize,
+    /// Findings discovered for this entry.
+    pub findings: Vec<LintFinding>,
+}
+
+/// Aggregated report produced by directory-level `juris lint --usc-dir` and `--bills-dir` sweeps.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BatchLintReport {
+    /// Sweep mode (`"usc-dir"` or `"bills-against-usc-dir"`).
+    pub mode: String,
+    /// Total number of titles or bills audited.
+    pub items_checked: usize,
+    /// Number of titles or bills with at least one finding.
+    pub items_with_findings: usize,
+    /// Sum of provisions checked across all entries.
+    pub total_provisions_checked: usize,
+    /// Sum of in-scope cross-references checked across all entries.
+    pub total_references_checked: usize,
+    /// Sum of bill amendment instructions applied across all entries.
+    pub total_amendments_applied: usize,
+    /// Total number of findings across all entries.
+    pub total_findings: usize,
+    /// Finding counts grouped by diagnostic code (`L001`..`L012`).
+    pub counts_by_code: BTreeMap<String, usize>,
+    /// Per-item entries in deterministic order.
+    pub entries: Vec<BatchLintEntry>,
+}
+
+impl BatchLintReport {
+    /// Create an empty batch report for a sweep mode.
+    pub fn new(mode: impl Into<String>) -> Self {
+        Self {
+            mode: mode.into(),
+            items_checked: 0,
+            items_with_findings: 0,
+            total_provisions_checked: 0,
+            total_references_checked: 0,
+            total_amendments_applied: 0,
+            total_findings: 0,
+            counts_by_code: BTreeMap::new(),
+            entries: Vec::new(),
+        }
+    }
+
+    /// Record a completed [`LintReport`] entry into this batch report.
+    pub fn push_report(
+        &mut self,
+        name: impl Into<String>,
+        titles_loaded: Vec<String>,
+        report: LintReport,
+    ) {
+        self.items_checked += 1;
+        if !report.findings.is_empty() {
+            self.items_with_findings += 1;
+        }
+        self.total_provisions_checked += report.provisions_checked;
+        self.total_references_checked += report.references_checked;
+        self.total_amendments_applied += report.amendments_applied;
+        self.total_findings += report.findings.len();
+        for f in &report.findings {
+            *self.counts_by_code.entry(f.code.clone()).or_insert(0) += 1;
+        }
+        self.entries.push(BatchLintEntry {
+            name: name.into(),
+            titles_loaded,
+            provisions_checked: report.provisions_checked,
+            references_checked: report.references_checked,
+            amendments_applied: report.amendments_applied,
+            findings: report.findings,
+        });
+    }
+
+    /// Returns `true` when zero findings were discovered across the entire sweep.
+    pub const fn is_clean(&self) -> bool {
+        self.total_findings == 0
+    }
+
+    /// Format a concise terminal summary of the batch sweep.
+    pub fn render_text(&self) -> String {
+        let mut out = String::new();
+        let _ = writeln!(out, "=== JURIS BATCH STRUCTURAL LINT ({}) ===", self.mode);
+        let _ = writeln!(
+            out,
+            "Items checked: {} ({} with findings) | Provisions: {} | Refs: {} | Amendments: {} | Total findings: {}",
+            self.items_checked,
+            self.items_with_findings,
+            self.total_provisions_checked,
+            self.total_references_checked,
+            self.total_amendments_applied,
+            self.total_findings
+        );
+        if !self.counts_by_code.is_empty() {
+            let summary: Vec<String> = self
+                .counts_by_code
+                .iter()
+                .map(|(k, v)| format!("{k}={v}"))
+                .collect();
+            let _ = writeln!(out, "By code: {}", summary.join(", "));
+        }
+        out.push('\n');
+        for entry in &self.entries {
+            let mut by_code: BTreeMap<&str, usize> = BTreeMap::new();
+            for f in &entry.findings {
+                *by_code.entry(f.code.as_str()).or_insert(0) += 1;
+            }
+            let code_str = if by_code.is_empty() {
+                "clean".to_string()
+            } else {
+                by_code
+                    .iter()
+                    .map(|(k, v)| format!("{k}:{v}"))
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            };
+            let titles = if entry.titles_loaded.is_empty() {
+                String::new()
+            } else {
+                format!(" [USC {}]", entry.titles_loaded.join(","))
+            };
+            let _ = writeln!(
+                out,
+                "  - {}{} | prov={} refs={} amends={} findings={} ({})",
+                entry.name,
+                titles,
+                entry.provisions_checked,
+                entry.references_checked,
+                entry.amendments_applied,
+                entry.findings.len(),
+                code_str
+            );
+        }
+        out
+    }
+
+    /// Format a structured Markdown audit summary table plus detailed findings for entries with defects.
+    pub fn render_markdown(&self) -> String {
+        let mut out = String::new();
+        let _ = writeln!(
+            out,
+            "# Juris Batch Structural Lint Report (`{}`)\n",
+            self.mode
+        );
+        let _ = writeln!(
+            out,
+            "- **Items checked:** {} ({} with findings)",
+            self.items_checked, self.items_with_findings
+        );
+        let _ = writeln!(
+            out,
+            "- **Total provisions checked:** {}",
+            self.total_provisions_checked
+        );
+        let _ = writeln!(
+            out,
+            "- **Total in-scope references checked:** {}",
+            self.total_references_checked
+        );
+        let _ = writeln!(
+            out,
+            "- **Total amendments applied:** {}",
+            self.total_amendments_applied
+        );
+        let _ = writeln!(out, "- **Total findings:** {}\n", self.total_findings);
+
+        if !self.counts_by_code.is_empty() {
+            out.push_str("## Findings by Code\n\n| Code | Count |\n| --- | ---: |\n");
+            for (code, count) in &self.counts_by_code {
+                let _ = writeln!(out, "| `{code}` | {count} |");
+            }
+            out.push('\n');
+        }
+
+        out.push_str("## Per-Item Summary\n\n");
+        out.push_str(
+            "| Item | USC Titles | Provisions | Refs | Amendments | Findings | Breakdown |\n",
+        );
+        out.push_str("| --- | --- | ---: | ---: | ---: | ---: | --- |\n");
+        for entry in &self.entries {
+            let mut by_code: BTreeMap<&str, usize> = BTreeMap::new();
+            for f in &entry.findings {
+                *by_code.entry(f.code.as_str()).or_insert(0) += 1;
+            }
+            let breakdown = if by_code.is_empty() {
+                "clean".to_string()
+            } else {
+                by_code
+                    .iter()
+                    .map(|(k, v)| format!("{k}:{v}"))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            };
+            let titles = if entry.titles_loaded.is_empty() {
+                "-".to_string()
+            } else {
+                entry.titles_loaded.join(", ")
+            };
+            let _ = writeln!(
+                out,
+                "| `{}` | {} | {} | {} | {} | {} | {} |",
+                entry.name,
+                titles,
+                entry.provisions_checked,
+                entry.references_checked,
+                entry.amendments_applied,
+                entry.findings.len(),
+                breakdown
+            );
+        }
+
+        let flagged: Vec<&BatchLintEntry> = self
+            .entries
+            .iter()
+            .filter(|e| !e.findings.is_empty())
+            .collect();
+        if !flagged.is_empty() {
+            out.push_str("\n## Detailed Findings\n");
+            for entry in flagged {
+                let _ = writeln!(
+                    out,
+                    "\n### `{}` ({} finding(s))\n",
+                    entry.name,
+                    entry.findings.len()
+                );
+                for f in entry.findings.iter().take(50) {
+                    let target = f.target.as_deref().unwrap_or("-");
+                    let _ = writeln!(
+                        out,
+                        "- **`{}`** ({}) at `{}` -> `{}`: {}",
+                        f.code, f.basis, f.site, target, f.message
+                    );
+                }
+                if entry.findings.len() > 50 {
+                    let _ = writeln!(
+                        out,
+                        "- *... and {} additional finding(s) omitted from Markdown summary (use `--json` for full output).* ",
+                        entry.findings.len() - 50
+                    );
+                }
+            }
+        }
+        out
+    }
+}
+
+/// Normalize a U.S. Code title identifier (such as `"07"`, `"05A"`, `"42"`, `"5a"`) into its
+/// canonical lowercase unpadded key (`"7"`, `"5a"`, `"42"`).
+pub fn canonical_usc_title_key(raw: &str) -> Option<String> {
+    let trimmed = raw.trim().to_ascii_lowercase();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let digits_len = trimmed.bytes().take_while(u8::is_ascii_digit).count();
+    if digits_len == 0 {
+        return None;
+    }
+    let num_part = trimmed[..digits_len].trim_start_matches('0');
+    let suffix = &trimmed[digits_len..];
+    if num_part.is_empty() || (!suffix.is_empty() && suffix != "a") {
+        return None;
+    }
+    Some(format!("{num_part}{suffix}"))
+}
+
+/// Discover OLRC U.S. Code XML files (`usc01.xml`..`usc54.xml`, including appendix titles like
+/// `usc05A.xml` or `usc11a.xml`) inside `dir`, keyed by canonical title key (`"1"`, `"5a"`, `"42"`).
+pub fn discover_usc_title_files(dir: &Path) -> std::io::Result<BTreeMap<String, PathBuf>> {
+    let mut map = BTreeMap::new();
+    for entry in std::fs::read_dir(dir)? {
+        let entry = entry?;
+        let path = entry.path();
+        if !path.is_file()
+            || !path
+                .extension()
+                .is_some_and(|e| e.eq_ignore_ascii_case("xml"))
+        {
+            continue;
+        }
+        let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        let lower_stem = stem.to_ascii_lowercase();
+        let raw_title = lower_stem
+            .strip_prefix("usc")
+            .unwrap_or(lower_stem.as_str())
+            .split('@')
+            .next()
+            .unwrap_or("");
+        if let Some(key) = canonical_usc_title_key(raw_title) {
+            map.insert(key, path);
+        }
+    }
+    Ok(map)
+}
+
+/// Return the sorted set of canonical U.S. Code title keys (`"26"`, `"42"`, `"45"`, `"5a"`, etc.)
+/// referenced anywhere in `bill` via `<external-xref>` or USLM `<ref>` citations.
+pub fn referenced_usc_titles(bill: &StatutoryCorpus) -> BTreeSet<String> {
+    let mut titles = BTreeSet::new();
+    for node in bill.provisions.values() {
+        for xref in &node.cross_refs {
+            if let Some(rest) = xref.target_id.strip_prefix("/us/usc/t") {
+                let raw = rest.split('/').next().unwrap_or("");
+                if let Some(key) = canonical_usc_title_key(raw) {
+                    titles.insert(key);
+                }
+            }
+        }
+    }
+    titles
+}
+
 /// Apply a pending Congress.gov Bill XML corpus structurally against a base US Code/eCFR
 /// [`StatutoryCorpus`] and lint both the bill's instructions and the resulting amended corpus.
 ///
@@ -563,21 +947,25 @@ pub fn lint_corpus(corpus: &StatutoryCorpus) -> LintReport {
 /// designation gaps, wrong subdivision level words, drafting typos, and phase-down/effective-date
 /// temporal overlaps.
 pub fn lint_bill_against_corpus(base: &StatutoryCorpus, bill: &StatutoryCorpus) -> LintReport {
-    // Capture pre-existing baseline defects so linting a pending bill against a full U.S. Code
-    // title surfaces only bill-specific and newly-introduced defects without unrelated baseline noise.
-    let baseline_keys: BTreeSet<(LintKind, String, Option<String>)> = lint_corpus(base)
-        .findings
-        .into_iter()
-        .map(|f| (f.kind, f.site, f.target))
-        .collect();
+    let baseline_keys = baseline_finding_keys(&lint_corpus(base));
+    lint_bill_against_corpus_with_baseline(base, bill, &baseline_keys)
+}
 
+/// Like [`lint_bill_against_corpus`], but accepts precomputed [`BaselineKey`]s for `base` so
+/// batch sweeps over many bills against the same U.S. Code title avoid re-running baseline lint.
+pub fn lint_bill_against_corpus_with_baseline(
+    base: &StatutoryCorpus,
+    bill: &StatutoryCorpus,
+    baseline_keys: &BTreeSet<BaselineKey>,
+) -> LintReport {
     let mut patched = base.clone();
     let mut bill_findings = Vec::new();
     let mut amendments_applied = 0usize;
 
     // Track struck IDs, redesignation remaps, semantic rebinds, and conforming-updated targets
     let mut struck_ids: BTreeSet<String> = BTreeSet::new();
-    let mut rebound_ids: BTreeMap<String, (String, String)> = BTreeMap::new(); // new_id -> (struck_desc, moved_from)
+    let mut redesignated_away: BTreeMap<String, String> = BTreeMap::new(); // old_id -> moved_to_id
+    let mut rebound_ids: BTreeMap<String, (String, String)> = BTreeMap::new(); // new_id -> (desc, source)
     let mut conforming_updated_sites: BTreeSet<String> = BTreeSet::new();
 
     // Inherit active target statute path per bill provision ID
@@ -601,25 +989,36 @@ pub fn lint_bill_against_corpus(base: &StatutoryCorpus, bill: &StatutoryCorpus) 
         // Temporal phase-down vs effective-date extraction
         extract_temporal_clauses(bnode, &mut phasedown_years, &mut repeal_apply_years);
 
-        // Compute inherited target statute context (or new target statute introduced by `<external-xref>` + `"amended"`)
+        // Compute inherited target statute context (or new target statute introduced by `<external-xref>` + `"amended"`
+        // or a child multi-section switch like `"in section 12311 (33 U.S.C. 3610)—"` inside an active amendment block)
+        let parent_target = bnode
+            .parent_id
+            .as_deref()
+            .and_then(|pid| target_context.get(pid))
+            .cloned();
+        let lower_trim = bnode.text.trim_start().to_ascii_lowercase();
+        let is_section_switch = parent_target.is_some()
+            && (lower_trim.starts_with("in section ") || lower_trim.starts_with("section "));
         let mut active_target =
             if let Some(xref) = bnode.cross_refs.iter().find(|r| {
                 r.kind == CrossRefKind::ExplicitHref && r.target_id.starts_with("/us/usc/")
-            }) && bnode.text.to_ascii_lowercase().contains("amended")
+            }) && (lower_trim.contains("amended") || is_section_switch)
             {
-                let refined = refine_bare_section_from_act_cite(
-                    &patched,
-                    &xref.target_id,
-                    &bnode.text,
-                    &xref.display_text,
-                );
-                Some(refined)
+                if is_note_xref(&bnode.text, &xref.display_text) {
+                    // Amending an uncodified statutory note (`"(33 U.S.C. 652 note)"`) targets
+                    // the freestanding Act in the note, not the codified section itself.
+                    None
+                } else {
+                    let refined = refine_bare_section_from_act_cite(
+                        &patched,
+                        &xref.target_id,
+                        &bnode.text,
+                        &xref.display_text,
+                    );
+                    Some(refined)
+                }
             } else {
-                bnode
-                    .parent_id
-                    .as_deref()
-                    .and_then(|pid| target_context.get(pid))
-                    .cloned()
+                parent_target
             };
 
         // Refine target path if this provision opens with `"in subsection (a)"` / `"in paragraph (2)"`
@@ -727,16 +1126,27 @@ pub fn lint_bill_against_corpus(base: &StatutoryCorpus, bill: &StatutoryCorpus) 
 
         // 3. Explicit `"by striking paragraph (2)"` / `"by striking subsections (a) and (b)"` /
         //    `"by striking subsections (a) through (e)"`
-        if let Some((lvl, desigs)) = parse_strike_subdivisions(&bnode.text) {
+        //    Skip inline prose find-and-replace updates like `by striking "subparagraphs (J) and (K)" and inserting "subparagraphs (K) and (L)"`
+        //    which have no `<quoted-block>` and replace text rather than deleting subdivisions.
+        let is_text_only_replace = bnode.quoted_insertions.is_empty()
+            && lower.contains(" and inserting ")
+            && !lower.contains("inserting the following");
+        if !is_text_only_replace && let Some((lvl, desigs)) = parse_strike_subdivisions(&bnode.text)
+        {
             amendments_applied += 1;
             for desig in desigs {
                 let victim_id = format!("{target_id}/{desig}");
                 if patched.provisions.contains_key(&victim_id) {
-                    if let Some(parent) = patched.provisions.get_mut(&target_id) {
+                    let direct_parent = victim_id
+                        .rsplit_once('/')
+                        .map_or(target_id.as_str(), |(p, _)| p);
+                    let leaf_desig = desig.rsplit('/').next().unwrap_or(&desig);
+                    if let Some(parent) = patched.provisions.get_mut(direct_parent) {
                         parent.children.retain(|c| c != &victim_id);
-                        parent
-                            .child_designations
-                            .retain(|(k, n, id)| !(*k == lvl && n == &desig && id == &victim_id));
+                        parent.child_designations.retain(|(k, n, id)| {
+                            !(id == &victim_id
+                                && (desig.contains('/') || (*k == lvl && n == leaf_desig)))
+                        });
                     }
                     remove_subtree(&mut patched, &victim_id, &mut struck_ids);
                 }
@@ -751,6 +1161,7 @@ pub fn lint_bill_against_corpus(base: &StatutoryCorpus, bill: &StatutoryCorpus) 
                 &target_id,
                 &red,
                 &struck_ids,
+                &mut redesignated_away,
                 &mut rebound_ids,
             );
         }
@@ -792,12 +1203,35 @@ pub fn lint_bill_against_corpus(base: &StatutoryCorpus, bill: &StatutoryCorpus) 
             }
         }
 
-        // 6. Adding new subdivision via `<quoted-block>` (`"by adding at the end ..."` or
-        //    `"by striking ... and inserting the following:"` converting prose into `(1)`).
+        // 6. Adding new subdivision via `<quoted-block>` (`"by adding at the end ..."`,
+        //    `"by inserting after/before ... the following:"`, or `"by striking ... and inserting the following:"`).
         let is_add_at_end = lower.contains("adding at the end");
-        let is_inline_insert = !is_add_at_end && lower.contains("inserting the following");
-        if !bnode.quoted_insertions.is_empty() && (is_add_at_end || is_inline_insert) {
+        let is_positional_insert = !is_add_at_end
+            && (lower.contains("inserting after ") || lower.contains("inserting before "))
+            && lower.contains("the following");
+        let is_inline_insert =
+            !is_add_at_end && !is_positional_insert && lower.contains("inserting the following");
+        let depends_on_other_bill_section = lower.contains("as amended by section ")
+            || lower.contains("as amended by title ")
+            || bnode.parent_id.as_deref().is_some_and(|pid| {
+                bill.provisions.get(pid).is_some_and(|pn| {
+                    let pl = pn.text.to_ascii_lowercase();
+                    pl.contains("as amended by section ") || pl.contains("as amended by title ")
+                })
+            });
+        if !bnode.quoted_insertions.is_empty()
+            && (is_add_at_end || is_positional_insert || is_inline_insert)
+        {
+            let target_is_section = patched
+                .provisions
+                .get(&target_id)
+                .is_some_and(|n| n.kind == SubdivisionKind::Section);
             for ins in &bnode.quoted_insertions {
+                // Adding a new `<section>` to a Title/Part/Act (`"Title V (15 U.S.C. 695 et seq.) is amended by adding at the end: SEC. 511."`)
+                // adds a sibling section to the Title, NOT a child subdivision of `s695`.
+                if ins.kind == SubdivisionKind::Section && target_is_section {
+                    continue;
+                }
                 amendments_applied += 1;
                 let new_id = format!("{target_id}/{}", ins.num);
                 if is_add_at_end && let Some(tnode) = patched.provisions.get(&target_id) {
@@ -837,8 +1271,9 @@ pub fn lint_bill_against_corpus(base: &StatutoryCorpus, bill: &StatutoryCorpus) 
                         );
                     }
 
-                    // Check designation gap on newly inserted numeric subdivision (e.g., adding paragraph (4) when 0 paragraphs exist!)
-                    if let Ok(added_n) = ins.num.parse::<u32>() {
+                    // Check designation gap on newly inserted numeric subdivision (skipping clauses that
+                    // explicitly depend on another out-of-order section of the same bill via `"as amended by section X"`).
+                    if !depends_on_other_bill_section && let Ok(added_n) = ins.num.parse::<u32>() {
                         let existing_max = tnode
                             .child_designations
                             .iter()
@@ -871,7 +1306,21 @@ pub fn lint_bill_against_corpus(base: &StatutoryCorpus, bill: &StatutoryCorpus) 
                     }
                 }
 
-                // Insert into patched corpus (for inline `"inserting the following"`, only add if absent)
+                // If a new provision is inserted into a slot vacated by an earlier redesignation
+                // (e.g., H.R. 9086 shifting `22 U.S.C. § 3902(3)` -> `(4)` and inserting a new `(3)`),
+                // record a semantic rebind so un-updated external citations trigger `L010`!
+                if (is_positional_insert || is_inline_insert)
+                    && let Some(moved_to) = redesignated_away.get(&new_id)
+                {
+                    rebound_ids.entry(new_id.clone()).or_insert_with(|| {
+                        (
+                            format!("redesignated to `{moved_to}`"),
+                            format!("newly inserted {} `({})`", ins.kind.level_word(), ins.num),
+                        )
+                    });
+                }
+
+                // Insert into patched corpus (for inline/positional inserts, only add if absent)
                 if is_add_at_end || !patched.provisions.contains_key(&new_id) {
                     let new_node = ProvisionNode {
                         id: new_id.clone(),
@@ -924,6 +1373,17 @@ pub fn lint_bill_against_corpus(base: &StatutoryCorpus, bill: &StatutoryCorpus) 
             {
                 let updated = conforming_updated_sites.contains(&node.id)
                     || conforming_updated_sites.contains(node_sec);
+                let message = if old_desc.starts_with("redesignated to ") {
+                    format!(
+                        "un-updated citation `{}` in `{}` is silently redirected: `{}` was {old_desc} and replaced by {moved_from}",
+                        xref.display_text, node.id, xref.target_id
+                    )
+                } else {
+                    format!(
+                        "un-updated citation `{}` in `{}` is silently redirected: `{}` ({old_desc}) was struck and reassigned from `{moved_from}`",
+                        xref.display_text, node.id, xref.target_id
+                    )
+                };
                 if !updated {
                     push_finding(
                         &mut bill_findings,
@@ -934,12 +1394,9 @@ pub fn lint_bill_against_corpus(base: &StatutoryCorpus, bill: &StatutoryCorpus) 
                             basis: LintBasis::StructuralProof,
                             site: node.id.clone(),
                             target: Some(xref.target_id.clone()),
-                            message: format!(
-                                "un-updated citation `{}` in `{}` is silently redirected: `{}` ({old_desc}) was struck and reassigned from `{moved_from}`",
-                                xref.display_text, node.id, xref.target_id
-                            ),
+                            message,
                             suggestion: Some(format!(
-                                "add a conforming amendment updating `{}` (e.g., citing `{}` as in effect prior to repeal)",
+                                "add a conforming amendment updating `{}` (e.g., citing `{}` at its new designation)",
                                 node.id, xref.display_text
                             )),
                         },
@@ -1228,6 +1685,9 @@ struct RedesignationOp {
     from_nums: Vec<String>,
     to_kind: SubdivisionKind,
     to_nums: Vec<String>,
+    /// True when disambiguating an already-duplicated designation (e.g. `"the second paragraph designated as paragraph (10)"`),
+    /// so the remaining copy at `old_id` stays in place while the duplicate moves to `new_id`.
+    keep_duplicate_source: bool,
 }
 
 fn apply_redesignation(
@@ -1235,6 +1695,7 @@ fn apply_redesignation(
     target_id: &str,
     op: &RedesignationOp,
     struck_ids: &BTreeSet<String>,
+    redesignated_away: &mut BTreeMap<String, String>,
     rebound_ids: &mut BTreeMap<String, (String, String)>,
 ) {
     // Locate the container node whose children match `from_nums` (either `target_id` directly
@@ -1278,7 +1739,12 @@ fn apply_redesignation(
     let mut moved: Vec<(String, String, ProvisionNode)> = Vec::new();
     for (old_num, new_num) in op.from_nums.iter().zip(op.to_nums.iter()) {
         let old_id = format!("{source_parent_id}/{old_num}");
-        if let Some(mut node) = corpus.provisions.remove(&old_id) {
+        let taken = if op.keep_duplicate_source {
+            corpus.provisions.get(&old_id).cloned()
+        } else {
+            corpus.provisions.remove(&old_id)
+        };
+        if let Some(mut node) = taken {
             let new_id = format!("{target_id}/{new_num}");
             let old_children = node.children.clone();
             node.id.clone_from(&new_id);
@@ -1299,7 +1765,12 @@ fn apply_redesignation(
             let mut new_children = Vec::new();
             let mut new_child_desigs = Vec::new();
             for ocid in old_children {
-                if let Some(mut cnode) = corpus.provisions.remove(&ocid) {
+                let child_taken = if op.keep_duplicate_source {
+                    corpus.provisions.get(&ocid).cloned()
+                } else {
+                    corpus.provisions.remove(&ocid)
+                };
+                if let Some(mut cnode) = child_taken {
                     let cnum = cnode.num.clone();
                     let ckind = cnode.kind;
                     let ncid = format!("{new_id}/{cnum}");
@@ -1320,6 +1791,9 @@ fn apply_redesignation(
             node.children = new_children;
             node.child_designations = new_child_desigs;
 
+            if !op.keep_duplicate_source && old_id != new_id {
+                redesignated_away.insert(old_id.clone(), new_id.clone());
+            }
             if struck_ids.contains(&new_id) {
                 rebound_ids.insert(
                     new_id.clone(),
@@ -1343,7 +1817,9 @@ fn apply_redesignation(
                 t.continuation_text = wrapper_continuation;
             }
         }
-    } else if let Some(t) = corpus.provisions.get_mut(target_id) {
+    } else if !op.keep_duplicate_source
+        && let Some(t) = corpus.provisions.get_mut(target_id)
+    {
         for (old_id, _, _) in &moved {
             t.children.retain(|c| c != old_id);
             t.child_designations.retain(|(_, _, id)| id != old_id);
@@ -1419,7 +1895,42 @@ fn has_duplicated_ancestor(node_id: &str, dup_node_ids: &BTreeSet<&str>) -> bool
 }
 
 /// Detect OLRC run-in inline subdivisions (e.g., `8 U.S.C. § 1101(a)(42)(A)` where `<paragraph (42)>`
-/// has no XML child elements and defines `(A)` and `(B)` inline inside `<content>`).
+/// Resolve OLRC en-dash section range `<ref>` targets like `/us/usc/t16/s528–531` or
+/// `/us/usc/t16/s1–4` when the exact hyphenated ID is not a single section and both endpoints
+/// are numeric with `end > start` (resolving against the start section so live ranges pass and
+/// repealed ranges report `L002` instead of `L001`).
+fn resolve_dash_section_range<'a>(
+    corpus: &'a StatutoryCorpus,
+    target_id: &str,
+) -> Option<&'a ProvisionNode> {
+    if target_id.bytes().filter(|&b| b == b'/').count() != 4 {
+        return None;
+    }
+    let (tp, sec_seg) = target_id.rsplit_once("/s")?;
+    let (start_s, end_s) = sec_seg
+        .split_once('\u{2013}')
+        .or_else(|| sec_seg.split_once('-'))?;
+    let start_n = start_s.parse::<u64>().ok()?;
+    let end_n = end_s.parse::<u64>().ok()?;
+    if end_n <= start_n {
+        return None;
+    }
+    let start_id = format!("{tp}/s{start_s}");
+    corpus
+        .provisions
+        .get(&start_id)
+        .or_else(|| corpus.resolve_section_range(&start_id))
+}
+
+/// Resolve OLRC run-in inline subdivisions (where an ancestor has inline `(A)` / `(2)` text
+/// rather than separate XML elements):
+/// 1. Leaf run-in: ancestor has no XML children and defines all remaining segments inline
+///    (e.g., `8 U.S.C. § 1101(a)(42)(A)`).
+/// 2. Chapeau run-in skipped segment: ancestor defines an inline segment `(2)` in `<chapeau>`
+///    and skipping that segment lands on an existing XML child (e.g., NEPA `42 U.S.C. § 4332(2)(C)`
+///    -> `/us/usc/t42/s4332/C`).
+/// 3. Single-child run-in: OLRC puts `(B)`, `(C)`, `(D)` run-in inside a single child `(A)`
+///    (e.g., Medicaid `42 U.S.C. § 1396d(a)(4)(B)–(E)` inside `/s1396d/a/4/A`).
 fn resolve_inline_run_in_ancestor<'a>(
     corpus: &'a StatutoryCorpus,
     target_id: &str,
@@ -1436,6 +1947,29 @@ fn resolve_inline_run_in_ancestor<'a>(
                 && rem_segs.iter().all(|s| has_inline_definition(&anc.text, s))
             {
                 return Some(anc);
+            }
+            // Case 2: Chapeau inline segment skipped in XML child identifier (e.g. s4332/2/C -> s4332/C)
+            if rem_segs.len() >= 2 {
+                let first_missing = rem_segs[rem_segs.len() - 1];
+                if has_inline_definition(&anc.text, first_missing) {
+                    let mut skipped = parent.to_string();
+                    for s in rem_segs[..rem_segs.len() - 1].iter().rev() {
+                        skipped.push('/');
+                        skipped.push_str(s);
+                    }
+                    if let Some(real_node) = corpus.provisions.get(&skipped) {
+                        return Some(real_node);
+                    }
+                }
+            }
+            // Case 3: Single-child run-in siblings (e.g. (B)..(E) inside single child (A))
+            if anc.children.len() == 1
+                && let Some(only_child) = corpus.provisions.get(&anc.children[0])
+                && rem_segs
+                    .iter()
+                    .all(|s| has_inline_definition(&only_child.text, s))
+            {
+                return Some(only_child);
             }
             return None;
         }
@@ -1552,6 +2086,21 @@ fn is_historical_grandfather_ref(node_text: &str, display_text: &str) -> bool {
         || window.contains("formerly ")
 }
 
+/// Return `true` when an `<external-xref>` in a bill cites an uncodified statutory note
+/// (e.g. `"Section 8219 of WRDA 2022 (33 U.S.C. 652 note) is amended"`).
+fn is_note_xref(text: &str, display_text: &str) -> bool {
+    if display_text.is_empty() {
+        return false;
+    }
+    if let Some(pos) = text.find(display_text) {
+        let after = text[pos + display_text.len()..].trim_start();
+        if after.to_ascii_lowercase().starts_with("note") {
+            return true;
+        }
+    }
+    false
+}
+
 /// When a bill cites a popular Act subdivision paired with a bare U.S. Code section parenthetical
 /// (e.g. `"Section 487(a) of the Higher Education Act of 1965 (20 U.S.C. 1094) is amended"`),
 /// append the Act subdivision path `(a)` onto `/us/usc/t20/s1094` if `/us/usc/t20/s1094/a` exists.
@@ -1607,19 +2156,31 @@ fn refine_bare_section_from_act_cite(
 }
 
 fn refine_target_from_lead(current: &str, text: &str) -> Option<String> {
-    let lower = text.trim_start().to_ascii_lowercase();
+    let trimmed = text.trim_start();
+    let lower = trimmed.to_ascii_lowercase();
     for (prefix, kind) in [
         ("in subsection (", SubdivisionKind::Subsection),
         ("in paragraph (", SubdivisionKind::Paragraph),
         ("in subparagraph (", SubdivisionKind::Subparagraph),
         ("in clause (", SubdivisionKind::Clause),
     ] {
-        if let Some(rest) = lower.strip_prefix(prefix)
-            && let Some(close) = rest.find(')')
-        {
-            let offset = text.len() - text.trim_start().len() + prefix.len();
-            let raw_desig = text[offset..offset + close].trim();
-            if !raw_desig.is_empty() && raw_desig.len() <= 5 {
+        if lower.starts_with(prefix) {
+            // Walk one or more chained parentheticals: `"in subsection (a)(2)—"` -> `/a/2`,
+            // `"in subparagraph (D)(iii),"` -> `/D/iii`.
+            let mut rem = &trimmed[prefix.len() - 1..];
+            let mut segs: Vec<&str> = Vec::new();
+            while let Some(after_open) = rem.strip_prefix('(') {
+                let Some(close) = after_open.find(')') else {
+                    break;
+                };
+                let seg = after_open[..close].trim();
+                if seg.is_empty() || seg.len() > 5 || !seg.chars().all(char::is_alphanumeric) {
+                    break;
+                }
+                segs.push(seg);
+                rem = &after_open[close + 1..];
+            }
+            if !segs.is_empty() {
                 // Anchor `"in subsection (X)"` to the section prefix so an overly deep
                 // `<external-xref>` (like `16 U.S.C. 6542(g)(4)(B)` followed by `in subsection (a)`)
                 // resolves cleanly to `/us/usc/t16/s6542/a`.
@@ -1628,7 +2189,12 @@ fn refine_target_from_lead(current: &str, text: &str) -> Option<String> {
                 } else {
                     current
                 };
-                return Some(format!("{base}/{raw_desig}"));
+                let mut out = base.to_string();
+                for seg in segs {
+                    out.push('/');
+                    out.push_str(seg);
+                }
+                return Some(out);
             }
         }
     }
@@ -1693,14 +2259,42 @@ fn parse_redesignation(text: &str) -> Option<RedesignationOp> {
     let idx = lower.find("by redesignating ")?;
     let rest = &text[idx + "by redesignating ".len()..];
     let rest_lower = rest.to_ascii_lowercase();
-    let as_idx = rest_lower.find(" as ")?;
+    // Handle `"the second paragraph designated as paragraph (10) as paragraph (11)"` by finding
+    // the `" as "` that follows any `"designated as"` clause.
+    let search_from = rest_lower
+        .find("designated as ")
+        .map_or(0, |p| p + "designated as ".len());
+    let rel_as = rest_lower[search_from..].find(" as ")?;
+    let as_idx = search_from + rel_as;
     let lhs = &rest[..as_idx];
+    let keep_duplicate_source = lhs.to_ascii_lowercase().contains("designated as ");
     let rhs_full = &rest[as_idx + " as ".len()..];
-    let rhs = rhs_full
-        .split([',', ';', '.'])
-        .next()
-        .unwrap_or(rhs_full)
-        .trim();
+    let rhs_lower = rhs_full.to_ascii_lowercase();
+    // Preserve comma-separated target lists like `"paragraphs (7), (8), (10), and (16), respectively;"`
+    // by stopping only at clause boundaries rather than the first comma.
+    let mut rhs_end = rhs_full.len();
+    for stop in [
+        ", respectively",
+        " respectively",
+        ", and by ",
+        ", and inserting",
+        " and inserting",
+        ", and adding",
+        " and adding",
+        ", and indenting",
+        " and indenting",
+        ", and striking",
+        " and striking",
+        ", and moving",
+        ", by ",
+        ";",
+        ".",
+    ] {
+        if let Some(pos) = rhs_lower.find(stop) {
+            rhs_end = rhs_end.min(pos);
+        }
+    }
+    let rhs = rhs_full[..rhs_end].trim();
 
     let (from_kind, from_nums) = parse_level_and_desig_list(lhs)?;
     let (to_kind, to_nums) = parse_level_and_desig_list(rhs)?;
@@ -1712,24 +2306,36 @@ fn parse_redesignation(text: &str) -> Option<RedesignationOp> {
         from_nums,
         to_kind,
         to_nums,
+        keep_duplicate_source,
     })
 }
 
 fn parse_level_and_desig_list(phrase: &str) -> Option<(SubdivisionKind, Vec<String>)> {
-    let (level_word, rest) = phrase.trim().split_once(char::is_whitespace)?;
+    let trimmed = phrase.trim();
+    let effective = trimmed
+        .to_ascii_lowercase()
+        .find("designated as ")
+        .map_or(trimmed, |pos| &trimmed[pos + "designated as ".len()..]);
+    let (level_word, rest) = effective.trim().split_once(char::is_whitespace)?;
     let kind = SubdivisionKind::from_level_word(level_word)?;
     let mut nums: Vec<String> = Vec::new();
     let mut rem = rest;
+    let mut first = true;
     while let Some(open) = rem.find('(') {
         let between = rem[..open].to_ascii_lowercase();
         let is_through = between.contains("through");
+        let is_chained = !first && open == 0;
+        first = false;
         let after = &rem[open + 1..];
         let Some(close) = after.find(')') else {
             break;
         };
         let d = after[..close].trim();
         if !d.is_empty() && d.len() <= 5 {
-            if is_through
+            if is_chained && let Some(last) = nums.last_mut() {
+                last.push('/');
+                last.push_str(d);
+            } else if is_through
                 && let Some(start) = nums.last().cloned()
                 && let Some(expanded) = expand_desig_range(&start, d)
             {
@@ -1744,13 +2350,51 @@ fn parse_level_and_desig_list(phrase: &str) -> Option<(SubdivisionKind, Vec<Stri
 }
 
 /// Expand consecutive statutory designation ranges such as `("1", "7")` -> `["2", ..., "7"]`,
-/// `("a", "e")` -> `["b", ..., "e"]`, or `("A", "D")` -> `["B", ..., "D"]`.
+/// `("a", "e")` -> `["b", ..., "e"]`, `("A", "D")` -> `["B", ..., "D"]`, or Roman numerals
+/// `("i", "iv")` -> `["ii", "iii", "iv"]`.
 fn expand_desig_range(start: &str, end: &str) -> Option<Vec<String>> {
+    const ROMAN_LOWER: [&str; 20] = [
+        "i", "ii", "iii", "iv", "v", "vi", "vii", "viii", "ix", "x", "xi", "xii", "xiii", "xiv",
+        "xv", "xvi", "xvii", "xviii", "xix", "xx",
+    ];
+    const ROMAN_UPPER: [&str; 20] = [
+        "I", "II", "III", "IV", "V", "VI", "VII", "VIII", "IX", "X", "XI", "XII", "XIII", "XIV",
+        "XV", "XVI", "XVII", "XVIII", "XIX", "XX",
+    ];
     if let (Ok(s), Ok(e)) = (start.parse::<u32>(), end.parse::<u32>())
         && e > s
         && e - s <= 64
     {
         return Some(((s + 1)..=e).map(|n| n.to_string()).collect());
+    }
+    // Check Roman numerals BEFORE single-letter ASCII when `end` is multi-char (e.g. `i` through `iii`)
+    if (start.len() > 1 || end.len() > 1)
+        && let (Some(si), Some(ei)) = (
+            ROMAN_LOWER.iter().position(|&r| r == start),
+            ROMAN_LOWER.iter().position(|&r| r == end),
+        )
+        && ei > si
+    {
+        return Some(
+            ROMAN_LOWER[(si + 1)..=ei]
+                .iter()
+                .map(|&s| s.to_string())
+                .collect(),
+        );
+    }
+    if (start.len() > 1 || end.len() > 1)
+        && let (Some(si), Some(ei)) = (
+            ROMAN_UPPER.iter().position(|&r| r == start),
+            ROMAN_UPPER.iter().position(|&r| r == end),
+        )
+        && ei > si
+    {
+        return Some(
+            ROMAN_UPPER[(si + 1)..=ei]
+                .iter()
+                .map(|&s| s.to_string())
+                .collect(),
+        );
     }
     if start.len() == 1 && end.len() == 1 {
         let sb = start.as_bytes()[0];
@@ -1846,6 +2490,17 @@ fn apply_conforming_ref_rewrite(corpus: &mut StatutoryCorpus, target_id: &str, b
         .trim_matches(['"', '\u{201c}', '\u{201d}'])
         .trim();
 
+    // Only rewrite short statutory citation tokens (e.g., `"section 223(c)(1)"` -> `"section 223(c)"`),
+    // never multi-clause prose replacements that happen to mention unrelated parentheticals.
+    if old_tok.len() > 48
+        || new_tok.len() > 48
+        || old_tok.split_whitespace().count() > 6
+        || new_tok.split_whitespace().count() > 6
+        || old_tok.to_ascii_lowercase().contains(" through ")
+        || new_tok.to_ascii_lowercase().contains(" through ")
+    {
+        return;
+    }
     let old_suffix = paren_cite_to_path_suffix(old_tok);
     let new_suffix = paren_cite_to_path_suffix(new_tok);
     if old_suffix.is_empty() || new_suffix.is_empty() {
@@ -1866,18 +2521,28 @@ fn apply_conforming_ref_rewrite(corpus: &mut StatutoryCorpus, target_id: &str, b
 }
 
 fn paren_cite_to_path_suffix(tok: &str) -> String {
+    let trimmed = tok.trim();
+    // Unwrap enclosing parenthetical citation such as `"(34 U.S.C. 12592(b)(3))"`
+    let inner = if trimmed.starts_with('(') && trimmed.ends_with(')') && trimmed.contains(' ') {
+        &trimmed[1..trimmed.len() - 1]
+    } else {
+        trimmed
+    };
+    let Some(first_open) = inner.find('(') else {
+        return String::new();
+    };
     let mut suffix = String::new();
-    let mut rem = tok;
-    while let Some(open) = rem.find('(') {
-        let after = &rem[open + 1..];
+    let mut rem = &inner[first_open..];
+    while let Some(after) = rem.strip_prefix('(') {
         let Some(close) = after.find(')') else {
             break;
         };
         let seg = after[..close].trim();
-        if !seg.is_empty() && seg.len() <= 5 {
-            suffix.push('/');
-            suffix.push_str(seg);
+        if seg.is_empty() || seg.len() > 5 || !seg.chars().all(char::is_alphanumeric) {
+            break;
         }
+        suffix.push('/');
+        suffix.push_str(seg);
         rem = &after[close + 1..];
     }
     suffix

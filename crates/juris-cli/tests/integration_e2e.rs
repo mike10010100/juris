@@ -579,3 +579,132 @@ fn cli_fmt_multispan_diagnostics_and_syntax_recovery_work_end_to_end() {
 
     let _ = std::fs::remove_dir_all(&td);
 }
+
+#[test]
+fn cli_lint_usc_dir_lazy_loading_bills_dir_and_markdown_report() {
+    let td = make_temp_dir("usc_dir_sweep");
+    let usc_dir = td.join("usc");
+    let bills_dir = td.join("bills");
+    std::fs::create_dir_all(&usc_dir).unwrap();
+    std::fs::create_dir_all(&bills_dir).unwrap();
+
+    // Two synthetic OLRC U.S. Code titles (including mixed-case appendix naming `usc05A.xml`)
+    std::fs::write(
+        usc_dir.join("usc22.xml"),
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<uscDoc xmlns="http://xml.house.gov/schemas/uslm/1.0">
+  <main>
+    <title identifier="/us/usc/t22">
+      <section identifier="/us/usc/t22/s3902"><num value="3902">§ 3902.</num><heading>Defs</heading>
+        <paragraph identifier="/us/usc/t22/s3902/2"><num value="2">(2)</num><content>agency</content></paragraph>
+        <paragraph identifier="/us/usc/t22/s3902/3"><num value="3">(3)</num><content>chief of mission</content></paragraph>
+      </section>
+      <section identifier="/us/usc/t22/s4341"><num value="4341">§ 4341.</num><heading>Missions</heading>
+        <paragraph identifier="/us/usc/t22/s4341/4"><num value="4">(4)</num><content>See <ref href="/us/usc/t22/s3902/3">section 3902(3)</ref>.</content></paragraph>
+      </section>
+    </title>
+  </main>
+</uscDoc>"#,
+    )
+    .unwrap();
+    std::fs::write(
+        usc_dir.join("usc05A.xml"),
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<uscDoc xmlns="http://xml.house.gov/schemas/uslm/1.0">
+  <main>
+    <title identifier="/us/usc/t5a">
+      <section identifier="/us/usc/t5a/s1"><num value="1">§ 1.</num><heading>Appendix</heading><content>Clean.</content></section>
+    </title>
+  </main>
+</uscDoc>"#,
+    )
+    .unwrap();
+
+    let bill_bad = bills_dir.join("hr_redirect.xml");
+    std::fs::write(
+        &bill_bad,
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<bill>
+  <form><legis-num>H. R. 9086</legis-num></form>
+  <legis-body>
+    <section id="S1"><enum>1.</enum><header>Redirect</header>
+      <text>Section 102 (<external-xref legal-doc="usc" parsable-cite="usc/22/3902">22 U.S.C. 3902</external-xref>) is amended—</text>
+      <paragraph id="S1P1"><enum>(1)</enum><text>by redesignating paragraph (3) as paragraph (4); and</text></paragraph>
+      <paragraph id="S1P2"><enum>(2)</enum><text>by inserting after paragraph (2) the following:</text>
+        <quoted-block><paragraph><enum>(3)</enum><text>committees</text></paragraph></quoted-block>
+      </paragraph>
+    </section>
+  </legis-body>
+</bill>"#,
+    )
+    .unwrap();
+    std::fs::write(
+        bills_dir.join("hr_clean.xml"),
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<bill>
+  <form><legis-num>H. R. 100</legis-num></form>
+  <legis-body>
+    <section id="S1"><enum>1.</enum><header>Clean</header><text>No amendments.</text></section>
+  </legis-body>
+</bill>"#,
+    )
+    .unwrap();
+
+    // 1. `--usc-dir` standalone full-code sweep + `--report-md`
+    let usc_md = td.join("usc_report.md");
+    let out_usc = run_cli(&[
+        "lint",
+        "--usc-dir",
+        usc_dir.to_str().unwrap(),
+        "--report-md",
+        usc_md.to_str().unwrap(),
+        "--json",
+    ]);
+    assert!(out_usc.status.success());
+    let j_usc: serde_json::Value = serde_json::from_slice(&out_usc.stdout).unwrap();
+    assert_eq!(j_usc["mode"], "usc-dir");
+    assert_eq!(j_usc["items_checked"], 2);
+    assert_eq!(j_usc["total_findings"], 0);
+    assert!(
+        std::fs::read_to_string(&usc_md)
+            .unwrap()
+            .contains("usc05A.xml")
+    );
+
+    // 2. `--usc-dir` + `--bill` lazy title loading
+    let out_one = run_cli(&[
+        "lint",
+        "--usc-dir",
+        usc_dir.to_str().unwrap(),
+        "--bill",
+        bill_bad.to_str().unwrap(),
+        "--json",
+    ]);
+    assert_eq!(out_one.status.code(), Some(2));
+    let j_one: serde_json::Value = serde_json::from_slice(&out_one.stdout).unwrap();
+    assert_eq!(j_one["findings"].as_array().unwrap().len(), 1);
+    assert_eq!(j_one["findings"][0]["code"], "L010");
+
+    // 3. `--usc-dir` + `--bills-dir` batch sweep + `--report-md`
+    let bills_md = td.join("bills_report.md");
+    let out_batch = run_cli(&[
+        "lint",
+        "--usc-dir",
+        usc_dir.to_str().unwrap(),
+        "--bills-dir",
+        bills_dir.to_str().unwrap(),
+        "--report-md",
+        bills_md.to_str().unwrap(),
+        "--json",
+    ]);
+    assert_eq!(out_batch.status.code(), Some(2));
+    let j_batch: serde_json::Value = serde_json::from_slice(&out_batch.stdout).unwrap();
+    assert_eq!(j_batch["mode"], "bills-against-usc-dir");
+    assert_eq!(j_batch["items_checked"], 2);
+    assert_eq!(j_batch["items_with_findings"], 1);
+    assert_eq!(j_batch["counts_by_code"]["L010"], 1);
+    let md_txt = std::fs::read_to_string(&bills_md).unwrap();
+    assert!(md_txt.contains("hr_redirect.xml") && md_txt.contains("L010"));
+
+    let _ = std::fs::remove_dir_all(&td);
+}

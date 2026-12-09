@@ -958,19 +958,10 @@ fn parse_xml_reader<R: std::io::BufRead>(
                         "heading" | "header" => {
                             top.capture = NodeCapture::None;
                             top.node.heading = non_empty_ws(&top.heading_buf);
-                            if let Some(h) = &top.node.heading {
-                                let hl = h.to_ascii_lowercase();
-                                if top.node.status == ProvisionStatus::InForce {
-                                    if hl.contains("repealed") {
-                                        top.node.status = ProvisionStatus::Repealed;
-                                    } else if hl.contains("reserved") {
-                                        top.node.status = ProvisionStatus::Reserved;
-                                    } else if hl.contains("omitted") {
-                                        top.node.status = ProvisionStatus::Omitted;
-                                    } else if hl.contains("transferred") {
-                                        top.node.status = ProvisionStatus::Transferred;
-                                    }
-                                }
+                            if let Some(h) = &top.node.heading
+                                && top.node.status == ProvisionStatus::InForce
+                            {
+                                top.node.status = detect_status_from_heading(h);
                             }
                         }
                         "continuation" => {
@@ -1084,6 +1075,49 @@ fn handle_quoted_start(tag: &str, active_quoted: &mut Option<OpenQuotedSub>) {
             qs.in_header = true;
         }
     }
+}
+
+fn detect_status_from_heading(heading: &str) -> ProvisionStatus {
+    let hl = heading.trim().to_ascii_lowercase();
+    if hl.ends_with("[repealed]") || hl.ends_with("[repealed].") {
+        return ProvisionStatus::Repealed;
+    }
+    if hl.ends_with("[reserved]") || hl.ends_with("[reserved].") {
+        return ProvisionStatus::Reserved;
+    }
+    if hl.ends_with("[omitted]") || hl.ends_with("[omitted].") {
+        return ProvisionStatus::Omitted;
+    }
+    if hl.ends_with("[transferred]") || hl.ends_with("[transferred].") {
+        return ProvisionStatus::Transferred;
+    }
+    let core = hl
+        .strip_prefix('§')
+        .map_or(hl.as_str(), |rest| {
+            let trimmed = rest.trim_start();
+            trimmed
+                .split_once(char::is_whitespace)
+                .map_or(trimmed, |(_, after)| after.trim_start())
+        })
+        .trim_start_matches(['[', '(']);
+    for (kw, st) in [
+        ("repealed", ProvisionStatus::Repealed),
+        ("reserved", ProvisionStatus::Reserved),
+        ("omitted", ProvisionStatus::Omitted),
+        ("transferred", ProvisionStatus::Transferred),
+    ] {
+        if let Some(after) = core.strip_prefix(kw) {
+            let a = after.trim_start();
+            if a.is_empty()
+                || a.starts_with(['.', ']', ')', ';', ','])
+                || a.starts_with("by ")
+                || a.starts_with("to ")
+            {
+                return st;
+            }
+        }
+    }
+    ProvisionStatus::InForce
 }
 
 fn resolve_pending_id(open: &mut OpenNode, bill_slug: &str) {

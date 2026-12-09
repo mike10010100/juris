@@ -71,8 +71,10 @@ pub use decimal::ExactDecimal;
 pub use graph::StatuteGraph;
 pub use ir::{CheckedHolding, CheckedProgram, PrecedentStatus};
 pub use lint::{
-    LintBasis, LintFinding, LintKind, LintReport, LintSeverity, lint_bill_against_corpus,
-    lint_checked_program, lint_corpus,
+    BaselineKey, BatchLintEntry, BatchLintReport, LintBasis, LintFinding, LintKind, LintReport,
+    LintSeverity, baseline_finding_keys, canonical_usc_title_key, discover_usc_title_files,
+    lint_bill_against_corpus, lint_bill_against_corpus_with_baseline, lint_checked_program,
+    lint_corpus, referenced_usc_titles,
 };
 pub use loader::{LoadError, LoadedWorkspace, load_and_check_path};
 pub use manifest::{JurisManifest, ManifestError, PackageSummary, discover_manifest};
@@ -1114,5 +1116,167 @@ pure rule second_broken(y: Bool) -> { y }
             f.kind == LintKind::DraftingTypo
                 && f.message.contains("Section 3(2) Endangered Species Act")
         }));
+    }
+
+    #[test]
+    fn handles_full_54_title_olrc_and_200_bill_hardening_patterns() {
+        // 1. Canonical title key + mixed-case appendix filename normalization
+        assert_eq!(canonical_usc_title_key("07").as_deref(), Some("7"));
+        assert_eq!(canonical_usc_title_key("05A").as_deref(), Some("5a"));
+        assert_eq!(canonical_usc_title_key("11a").as_deref(), Some("11a"));
+        assert_eq!(canonical_usc_title_key("42").as_deref(), Some("42"));
+        assert_eq!(canonical_usc_title_key("bad"), None);
+
+        // 2. OLRC corpus patterns: substantive headings with "reserved"/"transferred",
+        //    en-dash section ranges (live vs repealed), NEPA chapeau run-in, Medicaid single-child run-in.
+        let usc_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<uscDoc xmlns="http://xml.house.gov/schemas/uslm/1.0">
+  <main>
+    <title identifier="/us/usc/t16">
+      <section identifier="/us/usc/t16/s1" status="repealed"><num value="1">§ 1.</num><heading>Repealed.</heading></section>
+      <section identifier="/us/usc/t16/s528"><num value="528">§ 528.</num><heading>Lands subject to disposition; helium rights reserved</heading>
+        <content>Cross-ref to live range <ref href="/us/usc/t16/s528–531">sections 528–531</ref> and repealed range <ref href="/us/usc/t16/s1–4">sections 1–4</ref>.</content>
+      </section>
+      <section identifier="/us/usc/t16/s531"><num value="531">§ 531.</num><heading>Travel expenses of employees transferred</heading>
+        <content>Cites <ref href="/us/usc/t16/s528">section 528</ref> and <ref href="/us/usc/t16/s531">section 531</ref> et seq.</content>
+      </section>
+    </title>
+    <title identifier="/us/usc/t42">
+      <section identifier="/us/usc/t42/s4332"><num value="4332">§ 4332.</num><heading>NEPA</heading>
+        <chapeau>To the fullest extent possible: (1) policies shall comply, and (2) all agencies shall—</chapeau>
+        <subparagraph identifier="/us/usc/t42/s4332/C"><num value="C">(C)</num><content>include a detailed statement.</content></subparagraph>
+      </section>
+      <section identifier="/us/usc/t42/s1396d"><num value="1396d">§ 1396d.</num><heading>Medicaid</heading>
+        <subsection identifier="/us/usc/t42/s1396d/a"><num value="a">(a)</num>
+          <paragraph identifier="/us/usc/t42/s1396d/a/4"><num value="4">(4)</num>
+            <subparagraph identifier="/us/usc/t42/s1396d/a/4/A"><num value="A">(A)</num><content>nursing services; (B) screening services; (C) family planning services.</content></subparagraph>
+          </paragraph>
+        </subsection>
+      </section>
+      <section identifier="/us/usc/t42/s5000"><num value="5000">§ 5000.</num><heading>Valid Refs</heading>
+        <content>Cites <ref href="/us/usc/t42/s4332/2/C">section 4332(2)(C)</ref> and <ref href="/us/usc/t42/s1396d/a/4/C">section 1396d(a)(4)(C)</ref>.</content>
+      </section>
+    </title>
+    <title identifier="/us/usc/t22">
+      <section identifier="/us/usc/t22/s3902"><num value="3902">§ 3902.</num><heading>Definitions</heading>
+        <paragraph identifier="/us/usc/t22/s3902/2"><num value="2">(2)</num><content>agency</content></paragraph>
+        <paragraph identifier="/us/usc/t22/s3902/3"><num value="3">(3)</num><content>chief of mission</content></paragraph>
+        <paragraph identifier="/us/usc/t22/s3902/4"><num value="4">(4)</num><content>Department</content></paragraph>
+      </section>
+      <section identifier="/us/usc/t22/s4341"><num value="4341">§ 4341.</num><heading>Foreign Missions</heading>
+        <paragraph identifier="/us/usc/t22/s4341/4"><num value="4">(4)</num><content>The term chief of mission has the meaning in <ref href="/us/usc/t22/s3902/3">section 3902(3) of this title</ref>.</content></paragraph>
+      </section>
+      <section identifier="/us/usc/t22/s2460"><num value="2460">§ 2460.</num><heading>Exchange Programs</heading>
+        <subsection identifier="/us/usc/t22/s2460/a"><num value="a">(a)</num>
+          <paragraph identifier="/us/usc/t22/s2460/a/10"><num value="10">(10)</num><content>First ten.</content></paragraph>
+          <paragraph identifier="/us/usc/t22/s2460/a/10"><num value="10">(10)</num><content>Second ten.</content></paragraph>
+        </subsection>
+      </section>
+    </title>
+    <title identifier="/us/usc/t21">
+      <section identifier="/us/usc/t21/s802"><num value="802">§ 802.</num><heading>CSA Definitions</heading>
+        <paragraph identifier="/us/usc/t21/s802/39"><num value="39">(39)</num>
+          <subparagraph identifier="/us/usc/t21/s802/39/A"><num value="A">(A)</num><content>Keep A.</content></subparagraph>
+          <subparagraph identifier="/us/usc/t21/s802/39/B"><num value="B">(B)</num><content>Replace B.</content></subparagraph>
+        </paragraph>
+      </section>
+      <section identifier="/us/usc/t21/s814"><num value="814">§ 814.</num><heading>Exemption</heading>
+        <content>Refers to <ref href="/us/usc/t21/s802/39/A">section 802(39)(A)</ref>.</content>
+      </section>
+    </title>
+    <title identifier="/us/usc/t33">
+      <section identifier="/us/usc/t33/s652"><num value="652">§ 652.</num><heading>Upper Mississippi</heading>
+        <subsection identifier="/us/usc/t33/s652/e"><num value="e">(e)</num><content>Existing E.</content></subsection>
+      </section>
+      <section identifier="/us/usc/t33/s3601"><num value="3601">§ 3601.</num><heading>Purposes</heading>
+        <paragraph identifier="/us/usc/t33/s3601/1"><num value="1">(1)</num><content>One.</content></paragraph>
+      </section>
+      <section identifier="/us/usc/t33/s3610"><num value="3610">§ 3610.</num><heading>Auth</heading>
+        <paragraph identifier="/us/usc/t33/s3610/1"><num value="1">(1)</num><content>One.</content></paragraph>
+        <paragraph identifier="/us/usc/t33/s3610/2"><num value="2">(2)</num><content>Two.</content></paragraph>
+      </section>
+    </title>
+  </main>
+</uscDoc>"#;
+        let base = parse_xml_str(usc_xml, "usc_multi.xml", &[]).unwrap();
+        assert_eq!(
+            base.provisions["/us/usc/t16/s528"].status,
+            ProvisionStatus::InForce
+        );
+        assert_eq!(
+            base.provisions["/us/usc/t16/s531"].status,
+            ProvisionStatus::InForce
+        );
+        let base_rep = lint_corpus(&base);
+        // Only expected baseline findings: 1 L002 (s1–4 -> s1 repealed) and 1 L004 (s2460/a/10 dup)
+        assert_eq!(
+            base_rep.findings.len(),
+            2,
+            "expected only s1–4 L002 and s2460/a/10 L004; got: {:?}",
+            base_rep.findings
+        );
+
+        // 3. Bill exercising: L010 silent redirect via redesignation + inserting-after,
+        //    statutory `note` exclusion, multi-section switch, duplicate disambiguation,
+        //    chained strike `paragraph (39)(B)`, and Section-level `<quoted-block>` on `et seq.` target.
+        let bill_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<bill>
+  <form><legis-num>H. R. 9086</legis-num></form>
+  <legis-body>
+    <section id="S1"><enum>1.</enum><header>Silent L010 redirect</header>
+      <text>Section 102 (<external-xref legal-doc="usc" parsable-cite="usc/22/3902">22 U.S.C. 3902</external-xref>) is amended—</text>
+      <paragraph id="S1P1"><enum>(1)</enum><text>by redesignating paragraphs (3) through (4) as paragraphs (4) through (5), respectively; and</text></paragraph>
+      <paragraph id="S1P2"><enum>(2)</enum><text>by inserting after paragraph (2) the following:</text>
+        <quoted-block><paragraph><enum>(3)</enum><text>appropriate congressional committees</text></paragraph></quoted-block>
+      </paragraph>
+    </section>
+    <section id="S2"><enum>2.</enum><header>Statutory note exclusion</header>
+      <text>Section 8219 of WRDA 2022 (<external-xref legal-doc="usc" parsable-cite="usc/33/652">33 U.S.C. 652</external-xref> note) is amended by adding at the end the following:</text>
+      <quoted-block><subsection><enum>(e)</enum><text>Note subsection E.</text></subsection></quoted-block>
+    </section>
+    <section id="S3"><enum>3.</enum><header>Multi-section switch and new Act section</header>
+      <text>The Act (<external-xref legal-doc="usc" parsable-cite="usc/33/3601">33 U.S.C. 3601</external-xref> et seq.) is amended—</text>
+      <paragraph id="S3P1"><enum>(1)</enum><text>in section 12311 (<external-xref legal-doc="usc" parsable-cite="usc/33/3610">33 U.S.C. 3610</external-xref>), by adding at the end the following:</text>
+        <quoted-block><paragraph><enum>(3)</enum><text>Three.</text></paragraph></quoted-block>
+      </paragraph>
+      <paragraph id="S3P2"><enum>(2)</enum><text>by adding at the end the following:</text>
+        <quoted-block><section><enum>SEC. 511.</enum><text>New Act section.</text></section></quoted-block>
+      </paragraph>
+    </section>
+    <section id="S4"><enum>4.</enum><header>Duplicate disambiguation redesignation</header>
+      <text>Section 112(a) (<external-xref legal-doc="usc" parsable-cite="usc/22/2460">22 U.S.C. 2460(a)</external-xref>) is amended—</text>
+      <paragraph id="S4P1"><enum>(1)</enum><text>by redesignating the second paragraph designated as paragraph (10) as paragraph (11); and</text></paragraph>
+      <paragraph id="S4P2"><enum>(2)</enum><text>by adding at the end the following:</text>
+        <quoted-block><paragraph><enum>(12)</enum><text>Twelve.</text></paragraph></quoted-block>
+      </paragraph>
+    </section>
+    <section id="S5"><enum>5.</enum><header>Chained strike preserving sibling (A)</header>
+      <text>Section 102 (<external-xref legal-doc="usc" parsable-cite="usc/21/802">21 U.S.C. 802</external-xref>) is amended by striking paragraph (39)(B) and inserting the following:</text>
+      <quoted-block><subparagraph><enum>(B)</enum><text>Updated B.</text></subparagraph></quoted-block>
+    </section>
+  </legis-body>
+</bill>"#;
+        let bill = parse_xml_str(bill_xml, "hr9086_test.xml", &[]).unwrap();
+        assert_eq!(
+            referenced_usc_titles(&bill),
+            std::collections::BTreeSet::from([
+                "21".to_string(),
+                "22".to_string(),
+                "33".to_string()
+            ])
+        );
+        let rep = lint_bill_against_corpus(&base, &bill);
+        assert_eq!(
+            rep.findings.len(),
+            1,
+            "expected ONLY the single genuine L010 silent redirect on 22 U.S.C. § 4341(4) -> § 3902(3); got: {:?}",
+            rep.findings
+        );
+        assert_eq!(rep.findings[0].kind, LintKind::SilentCrossReferenceRedirect);
+        assert_eq!(rep.findings[0].site, "/us/usc/t22/s4341/4");
+        assert_eq!(
+            rep.findings[0].target.as_deref(),
+            Some("/us/usc/t22/s3902/3")
+        );
     }
 }
