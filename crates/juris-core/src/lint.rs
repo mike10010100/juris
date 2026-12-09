@@ -341,8 +341,18 @@ pub fn lint_corpus(corpus: &StatutoryCorpus) -> LintReport {
     let mut references_checked = 0usize;
     let mut external_refs_skipped = 0usize;
 
-    // 1. Duplicate IDs recorded directly during XML ingestion
+    // 1. Duplicate IDs recorded directly during XML ingestion.
+    // Suppress cascading duplicate errors on descendants whose parent is already duplicated
+    // (e.g., when a section contains two paragraphs `(4)`, both carry identical child IDs `(4)/(A)`).
+    let dup_node_ids: BTreeSet<&str> = corpus
+        .duplicate_ids
+        .iter()
+        .map(|(_, dup_id, _)| dup_id.as_str())
+        .collect();
     for (parent_id, dup_id, num) in &corpus.duplicate_ids {
+        if has_duplicated_ancestor(parent_id, &dup_node_ids) {
+            continue;
+        }
         push_finding(
             &mut findings,
             LintFinding {
@@ -376,7 +386,10 @@ pub fn lint_corpus(corpus: &StatutoryCorpus) -> LintReport {
         // Duplicate sibling designations on child_designations
         let mut seen_desigs: BTreeSet<(SubdivisionKind, String)> = BTreeSet::new();
         for (ckind, cnum, cid) in &node.child_designations {
-            if !cnum.is_empty() && !seen_desigs.insert((*ckind, cnum.clone())) {
+            if !cnum.is_empty()
+                && !seen_desigs.insert((*ckind, cnum.clone()))
+                && !has_duplicated_ancestor(&node.id, &dup_node_ids)
+            {
                 push_finding(
                     &mut findings,
                     LintFinding {
@@ -417,30 +430,39 @@ pub fn lint_corpus(corpus: &StatutoryCorpus) -> LintReport {
                     }
                     if xref.target_id == node.id {
                         references_checked += 1;
-                        push_finding(
-                            &mut findings,
-                            LintFinding {
-                                kind: LintKind::SelfReference,
-                                code: LintKind::SelfReference.code().to_string(),
-                                severity: LintSeverity::Error,
-                                basis: LintBasis::StructuralProof,
-                                site: node.id.clone(),
-                                target: Some(xref.target_id.clone()),
-                                message: format!(
-                                    "provision `{}` cites itself (`{}`)",
-                                    node.id, xref.display_text
-                                ),
-                                suggestion: Some(
-                                    "replace self-referential citation with intended target provision"
-                                        .to_string(),
-                                ),
-                            },
-                        );
+                        if !is_benign_self_ref(&node.text, &xref.display_text) {
+                            push_finding(
+                                &mut findings,
+                                LintFinding {
+                                    kind: LintKind::SelfReference,
+                                    code: LintKind::SelfReference.code().to_string(),
+                                    severity: LintSeverity::Error,
+                                    basis: LintBasis::StructuralProof,
+                                    site: node.id.clone(),
+                                    target: Some(xref.target_id.clone()),
+                                    message: format!(
+                                        "provision `{}` cites itself (`{}`)",
+                                        node.id, xref.display_text
+                                    ),
+                                    suggestion: Some(
+                                        "replace self-referential citation with intended target provision"
+                                            .to_string(),
+                                    ),
+                                },
+                            );
+                        }
                         continue;
                     }
-                    if let Some(target_node) = corpus.provisions.get(&xref.target_id) {
+                    if let Some(target_node) = corpus
+                        .provisions
+                        .get(&xref.target_id)
+                        .or_else(|| corpus.resolve_section_range(&xref.target_id))
+                        .or_else(|| resolve_inline_run_in_ancestor(corpus, &xref.target_id))
+                    {
                         references_checked += 1;
-                        if !target_node.status.is_in_force() {
+                        if !target_node.status.is_in_force()
+                            && !is_historical_grandfather_ref(&node.text, &xref.display_text)
+                        {
                             push_finding(
                                 &mut findings,
                                 LintFinding {
@@ -491,7 +513,9 @@ pub fn lint_corpus(corpus: &StatutoryCorpus) -> LintReport {
                 }
                 CrossRefKind::RelativeInternal => {
                     references_checked += 1;
-                    if !corpus.provisions.contains_key(&xref.target_id) {
+                    if !corpus.provisions.contains_key(&xref.target_id)
+                        && resolve_inline_run_in_ancestor(corpus, &xref.target_id).is_none()
+                    {
                         push_finding(
                             &mut findings,
                             LintFinding {
@@ -539,6 +563,14 @@ pub fn lint_corpus(corpus: &StatutoryCorpus) -> LintReport {
 /// designation gaps, wrong subdivision level words, drafting typos, and phase-down/effective-date
 /// temporal overlaps.
 pub fn lint_bill_against_corpus(base: &StatutoryCorpus, bill: &StatutoryCorpus) -> LintReport {
+    // Capture pre-existing baseline defects so linting a pending bill against a full U.S. Code
+    // title surfaces only bill-specific and newly-introduced defects without unrelated baseline noise.
+    let baseline_keys: BTreeSet<(LintKind, String, Option<String>)> = lint_corpus(base)
+        .findings
+        .into_iter()
+        .map(|f| (f.kind, f.site, f.target))
+        .collect();
+
     let mut patched = base.clone();
     let mut bill_findings = Vec::new();
     let mut amendments_applied = 0usize;
@@ -575,7 +607,13 @@ pub fn lint_bill_against_corpus(base: &StatutoryCorpus, bill: &StatutoryCorpus) 
                 r.kind == CrossRefKind::ExplicitHref && r.target_id.starts_with("/us/usc/")
             }) && bnode.text.to_ascii_lowercase().contains("amended")
             {
-                Some(xref.target_id.clone())
+                let refined = refine_bare_section_from_act_cite(
+                    &patched,
+                    &xref.target_id,
+                    &bnode.text,
+                    &xref.display_text,
+                );
+                Some(refined)
             } else {
                 bnode
                     .parent_id
@@ -687,18 +725,21 @@ pub fn lint_bill_against_corpus(base: &StatutoryCorpus, bill: &StatutoryCorpus) 
                 .retain(|r| r.kind != CrossRefKind::RelativeInternal);
         }
 
-        // 3. Explicit `"by striking paragraph (2)"` / `"by striking subsection (b)"`
-        if let Some((lvl, desig)) = parse_strike_subdivision(&bnode.text) {
+        // 3. Explicit `"by striking paragraph (2)"` / `"by striking subsections (a) and (b)"` /
+        //    `"by striking subsections (a) through (e)"`
+        if let Some((lvl, desigs)) = parse_strike_subdivisions(&bnode.text) {
             amendments_applied += 1;
-            let victim_id = format!("{target_id}/{desig}");
-            if patched.provisions.contains_key(&victim_id) {
-                if let Some(parent) = patched.provisions.get_mut(&target_id) {
-                    parent.children.retain(|c| c != &victim_id);
-                    parent
-                        .child_designations
-                        .retain(|(k, n, id)| !(*k == lvl && n == &desig && id == &victim_id));
+            for desig in desigs {
+                let victim_id = format!("{target_id}/{desig}");
+                if patched.provisions.contains_key(&victim_id) {
+                    if let Some(parent) = patched.provisions.get_mut(&target_id) {
+                        parent.children.retain(|c| c != &victim_id);
+                        parent
+                            .child_designations
+                            .retain(|(k, n, id)| !(*k == lvl && n == &desig && id == &victim_id));
+                    }
+                    remove_subtree(&mut patched, &victim_id, &mut struck_ids);
                 }
-                remove_subtree(&mut patched, &victim_id, &mut struck_ids);
             }
         }
 
@@ -751,18 +792,29 @@ pub fn lint_bill_against_corpus(base: &StatutoryCorpus, bill: &StatutoryCorpus) 
             }
         }
 
-        // 6. Adding new subdivision via `<quoted-block>` (`"by adding at the end the following new ..."`)
-        if !bnode.quoted_insertions.is_empty() && lower.contains("adding at the end") {
+        // 6. Adding new subdivision via `<quoted-block>` (`"by adding at the end ..."` or
+        //    `"by striking ... and inserting the following:"` converting prose into `(1)`).
+        let is_add_at_end = lower.contains("adding at the end");
+        let is_inline_insert = !is_add_at_end && lower.contains("inserting the following");
+        if !bnode.quoted_insertions.is_empty() && (is_add_at_end || is_inline_insert) {
             for ins in &bnode.quoted_insertions {
                 amendments_applied += 1;
                 let new_id = format!("{target_id}/{}", ins.num);
-                if let Some(tnode) = patched.provisions.get(&target_id) {
-                    // Check duplicate designation
-                    let dup = tnode
-                        .child_designations
-                        .iter()
-                        .any(|(k, n, _)| *k == ins.kind && n == &ins.num);
-                    if dup || patched.provisions.contains_key(&new_id) {
+                if is_add_at_end && let Some(tnode) = patched.provisions.get(&target_id) {
+                    // Check duplicate designation (ignoring vacated repealed/reserved slots)
+                    let existing_active = patched
+                        .provisions
+                        .get(&new_id)
+                        .is_some_and(|n| n.status.is_in_force());
+                    let dup = tnode.child_designations.iter().any(|(k, n, cid)| {
+                        *k == ins.kind
+                            && n == &ins.num
+                            && patched
+                                .provisions
+                                .get(cid)
+                                .is_none_or(|cn| cn.status.is_in_force())
+                    });
+                    if dup || existing_active {
                         push_finding(
                             &mut bill_findings,
                             LintFinding {
@@ -819,29 +871,42 @@ pub fn lint_bill_against_corpus(base: &StatutoryCorpus, bill: &StatutoryCorpus) 
                     }
                 }
 
-                // Insert into patched corpus
-                let new_node = ProvisionNode {
-                    id: new_id.clone(),
-                    parent_id: Some(target_id.clone()),
-                    kind: ins.kind,
-                    num: ins.num.clone(),
-                    heading: ins.heading.clone(),
-                    status: ProvisionStatus::InForce,
-                    text: ins.text.clone(),
-                    continuation_text: String::new(),
-                    children: Vec::new(),
-                    child_designations: Vec::new(),
-                    cross_refs: Vec::new(),
-                    quoted_insertions: Vec::new(),
-                    source_file: bnode.source_file.clone(),
-                };
-                if let Some(tnode) = patched.provisions.get_mut(&target_id) {
-                    tnode.children.push(new_id.clone());
-                    tnode
-                        .child_designations
-                        .push((ins.kind, ins.num.clone(), new_id.clone()));
+                // Insert into patched corpus (for inline `"inserting the following"`, only add if absent)
+                if is_add_at_end || !patched.provisions.contains_key(&new_id) {
+                    let new_node = ProvisionNode {
+                        id: new_id.clone(),
+                        parent_id: Some(target_id.clone()),
+                        kind: ins.kind,
+                        num: ins.num.clone(),
+                        heading: ins.heading.clone(),
+                        status: ProvisionStatus::InForce,
+                        text: ins.text.clone(),
+                        continuation_text: String::new(),
+                        children: Vec::new(),
+                        child_designations: Vec::new(),
+                        cross_refs: Vec::new(),
+                        quoted_insertions: Vec::new(),
+                        source_file: bnode.source_file.clone(),
+                    };
+                    if let Some(tnode) = patched.provisions.get_mut(&target_id) {
+                        if !tnode.children.contains(&new_id) {
+                            tnode.children.push(new_id.clone());
+                        }
+                        if is_add_at_end
+                            || !tnode
+                                .child_designations
+                                .iter()
+                                .any(|(k, n, _)| *k == ins.kind && n == &ins.num)
+                        {
+                            tnode.child_designations.push((
+                                ins.kind,
+                                ins.num.clone(),
+                                new_id.clone(),
+                            ));
+                        }
+                    }
+                    patched.provisions.entry(new_id).or_insert(new_node);
                 }
-                patched.provisions.entry(new_id).or_insert(new_node);
             }
         }
     }
@@ -910,11 +975,14 @@ pub fn lint_bill_against_corpus(base: &StatutoryCorpus, bill: &StatutoryCorpus) 
     }
 
     // 9. Run full structural corpus lint over the patched post-bill corpus!
-    // Put bill-specific findings first so duplicate `(kind, target)` post-patch echoes
-    // (such as `L004` on `/us/usc/t42/s1395p/o`) keep the more specific bill-site finding.
+    // Filter out pre-existing baseline findings so large real U.S. Code titles surface only
+    // bill-specific and newly-introduced defects, keeping more specific bill-site findings first.
     let post_report = lint_corpus(&patched);
     let mut combined = bill_findings;
     for f in post_report.findings {
+        if baseline_keys.contains(&(f.kind, f.site.clone(), f.target.clone())) {
+            continue;
+        }
         let already_covered = f.target.is_some()
             && combined
                 .iter()
@@ -1218,7 +1286,16 @@ fn apply_redesignation(
             node.kind = op.to_kind;
             node.num.clone_from(new_num);
 
-            // Rekey immediate children under the new ID
+            let old_prefix = format!("{old_id}/");
+            for xref in &mut node.cross_refs {
+                if xref.kind == CrossRefKind::RelativeInternal
+                    && let Some(suffix) = xref.target_id.strip_prefix(&old_prefix)
+                {
+                    xref.target_id = format!("{new_id}/{suffix}");
+                }
+            }
+
+            // Rekey immediate children under the new ID (updating their RelativeInternal prefixes too)
             let mut new_children = Vec::new();
             let mut new_child_desigs = Vec::new();
             for ocid in old_children {
@@ -1228,6 +1305,13 @@ fn apply_redesignation(
                     let ncid = format!("{new_id}/{cnum}");
                     cnode.id.clone_from(&ncid);
                     cnode.parent_id = Some(new_id.clone());
+                    for xref in &mut cnode.cross_refs {
+                        if xref.kind == CrossRefKind::RelativeInternal
+                            && let Some(suffix) = xref.target_id.strip_prefix(&old_prefix)
+                        {
+                            xref.target_id = format!("{new_id}/{suffix}");
+                        }
+                    }
                     new_children.push(ncid.clone());
                     new_child_desigs.push((ckind, cnum, ncid.clone()));
                     corpus.provisions.insert(ncid, cnode);
@@ -1269,7 +1353,17 @@ fn apply_redesignation(
     for (_, new_id, node) in moved {
         let kind = node.kind;
         let num = node.num.clone();
+        // If `new_id` was previously a vacated `[Repealed]` / `[Reserved]` slot (e.g., `16 U.S.C. § 1532(11)`),
+        // replace the vacated slot cleanly rather than leaving a stale duplicate designation.
+        let replacing_vacated = corpus
+            .provisions
+            .get(&new_id)
+            .is_some_and(|existing| !existing.status.is_in_force());
         if let Some(t) = corpus.provisions.get_mut(target_id) {
+            if replacing_vacated {
+                t.children.retain(|c| c != &new_id);
+                t.child_designations.retain(|(_, _, id)| id != &new_id);
+            }
             t.children.push(new_id.clone());
             t.child_designations.push((kind, num, new_id.clone()));
         }
@@ -1305,9 +1399,216 @@ fn collect_dfs_order(corpus: &StatutoryCorpus) -> Vec<String> {
     out
 }
 
+fn has_duplicated_ancestor(node_id: &str, dup_node_ids: &BTreeSet<&str>) -> bool {
+    if node_id.is_empty() {
+        return false;
+    }
+    let mut cur = node_id;
+    loop {
+        if dup_node_ids.contains(cur) {
+            return true;
+        }
+        let Some((parent, _)) = cur.rsplit_once('/') else {
+            return false;
+        };
+        if parent.is_empty() {
+            return false;
+        }
+        cur = parent;
+    }
+}
+
+/// Detect OLRC run-in inline subdivisions (e.g., `8 U.S.C. § 1101(a)(42)(A)` where `<paragraph (42)>`
+/// has no XML child elements and defines `(A)` and `(B)` inline inside `<content>`).
+fn resolve_inline_run_in_ancestor<'a>(
+    corpus: &'a StatutoryCorpus,
+    target_id: &str,
+) -> Option<&'a ProvisionNode> {
+    let mut rem_segs: Vec<&str> = Vec::new();
+    let mut cur = target_id;
+    while let Some((parent, seg)) = cur.rsplit_once('/') {
+        if seg.is_empty() || parent.bytes().filter(|&b| b == b'/').count() < 4 {
+            return None;
+        }
+        rem_segs.push(seg);
+        if let Some(anc) = corpus.provisions.get(parent) {
+            if anc.children.is_empty()
+                && rem_segs.iter().all(|s| has_inline_definition(&anc.text, s))
+            {
+                return Some(anc);
+            }
+            return None;
+        }
+        cur = parent;
+    }
+    None
+}
+
+/// Return `true` when `({seg})` appears in `text` as an inline run-in subdivision definition
+/// (e.g., `"means (A) any person"`, `"an alien (i) ... (b) subject to"`) rather than as a
+/// citation such as `"subparagraph (A)"` or `"subparagraph (A) or (B)"`.
+fn has_inline_definition(text: &str, seg: &str) -> bool {
+    let needle = format!("({seg})");
+    let lower = text.to_ascii_lowercase();
+    let mut start = 0usize;
+    while let Some(rel) = text[start..].find(&needle) {
+        let pos = start + rel;
+        let before = lower[..pos].trim_end();
+        let preceded_by_level = [
+            "subparagraph",
+            "subparagraphs",
+            "paragraph",
+            "paragraphs",
+            "subsection",
+            "subsections",
+            "clause",
+            "clauses",
+            "subclause",
+            "subclauses",
+            "item",
+            "items",
+        ]
+        .iter()
+        .any(|w| before.ends_with(w));
+        // Also exclude the second item of `"subparagraph (A) or (B)"` / `"subparagraph (A), (B)"`
+        let preceded_by_cite_list = (before.ends_with(") or")
+            || before.ends_with(") and")
+            || before.ends_with("),")
+            || before.ends_with(") through"))
+            && {
+                let win_start = pos.saturating_sub(48);
+                let mut ws = win_start;
+                while ws < lower.len() && !lower.is_char_boundary(ws) {
+                    ws += 1;
+                }
+                let win = &lower[ws..pos];
+                win.contains("subparagraph (")
+                    || win.contains("subparagraphs (")
+                    || win.contains("paragraph (")
+                    || win.contains("paragraphs (")
+                    || win.contains("clause (")
+                    || win.contains("clauses (")
+            };
+        // Chained parenthetical sub-citations like `paragraph (1)(A)` are never inline definitions.
+        let chained_subcite = before.ends_with(')');
+        if !preceded_by_level && !preceded_by_cite_list && !chained_subcite {
+            return true;
+        }
+        start = pos + needle.len();
+    }
+    false
+}
+
+/// Return `true` when a self-citation is a benign Act short-title (`"7 U.S.C. 361a et seq."`)
+/// or historical pre-amendment reference (`"section 7702(f) of this title as such section was in effect..."`).
+fn is_benign_self_ref(node_text: &str, display_text: &str) -> bool {
+    let lower = node_text.to_ascii_lowercase();
+    if is_historical_grandfather_ref(node_text, display_text) {
+        return true;
+    }
+    if display_text.is_empty() {
+        return false;
+    }
+    let disp_lower = display_text.to_ascii_lowercase();
+    if let Some(pos) = lower.find(&disp_lower) {
+        let after = lower[pos + disp_lower.len()..].trim_start();
+        if after.starts_with("et seq") || after.starts_with("] et seq") {
+            return true;
+        }
+    }
+    false
+}
+
+/// Return `true` when a provision explicitly cites a repealed/omitted statute as historical law
+/// (e.g., `"as such sections were in effect before September 30, 1996"` or `"prior to its repeal"`).
+fn is_historical_grandfather_ref(node_text: &str, display_text: &str) -> bool {
+    let lower = node_text.to_ascii_lowercase();
+    let window = if !display_text.is_empty()
+        && let Some(pos) = lower.find(&display_text.to_ascii_lowercase())
+    {
+        let start = pos.saturating_sub(40);
+        let mut s = start;
+        while s < lower.len() && !lower.is_char_boundary(s) {
+            s += 1;
+        }
+        let end = (pos + display_text.len() + 140).min(lower.len());
+        let mut e = end;
+        while e > s && !lower.is_char_boundary(e) {
+            e -= 1;
+        }
+        &lower[s..e]
+    } else {
+        lower.as_str()
+    };
+    window.contains("as in effect")
+        || window.contains("was in effect")
+        || window.contains("were in effect")
+        || window.contains("in effect before")
+        || window.contains("in effect on the day before")
+        || window.contains("prior to repeal")
+        || window.contains("prior to its repeal")
+        || window.contains("before its repeal")
+        || window.contains("before the date of repeal")
+        || window.contains("formerly ")
+}
+
+/// When a bill cites a popular Act subdivision paired with a bare U.S. Code section parenthetical
+/// (e.g. `"Section 487(a) of the Higher Education Act of 1965 (20 U.S.C. 1094) is amended"`),
+/// append the Act subdivision path `(a)` onto `/us/usc/t20/s1094` if `/us/usc/t20/s1094/a` exists.
+fn refine_bare_section_from_act_cite(
+    corpus: &StatutoryCorpus,
+    target_id: &str,
+    bill_text: &str,
+    display_text: &str,
+) -> String {
+    if target_id.bytes().filter(|&b| b == b'/').count() != 4 {
+        return target_id.to_string();
+    }
+    let before_xref = if !display_text.is_empty()
+        && let Some(pos) = bill_text.find(display_text)
+    {
+        &bill_text[..pos]
+    } else {
+        bill_text
+    };
+    let lower = before_xref.to_ascii_lowercase();
+    let Some(sec_pos) = lower.find("section ") else {
+        return target_id.to_string();
+    };
+    let after_sec = before_xref[sec_pos + "section ".len()..].trim_start();
+    let tok = after_sec
+        .split_whitespace()
+        .next()
+        .unwrap_or_default()
+        .trim_end_matches([',', ';', '.']);
+    let Some(open) = tok.find('(') else {
+        return target_id.to_string();
+    };
+    let mut candidate = target_id.to_string();
+    let mut rem = &tok[open..];
+    while let Some(after_open) = rem.strip_prefix('(') {
+        let Some(close) = after_open.find(')') else {
+            break;
+        };
+        let seg = after_open[..close].trim();
+        if !seg.is_empty() && seg.len() <= 5 && seg.chars().all(|c| c.is_ascii_alphanumeric()) {
+            candidate.push('/');
+            candidate.push_str(seg);
+            rem = &after_open[close + 1..];
+        } else {
+            break;
+        }
+    }
+    if candidate != target_id && corpus.provisions.contains_key(&candidate) {
+        candidate
+    } else {
+        target_id.to_string()
+    }
+}
+
 fn refine_target_from_lead(current: &str, text: &str) -> Option<String> {
     let lower = text.trim_start().to_ascii_lowercase();
-    for (prefix, _kind) in [
+    for (prefix, kind) in [
         ("in subsection (", SubdivisionKind::Subsection),
         ("in paragraph (", SubdivisionKind::Paragraph),
         ("in subparagraph (", SubdivisionKind::Subparagraph),
@@ -1319,7 +1620,15 @@ fn refine_target_from_lead(current: &str, text: &str) -> Option<String> {
             let offset = text.len() - text.trim_start().len() + prefix.len();
             let raw_desig = text[offset..offset + close].trim();
             if !raw_desig.is_empty() && raw_desig.len() <= 5 {
-                return Some(format!("{current}/{raw_desig}"));
+                // Anchor `"in subsection (X)"` to the section prefix so an overly deep
+                // `<external-xref>` (like `16 U.S.C. 6542(g)(4)(B)` followed by `in subsection (a)`)
+                // resolves cleanly to `/us/usc/t16/s6542/a`.
+                let base = if kind == SubdivisionKind::Subsection {
+                    crate::xml_ingest::section_prefix(current)
+                } else {
+                    current
+                };
+                return Some(format!("{base}/{raw_desig}"));
             }
         }
     }
@@ -1349,25 +1658,34 @@ fn parse_at_end_of_level(text: &str) -> Option<(SubdivisionKind, String)> {
     None
 }
 
-fn parse_strike_subdivision(text: &str) -> Option<(SubdivisionKind, String)> {
+fn parse_strike_subdivisions(text: &str) -> Option<(SubdivisionKind, Vec<String>)> {
     let lower = text.to_ascii_lowercase();
-    for (pat, kind) in [
-        ("by striking subsection (", SubdivisionKind::Subsection),
-        ("by striking paragraph (", SubdivisionKind::Paragraph),
-        ("by striking subparagraph (", SubdivisionKind::Subparagraph),
-        ("by striking clause (", SubdivisionKind::Clause),
+    let idx = lower.find("by striking ")?;
+    let rest = &text[idx + "by striking ".len()..];
+    // Stop before `"and inserting"`, `"and redesignating"`, `"and by"`, or clause punctuation.
+    let rest_lower = rest.to_ascii_lowercase();
+    let mut end = rest.len();
+    for stop in [
+        " and all that follows",
+        " and inserting",
+        " and redesignating",
+        " and by ",
+        ", and inserting",
+        ", and by ",
+        ";",
+        ".",
     ] {
-        if let Some(idx) = lower.find(pat) {
-            let start = idx + pat.len();
-            if let Some(close) = text[start..].find(')') {
-                let desig = text[start..start + close].trim();
-                if !desig.is_empty() {
-                    return Some((kind, desig.to_string()));
-                }
-            }
+        if let Some(pos) = rest_lower.find(stop) {
+            end = end.min(pos);
         }
     }
-    None
+    let phrase = rest[..end].trim();
+    let (kind, nums) = parse_level_and_desig_list(phrase)?;
+    if nums.is_empty() {
+        None
+    } else {
+        Some((kind, nums))
+    }
 }
 
 fn parse_redesignation(text: &str) -> Option<RedesignationOp> {
@@ -1400,20 +1718,51 @@ fn parse_redesignation(text: &str) -> Option<RedesignationOp> {
 fn parse_level_and_desig_list(phrase: &str) -> Option<(SubdivisionKind, Vec<String>)> {
     let (level_word, rest) = phrase.trim().split_once(char::is_whitespace)?;
     let kind = SubdivisionKind::from_level_word(level_word)?;
-    let mut nums = Vec::new();
+    let mut nums: Vec<String> = Vec::new();
     let mut rem = rest;
     while let Some(open) = rem.find('(') {
+        let between = rem[..open].to_ascii_lowercase();
+        let is_through = between.contains("through");
         let after = &rem[open + 1..];
         let Some(close) = after.find(')') else {
             break;
         };
         let d = after[..close].trim();
         if !d.is_empty() && d.len() <= 5 {
-            nums.push(d.to_string());
+            if is_through
+                && let Some(start) = nums.last().cloned()
+                && let Some(expanded) = expand_desig_range(&start, d)
+            {
+                nums.extend(expanded);
+            } else {
+                nums.push(d.to_string());
+            }
         }
         rem = &after[close + 1..];
     }
     Some((kind, nums))
+}
+
+/// Expand consecutive statutory designation ranges such as `("1", "7")` -> `["2", ..., "7"]`,
+/// `("a", "e")` -> `["b", ..., "e"]`, or `("A", "D")` -> `["B", ..., "D"]`.
+fn expand_desig_range(start: &str, end: &str) -> Option<Vec<String>> {
+    if let (Ok(s), Ok(e)) = (start.parse::<u32>(), end.parse::<u32>())
+        && e > s
+        && e - s <= 64
+    {
+        return Some(((s + 1)..=e).map(|n| n.to_string()).collect());
+    }
+    if start.len() == 1 && end.len() == 1 {
+        let sb = start.as_bytes()[0];
+        let eb = end.as_bytes()[0];
+        if ((sb.is_ascii_lowercase() && eb.is_ascii_lowercase())
+            || (sb.is_ascii_uppercase() && eb.is_ascii_uppercase()))
+            && eb > sb
+        {
+            return Some(((sb + 1)..=eb).map(|b| (b as char).to_string()).collect());
+        }
+    }
+    None
 }
 
 fn parse_matter_following(text: &str) -> Option<(SubdivisionKind, String)> {
@@ -1575,30 +1924,59 @@ fn check_drafting_typos(site: &str, text: &str, findings: &mut Vec<LintFinding>)
         }
 
         // Pattern B: Missing `of` before an Act/Code name, e.g. `Section 226 the Social Security Act`
+        // Pattern C: Missing `of the` before a multi-word Act name, e.g. `Section 3(2) Endangered Species Act of 1973`
         if num_tok.ends_with([',', ';', '.', ':', '"', '\u{201d}', '\'', '?', '!']) {
             continue;
         }
-        if !next_tok.eq_ignore_ascii_case("the") {
+        let is_missing_of_only = next_tok.eq_ignore_ascii_case("the");
+        let is_missing_of_the = !is_missing_of_only
+            && next_tok
+                .trim_matches(|c: char| !c.is_ascii_alphanumeric())
+                .chars()
+                .next()
+                .is_some_and(char::is_uppercase)
+            && next_tok.trim_matches(|c: char| !c.is_ascii_alphanumeric()) != "Act";
+        if !is_missing_of_only && !is_missing_of_the {
             continue;
         }
-        // Check if words after `the` form a capitalized Act/Code citation (`the Act`, `the Social Security Act`, `the Internal Revenue Code`)
+        let scan_start = if is_missing_of_only { i + 3 } else { i + 2 };
         let mut head_idx: Option<usize> = None;
-        let max_look = (i + 9).min(words.len());
-        for (j, raw_w) in words.iter().enumerate().take(max_look).skip(i + 3) {
+        let max_look = (scan_start + 6).min(words.len());
+        for (j, raw_w) in words.iter().enumerate().take(max_look).skip(scan_start) {
             let clean = raw_w.trim_matches(|c: char| !c.is_ascii_alphanumeric());
-            if clean == "Act" || clean == "Code" {
+            if clean == "Act" || (is_missing_of_only && clean == "Code") {
                 head_idx = Some(j);
                 break;
             }
             let is_cap = clean.chars().next().is_some_and(char::is_uppercase);
             let is_conn = matches!(clean, "of" | "and" | "for" | "on" | "in" | "to" | "the");
-            if !(is_cap || (j > i + 3 && is_conn)) {
+            if !(is_cap || (j > scan_start && is_conn)) {
                 break;
             }
         }
         let Some(end_j) = head_idx else {
             continue;
         };
+        if is_missing_of_the && end_j <= i + 2 {
+            continue;
+        }
+        // Avoid false positives when `"Section 502 ... Act"` is an Act/program short title
+        // (e.g., `the “Doug Bereuter Section 502 Single Family Housing Loan Guarantee Act”`).
+        if is_missing_of_the {
+            let starts_quoted = words[i].starts_with(['"', '\u{201c}']);
+            let ends_quoted = words[end_j].contains(['"', '\u{201d}']);
+            let prev_is_title_word = i > 0
+                && !words[i - 1].starts_with('(')
+                && !words[i - 1].ends_with(['.', ';', ':', '!', '?'])
+                && words[i - 1]
+                    .trim_matches(|c: char| !c.is_ascii_alphanumeric())
+                    .chars()
+                    .next()
+                    .is_some_and(char::is_uppercase);
+            if starts_quoted || ends_quoted || prev_is_title_word {
+                continue;
+            }
+        }
         // Avoid false positives when `"the Act"` is the grammatical subject of a clause introduced
         // by a preposition (`"Under section 8 the Act requires..."`).
         let prev_is_prep = i > 0
@@ -1632,6 +2010,17 @@ fn check_drafting_typos(site: &str, text: &str, findings: &mut Vec<LintFinding>)
         }
 
         let phrase = words[i..=end_j].join(" ");
+        let (missing_desc, suggestion) = if is_missing_of_only {
+            (
+                "missing word `of`",
+                format!("change to `{} {num_tok} of {next_tok}`", words[i]),
+            )
+        } else {
+            (
+                "missing words `of the`",
+                format!("change to `{} {num_tok} of the {next_tok}`", words[i]),
+            )
+        };
         push_finding(
             findings,
             LintFinding {
@@ -1641,8 +2030,8 @@ fn check_drafting_typos(site: &str, text: &str, findings: &mut Vec<LintFinding>)
                 basis: LintBasis::MechanicalPattern,
                 site: site.to_string(),
                 target: None,
-                message: format!("missing word `of` in statutory citation: `{phrase}`"),
-                suggestion: Some(format!("change to `{} {num_tok} of {next_tok}`", words[i])),
+                message: format!("{missing_desc} in statutory citation: `{phrase}`"),
+                suggestion: Some(suggestion),
             },
         );
     }
