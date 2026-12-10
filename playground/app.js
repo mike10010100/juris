@@ -103,6 +103,29 @@ function updateModeBadge() {
   }
 }
 
+function resetBadge(badge) {
+  badge.textContent = "—";
+  delete badge.dataset.state;
+}
+
+function resetExecutionOutputs() {
+  resetBadge(el.evalBadge);
+  resetBadge(el.testsBadge);
+  el.outEval.textContent = 'Select a rule and click "Evaluate Rule" (or "Run All") to inspect Kleene evaluation traces.';
+  el.outTests.textContent = "";
+  el.outSimulate.textContent = 'Provide a deontic contract name and timeline events, then click "Simulate Deontic Timeline".';
+}
+
+function applyXmlModePlaceholders() {
+  resetBadge(el.evalBadge);
+  resetBadge(el.testsBadge);
+  el.outAudit.textContent = "XML corpus mode — see Check & Lint and Lean 4.36 certificate tabs.";
+  el.outGraph.textContent = "XML corpus mode — switch to a .law or .law.md file for statute graphs.";
+  el.outEval.textContent = "XML corpus mode — switch to a .law or .law.md file to evaluate rules.";
+  el.outTests.textContent = "XML corpus mode — no in-file Juris tests.";
+  el.outSimulate.textContent = "XML corpus mode — switch to a .law file with deontic clauses.";
+}
+
 function renderCards(cards) {
   el.checkCards.replaceChildren();
   for (const card of cards) {
@@ -125,12 +148,14 @@ function runCheckAndDerived() {
   updateModeBadge();
 
   if (isXmlFile(fname)) {
+    applyXmlModePlaceholders();
     const res = JSON.parse(wasm.lint_xml_source(src, fname));
     if (!res.ok) {
       el.diagSummary.textContent = "XML Error";
       el.diagSummary.dataset.state = "error";
       renderCards([{ kind: "error", title: "XML Parse Error", body: res.error || "Unknown error" }]);
       el.outCheck.textContent = res.error || "";
+      el.outLean.textContent = "";
       return;
     }
     const findings = res.report?.findings || [];
@@ -150,11 +175,6 @@ function runCheckAndDerived() {
     );
     el.outCheck.textContent = res.text || "";
     el.outLean.textContent = res.lean4_certificate || "";
-    el.outAudit.textContent = "XML corpus mode — see Check & Lint and Lean 4.36 certificate tabs.";
-    el.outGraph.textContent = "XML corpus mode — switch to a .law or .law.md file for statute graphs.";
-    el.outEval.textContent = "XML corpus mode — switch to a .law or .law.md file to evaluate rules.";
-    el.outTests.textContent = "XML corpus mode — no in-file Juris tests.";
-    el.outSimulate.textContent = "XML corpus mode — switch to a .law file with deontic clauses.";
     return;
   }
 
@@ -171,6 +191,9 @@ function runCheckAndDerived() {
       }))
     );
     el.outCheck.textContent = JSON.stringify(chk.diagnostics, null, 2);
+    el.outAudit.textContent = "Fix check errors to generate a soundness audit.";
+    el.outGraph.textContent = "Fix check errors to generate a statute graph.";
+    el.outLean.textContent = "Fix check errors to export Lean 4.36.";
     return;
   }
 
@@ -266,6 +289,7 @@ function runSimulate() {
 }
 
 function runAll() {
+  resetExecutionOutputs();
   runCheckAndDerived();
   if (!isXmlFile(el.filename.value)) {
     runTests();

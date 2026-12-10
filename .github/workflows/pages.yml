@@ -2,6 +2,17 @@ name: Playground (GitHub Pages)
 
 on:
   workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - "playground/**"
+      - "crates/juris-wasm/**"
+      - "crates/juris-core/**"
+      - "crates/juris-eval/**"
+      - "crates/juris-lean/**"
+      - "crates/juris-syntax/**"
+      - "Cargo.lock"
+      - ".github/workflows/pages.yml"
 
 permissions:
   contents: read
@@ -28,10 +39,25 @@ jobs:
       - name: Cache Cargo Artifacts
         uses: Swatinem/rust-cache@v2
 
+      - name: Detect wasm-bindgen Version from Cargo.lock
+        id: wasm-bindgen-version
+        shell: bash
+        run: |
+          VERSION="$(python3 -c '
+          import tomllib
+          with open("Cargo.lock", "rb") as f:
+              lock = tomllib.load(f)
+          matches = [p["version"] for p in lock.get("package", []) if p.get("name") == "wasm-bindgen"]
+          assert len(matches) == 1, f"expected 1 wasm-bindgen entry in Cargo.lock, got {matches}"
+          print(matches[0])
+          ')"
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+          echo "Detected wasm-bindgen ${VERSION} from Cargo.lock"
+
       - name: Install wasm-bindgen-cli
         uses: taiki-e/install-action@v2
         with:
-          tool: wasm-bindgen-cli
+          tool: wasm-bindgen-cli@${{ steps.wasm-bindgen-version.outputs.version }}
 
       - name: Build WASM Playground Bundle
         run: ./playground/build.sh
