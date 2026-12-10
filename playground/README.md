@@ -2,6 +2,8 @@
 
 Zero-install, 100% client-side interactive browser playground powered by `crates/juris-wasm`.
 
+**Live deployment:** https://mike10010100.github.io/juris/
+
 ## Features
 
 - Live syntax/type/authority/precedent checking + structural lint (`L001`–`L012`)
