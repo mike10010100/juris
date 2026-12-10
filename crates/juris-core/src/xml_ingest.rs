@@ -213,6 +213,9 @@ pub struct QuotedInsertion {
     pub heading: Option<String>,
     /// Verbatim text inside the inserted subdivision.
     pub text: String,
+    /// Immediate nested child subdivisions (level, designation) declared inside the same `<quoted-block>`.
+    #[serde(default)]
+    pub children: Vec<(SubdivisionKind, String)>,
 }
 
 /// A single indexed statutory provision (section, subsection, paragraph, subparagraph, etc.).
@@ -434,6 +437,11 @@ struct OpenQuotedSub {
     text: String,
     in_enum: bool,
     in_header: bool,
+    nested_subdivs: Vec<SubdivisionKind>,
+    child_enum_kind: Option<SubdivisionKind>,
+    child_enum_buf: String,
+    in_child_enum: bool,
+    children: Vec<(SubdivisionKind, String)>,
 }
 
 fn parse_xml_reader<R: std::io::BufRead>(
@@ -816,6 +824,8 @@ fn parse_xml_reader<R: std::io::BufRead>(
                     if let Some(qs) = active_quoted.as_mut() {
                         if qs.in_enum {
                             qs.num.push_str(&text);
+                        } else if qs.in_child_enum {
+                            qs.child_enum_buf.push_str(&text);
                         } else if qs.in_header {
                             qs.heading.push_str(&text);
                         } else {
@@ -893,6 +903,7 @@ fn parse_xml_reader<R: std::io::BufRead>(
                                 num: cleaned,
                                 heading: non_empty_ws(&qs.heading),
                                 text: normalize_ws(&qs.text),
+                                children: qs.children,
                             });
                         }
                     }
@@ -900,11 +911,49 @@ fn parse_xml_reader<R: std::io::BufRead>(
                     continue;
                 }
                 if quoted_depth > 0 {
+                    let mut flush_quoted = false;
                     if let Some(qs) = active_quoted.as_mut() {
                         if tag == "enum" || tag == "num" {
                             qs.in_enum = false;
+                            if qs.in_child_enum {
+                                qs.in_child_enum = false;
+                                if let Some(ckind) = qs.child_enum_kind.take() {
+                                    let cnum = clean_num(&qs.child_enum_buf);
+                                    if !cnum.is_empty() {
+                                        qs.children.push((ckind, cnum));
+                                    }
+                                }
+                                qs.child_enum_buf.clear();
+                            }
                         } else if tag == "header" || tag == "heading" {
                             qs.in_header = false;
+                        } else if qs
+                            .nested_subdivs
+                            .last()
+                            .is_some_and(|k| k.level_word() == tag)
+                        {
+                            qs.nested_subdivs.pop();
+                            if qs.nested_subdivs.is_empty() {
+                                qs.child_enum_kind = None;
+                                qs.in_child_enum = false;
+                            }
+                        } else if qs.nested_subdivs.is_empty() && tag == qs.kind.level_word() {
+                            flush_quoted = true;
+                        }
+                    }
+                    if flush_quoted
+                        && let Some(qs) = active_quoted.take()
+                        && let Some(top) = stack.last_mut()
+                    {
+                        let cleaned = clean_num(&qs.num);
+                        if !cleaned.is_empty() {
+                            top.node.quoted_insertions.push(QuotedInsertion {
+                                kind: qs.kind,
+                                num: cleaned,
+                                heading: non_empty_ws(&qs.heading),
+                                text: normalize_ws(&qs.text),
+                                children: qs.children,
+                            });
                         }
                     }
                     buf.clear();
@@ -1065,13 +1114,31 @@ fn handle_quoted_start(tag: &str, active_quoted: &mut Option<OpenQuotedSub>) {
             text: String::new(),
             in_enum: false,
             in_header: false,
+            nested_subdivs: Vec::new(),
+            child_enum_kind: None,
+            child_enum_buf: String::new(),
+            in_child_enum: false,
+            children: Vec::new(),
         });
         return;
     }
     if let Some(qs) = active_quoted.as_mut() {
-        if (tag == "enum" || tag == "num") && qs.num.is_empty() {
-            qs.in_enum = true;
-        } else if (tag == "header" || tag == "heading") && qs.heading.is_empty() {
+        if let Some(nested_kind) = SubdivisionKind::from_xml_tag(tag) {
+            if qs.nested_subdivs.is_empty() {
+                qs.child_enum_kind = Some(nested_kind);
+                qs.child_enum_buf.clear();
+            }
+            qs.nested_subdivs.push(nested_kind);
+        } else if tag == "enum" || tag == "num" {
+            if qs.nested_subdivs.is_empty() && qs.num.is_empty() {
+                qs.in_enum = true;
+            } else if qs.nested_subdivs.len() == 1 && qs.child_enum_kind.is_some() {
+                qs.in_child_enum = true;
+            }
+        } else if (tag == "header" || tag == "heading")
+            && qs.nested_subdivs.is_empty()
+            && qs.heading.is_empty()
+        {
             qs.in_header = true;
         }
     }

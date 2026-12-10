@@ -1,0 +1,652 @@
+//! Pure structural patch executor applying a parsed [`BillAmendmentPlan`] to a [`StatutoryCorpus`].
+//!
+//! Operates exclusively on typed [`AmendmentOp`] instructions produced by [`super::amendment_ir`]
+//! with zero English prose parsing inside tree-mutation logic.
+
+use super::amendment_ir::{AmendmentOp, InsertMode, parse_bill_amendments};
+use super::{
+    BaselineKey, LintBasis, LintFinding, LintKind, LintReport, LintSeverity, baseline_finding_keys,
+    lint_corpus, push_finding,
+};
+use crate::xml_ingest::{
+    CrossRefKind, ProvisionNode, ProvisionStatus, StatutoryCorpus, SubdivisionKind,
+};
+use std::collections::{BTreeMap, BTreeSet};
+
+/// Apply a pending Congress.gov Bill XML corpus structurally against a base US Code/eCFR
+/// [`StatutoryCorpus`] and lint both the bill's instructions and the resulting amended corpus.
+///
+/// Catches dangling internal references after strikes (`L001`), duplicate designations (`L004`),
+/// designation gaps (`L005`), wrong subdivision level words (`L006`), orphaned `"matter following"`
+/// edits (`L007`), drafting typos (`L008`), silent external cross-reference redirections (`L010`),
+/// and phase-down/effective-date temporal overlaps (`L011`).
+pub fn lint_bill_against_corpus(base: &StatutoryCorpus, bill: &StatutoryCorpus) -> LintReport {
+    let baseline_keys = baseline_finding_keys(&lint_corpus(base));
+    lint_bill_against_corpus_with_baseline(base, bill, &baseline_keys)
+}
+
+/// Like [`lint_bill_against_corpus`], but accepts precomputed [`BaselineKey`]s for `base` so
+/// batch sweeps over many bills against the same U.S. Code title avoid re-running baseline lint.
+pub fn lint_bill_against_corpus_with_baseline(
+    base: &StatutoryCorpus,
+    bill: &StatutoryCorpus,
+    baseline_keys: &BTreeSet<BaselineKey>,
+) -> LintReport {
+    let plan = parse_bill_amendments(base, bill);
+
+    let mut patched = base.clone();
+    let mut bill_findings = plan.drafting_typos;
+    let mut amendments_applied = 0usize;
+
+    let mut struck_ids: BTreeSet<String> = BTreeSet::new();
+    let mut redesignated_away: BTreeMap<String, String> = BTreeMap::new();
+    let mut rebound_ids: BTreeMap<String, (String, String)> = BTreeMap::new();
+    let mut conforming_updated_sites: BTreeSet<String> = BTreeSet::new();
+
+    for parsed in &plan.ops {
+        let target_id = &parsed.target_id;
+        match &parsed.op {
+            AmendmentOp::ConformingRefRewrite {
+                old_suffix,
+                new_suffix,
+            } => {
+                let parent_sec = crate::xml_ingest::section_prefix(target_id).to_string();
+                conforming_updated_sites.insert(target_id.clone());
+                conforming_updated_sites.insert(parent_sec);
+                if !old_suffix.is_empty() && !new_suffix.is_empty() {
+                    rewrite_cross_ref_suffixes(&mut patched, target_id, old_suffix, new_suffix);
+                }
+            }
+            AmendmentOp::CheckAtEndOfLevel { level, desig } => {
+                amendments_applied += 1;
+                if let Some(tnode) = patched.provisions.get(target_id) {
+                    let has_level = tnode
+                        .child_designations
+                        .iter()
+                        .any(|(k, n, _)| k == level && n == desig);
+                    if !has_level {
+                        push_finding(
+                            &mut bill_findings,
+                            LintFinding {
+                                kind: LintKind::WrongLevelWord,
+                                code: LintKind::WrongLevelWord.code().to_string(),
+                                severity: LintSeverity::Error,
+                                basis: LintBasis::StructuralProof,
+                                site: parsed.site.clone(),
+                                target: Some(target_id.clone()),
+                                message: format!(
+                                    "bill amends `{} ({desig})` of `{target_id}`, which has no `{}` subdivisions ({} total children)",
+                                    level.level_word(),
+                                    level.level_word(),
+                                    tnode.children.len()
+                                ),
+                                suggestion: Some(format!(
+                                    "amend the prose sentence of `{target_id}` directly rather than referencing non-existent `{} ({desig})`",
+                                    level.level_word()
+                                )),
+                            },
+                        );
+                    }
+                }
+            }
+            AmendmentOp::SpanStrike {
+                start_phrase,
+                end_phrase,
+            } => {
+                if let Some(tnode) = patched.provisions.get(target_id).cloned()
+                    && !tnode.children.is_empty()
+                    && tnode.text.contains(start_phrase.as_str())
+                {
+                    let last_leaf_hit = tnode.children.iter().rposition(|cid| {
+                        patched.provisions.get(cid).is_some_and(|cn| {
+                            cn.children.is_empty() && cn.text.contains(end_phrase.as_str())
+                        })
+                    });
+                    if let Some(hit_idx) = last_leaf_hit {
+                        amendments_applied += 1;
+                        let victims: Vec<String> = tnode.children[..=hit_idx].to_vec();
+                        if let Some(mut_node) = patched.provisions.get_mut(target_id) {
+                            mut_node.children.retain(|c| !victims.contains(c));
+                            mut_node
+                                .child_designations
+                                .retain(|(_, _, id)| !victims.contains(id));
+                        }
+                        for v in victims {
+                            remove_subtree(&mut patched, &v, &mut struck_ids);
+                        }
+                    }
+                }
+            }
+            AmendmentOp::StrikeRelativeInternal => {
+                if let Some(mut_node) = patched.provisions.get_mut(target_id) {
+                    amendments_applied += 1;
+                    mut_node
+                        .cross_refs
+                        .retain(|r| r.kind != CrossRefKind::RelativeInternal);
+                }
+            }
+            AmendmentOp::StrikeSubdivisions { level, desigs } => {
+                amendments_applied += 1;
+                for desig in desigs {
+                    let victim_id = format!("{target_id}/{desig}");
+                    if patched.provisions.contains_key(&victim_id) {
+                        let direct_parent = victim_id
+                            .rsplit_once('/')
+                            .map_or(target_id.as_str(), |(p, _)| p);
+                        let leaf_desig = desig.rsplit('/').next().unwrap_or(desig);
+                        if let Some(parent) = patched.provisions.get_mut(direct_parent) {
+                            parent.children.retain(|c| c != &victim_id);
+                            parent.child_designations.retain(|(k, n, id)| {
+                                !(id == &victim_id
+                                    && (desig.contains('/') || (k == level && n == leaf_desig)))
+                            });
+                        }
+                        remove_subtree(&mut patched, &victim_id, &mut struck_ids);
+                    }
+                }
+            }
+            AmendmentOp::Redesignate {
+                from_kind,
+                from_nums,
+                to_kind,
+                to_nums,
+                keep_duplicate_source,
+            } => {
+                amendments_applied += 1;
+                apply_redesignation(
+                    &mut patched,
+                    target_id,
+                    RedesignateParams {
+                        from_kind: *from_kind,
+                        from_nums,
+                        to_kind: *to_kind,
+                        to_nums,
+                        keep_duplicate_source: *keep_duplicate_source,
+                    },
+                    &struck_ids,
+                    &mut redesignated_away,
+                    &mut rebound_ids,
+                );
+            }
+            AmendmentOp::CheckMatterFollowing { level, desig } => {
+                amendments_applied += 1;
+                let has_matter = patched.provisions.get(target_id).is_some_and(|tnode| {
+                    let has_child = tnode
+                        .child_designations
+                        .iter()
+                        .any(|(k, n, _)| k == level && n == desig);
+                    has_child && !tnode.continuation_text.trim().is_empty()
+                });
+                if !has_matter {
+                    push_finding(
+                        &mut bill_findings,
+                        LintFinding {
+                            kind: LintKind::OrphanedMatterReference,
+                            code: LintKind::OrphanedMatterReference.code().to_string(),
+                            severity: LintSeverity::Error,
+                            basis: LintBasis::StructuralProof,
+                            site: parsed.site.clone(),
+                            target: Some(target_id.clone()),
+                            message: format!(
+                                "bill edits `the matter following {} ({desig})` under `{target_id}`, which has no continuation prose after redesignation",
+                                level.level_word()
+                            ),
+                            suggestion: Some(format!(
+                                "target the parent provision holding the continuation prose (e.g., `following paragraph (2)` under `{}`)",
+                                patched
+                                    .provisions
+                                    .get(target_id)
+                                    .and_then(|n| n.parent_id.as_deref())
+                                    .unwrap_or(target_id)
+                            )),
+                        },
+                    );
+                }
+            }
+            AmendmentOp::InsertSubdivisions {
+                mode,
+                insertions,
+                has_unresolved_dependency,
+            } => {
+                let target_is_section = patched
+                    .provisions
+                    .get(target_id)
+                    .is_some_and(|n| n.kind == SubdivisionKind::Section);
+                let is_add_at_end = *mode == InsertMode::AddAtEnd;
+                for ins in insertions {
+                    if ins.kind == SubdivisionKind::Section && target_is_section {
+                        continue;
+                    }
+                    amendments_applied += 1;
+                    let new_id = format!("{target_id}/{}", ins.num);
+                    if is_add_at_end && let Some(tnode) = patched.provisions.get(target_id) {
+                        let existing_active = patched
+                            .provisions
+                            .get(&new_id)
+                            .is_some_and(|n| n.status.is_in_force());
+                        let dup = tnode.child_designations.iter().any(|(k, n, cid)| {
+                            *k == ins.kind
+                                && n == &ins.num
+                                && patched
+                                    .provisions
+                                    .get(cid)
+                                    .is_none_or(|cn| cn.status.is_in_force())
+                        });
+                        if dup || existing_active {
+                            push_finding(
+                                &mut bill_findings,
+                                LintFinding {
+                                    kind: LintKind::DuplicateDesignation,
+                                    code: LintKind::DuplicateDesignation.code().to_string(),
+                                    severity: LintSeverity::Error,
+                                    basis: LintBasis::StructuralProof,
+                                    site: parsed.site.clone(),
+                                    target: Some(new_id.clone()),
+                                    message: format!(
+                                        "bill adds new {} `({})` to `{target_id}`, which already contains `{new_id}`",
+                                        ins.kind.level_word(),
+                                        ins.num
+                                    ),
+                                    suggestion: Some(format!(
+                                        "use the next unused {} designation after existing children of `{target_id}`",
+                                        ins.kind.level_word()
+                                    )),
+                                },
+                            );
+                        }
+
+                        if !*has_unresolved_dependency && let Ok(added_n) = ins.num.parse::<u32>() {
+                            let existing_max = tnode
+                                .child_designations
+                                .iter()
+                                .filter(|(k, _, _)| *k == ins.kind)
+                                .filter_map(|(_, n, _)| n.parse::<u32>().ok())
+                                .max()
+                                .unwrap_or(0);
+                            if added_n > existing_max + 1 {
+                                push_finding(
+                                    &mut bill_findings,
+                                    LintFinding {
+                                        kind: LintKind::DesignationGap,
+                                        code: LintKind::DesignationGap.code().to_string(),
+                                        severity: LintSeverity::Error,
+                                        basis: LintBasis::StructuralProof,
+                                        site: parsed.site.clone(),
+                                        target: Some(new_id.clone()),
+                                        message: format!(
+                                            "bill adds {} `({added_n})` to `{target_id}`, skipping from highest existing {} `({existing_max})`",
+                                            ins.kind.level_word(),
+                                            ins.kind.level_word()
+                                        ),
+                                        suggestion: Some(format!(
+                                            "insert inline wording or designate as `({})` matching `{target_id}`'s actual structure",
+                                            existing_max + 1
+                                        )),
+                                    },
+                                );
+                            }
+                        }
+                    }
+
+                    if matches!(mode, InsertMode::Positional | InsertMode::Inline)
+                        && let Some(moved_to) = redesignated_away.get(&new_id)
+                    {
+                        rebound_ids.entry(new_id.clone()).or_insert_with(|| {
+                            (
+                                format!("redesignated to `{moved_to}`"),
+                                format!("newly inserted {} `({})`", ins.kind.level_word(), ins.num),
+                            )
+                        });
+                    }
+
+                    if is_add_at_end || !patched.provisions.contains_key(&new_id) {
+                        let mut child_ids = Vec::new();
+                        let mut child_desigs = Vec::new();
+                        let mut child_nodes = Vec::new();
+                        for (ckind, cnum) in &ins.children {
+                            let cid = format!("{new_id}/{cnum}");
+                            child_ids.push(cid.clone());
+                            child_desigs.push((*ckind, cnum.clone(), cid.clone()));
+                            child_nodes.push((
+                                cid.clone(),
+                                ProvisionNode {
+                                    id: cid,
+                                    parent_id: Some(new_id.clone()),
+                                    kind: *ckind,
+                                    num: cnum.clone(),
+                                    heading: None,
+                                    status: ProvisionStatus::InForce,
+                                    text: String::new(),
+                                    continuation_text: String::new(),
+                                    children: Vec::new(),
+                                    child_designations: Vec::new(),
+                                    cross_refs: Vec::new(),
+                                    quoted_insertions: Vec::new(),
+                                    source_file: parsed.source_file.clone(),
+                                },
+                            ));
+                        }
+                        let new_node = ProvisionNode {
+                            id: new_id.clone(),
+                            parent_id: Some(target_id.clone()),
+                            kind: ins.kind,
+                            num: ins.num.clone(),
+                            heading: ins.heading.clone(),
+                            status: ProvisionStatus::InForce,
+                            text: ins.text.clone(),
+                            continuation_text: String::new(),
+                            children: child_ids,
+                            child_designations: child_desigs,
+                            cross_refs: Vec::new(),
+                            quoted_insertions: Vec::new(),
+                            source_file: parsed.source_file.clone(),
+                        };
+                        if let Some(tnode) = patched.provisions.get_mut(target_id) {
+                            if !tnode.children.contains(&new_id) {
+                                tnode.children.push(new_id.clone());
+                            }
+                            if is_add_at_end
+                                || !tnode
+                                    .child_designations
+                                    .iter()
+                                    .any(|(k, n, _)| *k == ins.kind && n == &ins.num)
+                            {
+                                tnode.child_designations.push((
+                                    ins.kind,
+                                    ins.num.clone(),
+                                    new_id.clone(),
+                                ));
+                            }
+                        }
+                        patched.provisions.entry(new_id).or_insert(new_node);
+                        for (cid, cnode) in child_nodes {
+                            patched.provisions.entry(cid).or_insert(cnode);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Check for silent external cross-reference redirection on rebound IDs (`L010`)
+    for node in patched.provisions.values() {
+        if !node.status.is_in_force() {
+            continue;
+        }
+        let node_sec = crate::xml_ingest::section_prefix(&node.id);
+        for xref in &node.cross_refs {
+            if xref.kind == CrossRefKind::ExplicitHref
+                && let Some((old_desc, moved_from)) = rebound_ids.get(&xref.target_id)
+            {
+                let updated = conforming_updated_sites.contains(&node.id)
+                    || conforming_updated_sites.contains(node_sec);
+                let message = if old_desc.starts_with("redesignated to ") {
+                    format!(
+                        "un-updated citation `{}` in `{}` is silently redirected: `{}` was {old_desc} and replaced by {moved_from}",
+                        xref.display_text, node.id, xref.target_id
+                    )
+                } else {
+                    format!(
+                        "un-updated citation `{}` in `{}` is silently redirected: `{}` ({old_desc}) was struck and reassigned from `{moved_from}`",
+                        xref.display_text, node.id, xref.target_id
+                    )
+                };
+                if !updated {
+                    push_finding(
+                        &mut bill_findings,
+                        LintFinding {
+                            kind: LintKind::SilentCrossReferenceRedirect,
+                            code: LintKind::SilentCrossReferenceRedirect.code().to_string(),
+                            severity: LintSeverity::Error,
+                            basis: LintBasis::StructuralProof,
+                            site: node.id.clone(),
+                            target: Some(xref.target_id.clone()),
+                            message,
+                            suggestion: Some(format!(
+                                "add a conforming amendment updating `{}` (e.g., citing `{}` at its new designation)",
+                                node.id, xref.display_text
+                            )),
+                        },
+                    );
+                }
+            }
+        }
+    }
+
+    // Check for temporal phase-down vs effective-date overlap conflicts (`L011`)
+    for (pd_site, pd_year, pd_desc) in &plan.phasedown_years {
+        for (eff_site, eff_year, apply_year) in &plan.repeal_apply_years {
+            if *pd_year >= *apply_year && *apply_year < *eff_year {
+                push_finding(
+                    &mut bill_findings,
+                    LintFinding {
+                        kind: LintKind::TemporalOverlapConflict,
+                        code: LintKind::TemporalOverlapConflict.code().to_string(),
+                        severity: LintSeverity::Error,
+                        basis: LintBasis::MechanicalPattern,
+                        site: format!("{pd_site} & {eff_site}"),
+                        target: Some(format!("calendar year {pd_year}")),
+                        message: format!(
+                            "calendar year {pd_year} applications are governed by both transitional phase-down (`{pd_desc}` at `{pd_site}`) and retroactive repeal (`effective {eff_year}`, applying from `{apply_year}` at `{eff_site}`)"
+                        ),
+                        suggestion: Some(format!(
+                            "align `{eff_site}` to apply on or after January 1, {eff_year} (or end phase-down before {apply_year}); verify formally with `juris verify`"
+                        )),
+                    },
+                );
+            }
+        }
+    }
+
+    // Run full structural corpus lint over the patched post-bill corpus and baseline-diff!
+    let post_report = lint_corpus(&patched);
+    let mut combined = bill_findings;
+    for f in post_report.findings {
+        if baseline_keys.contains(&(f.kind, f.site.clone(), f.target.clone())) {
+            continue;
+        }
+        let already_covered = f.target.is_some()
+            && combined
+                .iter()
+                .any(|e| e.kind == f.kind && e.target == f.target);
+        if !already_covered {
+            push_finding(&mut combined, f);
+        }
+    }
+
+    LintReport {
+        title: format!("{} applied to {}", bill.title, base.title),
+        provisions_checked: post_report.provisions_checked + bill.provisions.len(),
+        references_checked: post_report.references_checked,
+        external_refs_skipped: post_report.external_refs_skipped,
+        amendments_applied,
+        findings: combined,
+    }
+}
+
+#[derive(Clone, Copy)]
+struct RedesignateParams<'a> {
+    from_kind: SubdivisionKind,
+    from_nums: &'a [String],
+    to_kind: SubdivisionKind,
+    to_nums: &'a [String],
+    keep_duplicate_source: bool,
+}
+
+fn apply_redesignation(
+    corpus: &mut StatutoryCorpus,
+    target_id: &str,
+    op: RedesignateParams<'_>,
+    struck_ids: &BTreeSet<String>,
+    redesignated_away: &mut BTreeMap<String, String>,
+    rebound_ids: &mut BTreeMap<String, (String, String)>,
+) {
+    let source_parent_id = if corpus.provisions.get(target_id).is_some_and(|n| {
+        op.from_nums
+            .iter()
+            .all(|f| n.child_designations.iter().any(|(_, cn, _)| cn == f))
+    }) {
+        target_id.to_string()
+    } else if let Some(child_container) = corpus.provisions.get(target_id).and_then(|n| {
+        n.children
+            .iter()
+            .find(|cid| {
+                corpus.provisions.get(cid.as_str()).is_some_and(|cn| {
+                    op.from_nums
+                        .iter()
+                        .all(|f| cn.child_designations.iter().any(|(_, dn, _)| dn == f))
+                })
+            })
+            .cloned()
+    }) {
+        child_container
+    } else {
+        return;
+    };
+
+    let wrapper_continuation = if source_parent_id == target_id {
+        String::new()
+    } else {
+        corpus
+            .provisions
+            .get(&source_parent_id)
+            .map_or_default(|n| n.continuation_text.clone())
+    };
+
+    let mut moved: Vec<(String, String, ProvisionNode)> = Vec::new();
+    for (old_num, new_num) in op.from_nums.iter().zip(op.to_nums.iter()) {
+        let old_id = format!("{source_parent_id}/{old_num}");
+        let taken = if op.keep_duplicate_source {
+            corpus.provisions.get(&old_id).cloned()
+        } else {
+            corpus.provisions.remove(&old_id)
+        };
+        if let Some(mut node) = taken {
+            let new_id = format!("{target_id}/{new_num}");
+            let old_children = node.children.clone();
+            node.id.clone_from(&new_id);
+            node.parent_id = Some(target_id.to_string());
+            node.kind = op.to_kind;
+            node.num.clone_from(new_num);
+
+            let old_prefix = format!("{old_id}/");
+            for xref in &mut node.cross_refs {
+                if xref.kind == CrossRefKind::RelativeInternal
+                    && let Some(suffix) = xref.target_id.strip_prefix(&old_prefix)
+                {
+                    xref.target_id = format!("{new_id}/{suffix}");
+                }
+            }
+
+            let mut new_children = Vec::new();
+            let mut new_child_desigs = Vec::new();
+            for ocid in old_children {
+                let child_taken = if op.keep_duplicate_source {
+                    corpus.provisions.get(&ocid).cloned()
+                } else {
+                    corpus.provisions.remove(&ocid)
+                };
+                if let Some(mut cnode) = child_taken {
+                    let cnum = cnode.num.clone();
+                    let ckind = cnode.kind;
+                    let ncid = format!("{new_id}/{cnum}");
+                    cnode.id.clone_from(&ncid);
+                    cnode.parent_id = Some(new_id.clone());
+                    for xref in &mut cnode.cross_refs {
+                        if xref.kind == CrossRefKind::RelativeInternal
+                            && let Some(suffix) = xref.target_id.strip_prefix(&old_prefix)
+                        {
+                            xref.target_id = format!("{new_id}/{suffix}");
+                        }
+                    }
+                    new_children.push(ncid.clone());
+                    new_child_desigs.push((ckind, cnum, ncid.clone()));
+                    corpus.provisions.insert(ncid, cnode);
+                }
+            }
+            node.children = new_children;
+            node.child_designations = new_child_desigs;
+
+            if !op.keep_duplicate_source && old_id != new_id {
+                redesignated_away.insert(old_id.clone(), new_id.clone());
+            }
+            if struck_ids.contains(&new_id) {
+                rebound_ids.insert(
+                    new_id.clone(),
+                    (
+                        format!("previously struck {}", op.to_kind.level_word()),
+                        old_id.clone(),
+                    ),
+                );
+            }
+            moved.push((old_id, new_id, node));
+        }
+    }
+
+    if source_parent_id != target_id {
+        corpus.provisions.remove(&source_parent_id);
+        if let Some(t) = corpus.provisions.get_mut(target_id) {
+            t.children.retain(|c| c != &source_parent_id);
+            t.child_designations
+                .retain(|(_, _, id)| id != &source_parent_id);
+            if !wrapper_continuation.is_empty() && t.continuation_text.is_empty() {
+                t.continuation_text = wrapper_continuation;
+            }
+        }
+    } else if !op.keep_duplicate_source
+        && let Some(t) = corpus.provisions.get_mut(target_id)
+    {
+        for (old_id, _, _) in &moved {
+            t.children.retain(|c| c != old_id);
+            t.child_designations.retain(|(_, _, id)| id != old_id);
+        }
+    }
+
+    for (_, new_id, node) in moved {
+        let kind = node.kind;
+        let num = node.num.clone();
+        let replacing_vacated = corpus
+            .provisions
+            .get(&new_id)
+            .is_some_and(|existing| !existing.status.is_in_force());
+        if let Some(t) = corpus.provisions.get_mut(target_id) {
+            if replacing_vacated {
+                t.children.retain(|c| c != &new_id);
+                t.child_designations.retain(|(_, _, id)| id != &new_id);
+            }
+            t.children.push(new_id.clone());
+            t.child_designations.push((kind, num, new_id.clone()));
+        }
+        corpus.provisions.insert(new_id, node);
+    }
+
+    let _ = op.from_kind;
+}
+
+fn rewrite_cross_ref_suffixes(
+    corpus: &mut StatutoryCorpus,
+    target_id: &str,
+    old_suffix: &str,
+    new_suffix: &str,
+) {
+    let prefix_slash = format!("{target_id}/");
+    for (id, node) in &mut corpus.provisions {
+        if id == target_id || id.starts_with(&prefix_slash) {
+            for xref in &mut node.cross_refs {
+                if let Some(stem) = xref.target_id.strip_suffix(old_suffix) {
+                    xref.target_id = format!("{stem}{new_suffix}");
+                }
+            }
+        }
+    }
+}
+
+fn remove_subtree(corpus: &mut StatutoryCorpus, root_id: &str, struck_ids: &mut BTreeSet<String>) {
+    let mut stack = vec![root_id.to_string()];
+    while let Some(id) = stack.pop() {
+        struck_ids.insert(id.clone());
+        if let Some(node) = corpus.provisions.remove(&id) {
+            stack.extend(node.children);
+        }
+    }
+}

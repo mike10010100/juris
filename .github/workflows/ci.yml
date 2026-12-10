@@ -5,6 +5,9 @@ on:
     branches: [ "main" ]
   pull_request:
     branches: [ "main" ]
+  schedule:
+    - cron: "0 6 * * 0"
+  workflow_dispatch:
 
 env:
   CARGO_TERM_COLOR: always
@@ -138,17 +141,64 @@ jobs:
       - name: Generate Code Coverage (cargo-llvm-cov)
         run: cargo llvm-cov --all-features --workspace --lcov --output-path lcov.info
 
+  detect-mutation-scope:
+    name: Detect Mutation Testing Scope
+    runs-on: ubuntu-latest
+    outputs:
+      should_run: ${{ steps.scope.outputs.should_run }}
+      files: ${{ steps.scope.outputs.files }}
+    steps:
+      - name: Checkout Source Code
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Determine Affected Mutation Targets
+        id: scope
+        shell: bash
+        run: |
+          ALL='["crates/juris-core/src/date.rs","crates/juris-core/src/decimal.rs","crates/juris-core/src/bitemporal.rs","crates/juris-core/src/precedent.rs"]'
+          if [[ "${{ github.event_name }}" == "schedule" || "${{ github.event_name }}" == "workflow_dispatch" ]]; then
+            echo "should_run=true" >> "$GITHUB_OUTPUT"
+            echo "files=$ALL" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if [[ "${{ github.event_name }}" == "pull_request" ]]; then
+            BASE="${{ github.event.pull_request.base.sha }}"
+            HEAD="${{ github.event.pull_request.head.sha }}"
+          else
+            BASE="${{ github.event.before }}"
+            HEAD="${{ github.sha }}"
+          fi
+          CHANGED=$(git diff --name-only "$BASE" "$HEAD" 2>/dev/null || true)
+          MATCHED=()
+          for target in \
+            crates/juris-core/src/date.rs \
+            crates/juris-core/src/decimal.rs \
+            crates/juris-core/src/bitemporal.rs \
+            crates/juris-core/src/precedent.rs; do
+            if grep -Fxq "$target" <<< "$CHANGED"; then
+              MATCHED+=("\"$target\"")
+            fi
+          done
+          if [[ ${#MATCHED[@]} -eq 0 ]]; then
+            echo "should_run=false" >> "$GITHUB_OUTPUT"
+            echo "files=[]" >> "$GITHUB_OUTPUT"
+          else
+            IFS=,
+            echo "should_run=true" >> "$GITHUB_OUTPUT"
+            echo "files=[${MATCHED[*]}]" >> "$GITHUB_OUTPUT"
+          fi
+
   mutation-testing:
     name: Mutation Testing (${{ matrix.file }})
+    needs: [detect-mutation-scope]
+    if: needs.detect-mutation-scope.outputs.should_run == 'true'
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
       matrix:
-        file:
-          - crates/juris-core/src/date.rs
-          - crates/juris-core/src/decimal.rs
-          - crates/juris-core/src/bitemporal.rs
-          - crates/juris-core/src/precedent.rs
+        file: ${{ fromJson(needs.detect-mutation-scope.outputs.files) }}
 
     steps:
       - name: Checkout Source Code

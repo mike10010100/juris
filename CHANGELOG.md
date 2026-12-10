@@ -4,6 +4,16 @@ All notable changes to `juris` are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and `juris` adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html) starting at `1.0.0`.
 
+## [Unreleased]
+
+### Changed
+- **Modular `juris-core::lint` Architecture & Typed `AmendmentOp` IR (`crates/juris-core/src/lint/`)**: split monolithic `lint.rs` (2,748 LOC) into four focused modules (`mod.rs`, `corpus.rs`, `amendment_ir.rs`, `patch_engine.rs`). Bill prose is now parsed into a typed `BillAmendmentPlan` of `AmendmentOp` instructions before any tree mutation, with stable Kahn topological scheduling for intra-bill `"as amended by section X"` dependencies (e.g., executing `H.R. 6955 § 604` ahead of `§ 601`).
+- **`L002` `Transferred` Warning Severity**: citations to editorially relocated `Transferred` U.S. Code sections now report `LintSeverity::Warning` (separating 126 live recodification references across the 58-file U.S. Code from 455 `Repealed`/`Reserved`/`Omitted` `Error`s), with new `LintReport::error_count()`/`warning_count()` and `BatchLintReport::total_errors()`/`total_warnings()` helpers.
+- **Scoped CI Mutation Testing (`.github/workflows/ci.yml`)**: gated `cargo mutants` to weekly schedule, `workflow_dispatch`, or PR/push diffs modifying `crates/juris-core/src/{date,decimal,bitemporal,precedent}.rs`, cutting per-PR Actions usage by ~80%.
+
+### Fixed
+- **Multi-Sibling & Nested `<quoted-block>` Capture (`crates/juris-core/src/xml_ingest.rs`)**: captures all sibling subdivisions inside a single `<quoted-block>` (e.g., paragraphs `(14)` and `(15)` in `H.R. 6955 § 604(c)`) along with their immediate nested child designations, and inherits the LHS subdivision level word when redesignations omit it on the RHS (`as (9) through (18)`).
+
 ## [1.2.0] - 2026-12-09
 
 ### Added
