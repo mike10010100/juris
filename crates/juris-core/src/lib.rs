@@ -71,10 +71,11 @@ pub use decimal::ExactDecimal;
 pub use graph::StatuteGraph;
 pub use ir::{CheckedHolding, CheckedProgram, PrecedentStatus};
 pub use lint::{
-    BaselineKey, BatchLintEntry, BatchLintReport, LintBasis, LintFinding, LintKind, LintReport,
-    LintSeverity, baseline_finding_keys, canonical_usc_title_key, discover_usc_title_files,
+    AmendmentOp, BaselineKey, BatchLintEntry, BatchLintReport, BillAmendmentPlan, InsertMode,
+    LintBasis, LintFinding, LintKind, LintReport, LintSeverity, ParsedBillOp,
+    baseline_finding_keys, canonical_usc_title_key, discover_usc_title_files,
     lint_bill_against_corpus, lint_bill_against_corpus_with_baseline, lint_checked_program,
-    lint_corpus, referenced_usc_titles,
+    lint_corpus, parse_bill_amendments, referenced_usc_titles,
 };
 pub use loader::{LoadError, LoadedWorkspace, load_and_check_path};
 pub use manifest::{JurisManifest, ManifestError, PackageSummary, discover_manifest};
@@ -1277,6 +1278,96 @@ pure rule second_broken(y: Bool) -> { y }
         assert_eq!(
             rep.findings[0].target.as_deref(),
             Some("/us/usc/t22/s3902/3")
+        );
+    }
+
+    #[test]
+    fn schedules_intrabill_dependencies_via_typed_ir_and_separates_transferred_warnings() {
+        // 1. Transferred citations emit L002 Warning while Repealed/Reserved emit L002 Error
+        let usc_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<uscDoc xmlns="http://xml.house.gov/schemas/uslm/1.0">
+  <main>
+    <title identifier="/us/usc/t12">
+      <section identifier="/us/usc/t12/s1467a">
+        <num value="1467a">§ 1467a.</num><heading>Holding Companies</heading>
+        <subsection identifier="/us/usc/t12/s1467a/e">
+          <num value="e">(e)</num>
+          <paragraph identifier="/us/usc/t12/s1467a/e/1"><num value="1">(1)</num><content>See <ref href="/us/usc/t12/s450">section 450</ref> and <ref href="/us/usc/t12/s999">section 999</ref>.</content></paragraph>
+          <paragraph identifier="/us/usc/t12/s1467a/e/2"><num value="2">(2)</num><content>Two.</content></paragraph>
+        </subsection>
+      </section>
+      <section identifier="/us/usc/t12/s450" status="transferred">
+        <num value="450">§ 450.</num><heading>Transferred</heading>
+      </section>
+      <section identifier="/us/usc/t12/s999" status="repealed">
+        <num value="999">§ 999.</num><heading>Repealed.</heading>
+      </section>
+    </title>
+  </main>
+</uscDoc>"#;
+        let base = parse_xml_str(usc_xml, "usc12.xml", &[]).unwrap();
+        let base_rep = lint_corpus(&base);
+        assert_eq!(base_rep.findings.len(), 2);
+        assert_eq!(base_rep.error_count(), 1);
+        assert_eq!(base_rep.warning_count(), 1);
+        assert!(base_rep.findings.iter().any(|f| {
+            f.kind == LintKind::RepealedOrReservedReference
+                && f.target.as_deref() == Some("/us/usc/t12/s450")
+                && f.severity == LintSeverity::Warning
+        }));
+        assert!(base_rep.findings.iter().any(|f| {
+            f.kind == LintKind::RepealedOrReservedReference
+                && f.target.as_deref() == Some("/us/usc/t12/s999")
+                && f.severity == LintSeverity::Error
+        }));
+
+        // 2. Intra-bill dependency: § 601 depends on § 604 (`"as amended by section 604(b)"`).
+        //    `parse_bill_amendments` must schedule § 604 BEFORE § 601 so § 604 adds (3) first
+        //    and § 601's addition of (4) passes cleanly with 0 false L005 gaps!
+        let bill_ok_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<bill>
+  <form><legis-num>H. R. 6955</legis-num></form>
+  <legis-body>
+    <section id="S601"><enum>601.</enum><header>Depends on 604</header>
+      <text>Section 10(e) (<external-xref legal-doc="usc" parsable-cite="usc/12/1467a">12 U.S.C. 1467a(e)</external-xref>), as amended by section 604(b), is further amended by adding at the end the following:</text>
+      <quoted-block><paragraph><enum>(4)</enum><text>Fourth paragraph.</text></paragraph></quoted-block>
+    </section>
+    <section id="S604"><enum>604.</enum><header>Executed first</header>
+      <subsection id="S604b"><enum>(b)</enum><text>Section 10(e) (<external-xref legal-doc="usc" parsable-cite="usc/12/1467a">12 U.S.C. 1467a(e)</external-xref>) is amended by adding at the end the following:</text>
+        <quoted-block><paragraph><enum>(3)</enum><text>Third paragraph.</text></paragraph></quoted-block>
+      </subsection>
+    </section>
+  </legis-body>
+</bill>"#;
+        let bill_ok = parse_xml_str(bill_ok_xml, "hr6955_ok.xml", &[]).unwrap();
+        let plan = parse_bill_amendments(&base, &bill_ok);
+        assert_eq!(plan.ops.len(), 2);
+        assert_eq!(plan.ops[0].bill_section, "604");
+        assert_eq!(plan.ops[1].bill_section, "601");
+        assert!(matches!(
+            plan.ops[1].op,
+            AmendmentOp::InsertSubdivisions {
+                mode: InsertMode::AddAtEnd,
+                has_unresolved_dependency: false,
+                ..
+            }
+        ));
+        let ok_rep = lint_bill_against_corpus(&base, &bill_ok);
+        assert!(
+            ok_rep.is_clean(),
+            "ordered § 604 -> § 601 should pass cleanly, got: {:?}",
+            ok_rep.findings
+        );
+
+        // 3. If § 601 instead skips to (5) even after § 604 added (3), true execution order CATCHES the real L005 gap!
+        let bill_gap_xml = bill_ok_xml.replace("<enum>(4)</enum>", "<enum>(5)</enum>");
+        let bill_gap = parse_xml_str(&bill_gap_xml, "hr6955_gap.xml", &[]).unwrap();
+        let gap_rep = lint_bill_against_corpus(&base, &bill_gap);
+        assert_eq!(gap_rep.findings.len(), 1, "got: {:?}", gap_rep.findings);
+        assert_eq!(gap_rep.findings[0].kind, LintKind::DesignationGap);
+        assert_eq!(
+            gap_rep.findings[0].target.as_deref(),
+            Some("/us/usc/t12/s1467a/e/5")
         );
     }
 }
