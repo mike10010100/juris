@@ -6,9 +6,12 @@
 //! - **TypeScript**: exact 6-decimal fixed-point `bigint` (`SCALE = 1_000_000n`)
 //! - **Rust**: `#![forbid(unsafe_code)]` exact 6-decimal `JurisDec(i128)` (`SCALE = 1_000_000`)
 
+mod package;
 mod python;
 mod rust_gen;
 mod typescript;
+
+pub use package::{CodegenTestCase, PackageFile, compile_package};
 
 use crate::decimal::ExactDecimal;
 use crate::ir::{CheckedProgram, CheckedRule};

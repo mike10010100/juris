@@ -463,3 +463,80 @@ pre[role="region"] {
   font-family: var(--mono);
   font-size: 0.78rem;
 }
+
+.intake-form {
+  display: grid;
+  gap: 0.75rem;
+}
+
+.intake-fields {
+  display: grid;
+  gap: 0.85rem;
+}
+
+.intake-field {
+  display: flex;
+  flex-direction: column;
+  gap: 0.25rem;
+}
+
+.intake-field label {
+  font-size: 0.86rem;
+  font-weight: 600;
+}
+
+.intake-field input,
+.intake-field select {
+  font: inherit;
+  font-size: max(0.95rem, 1em);
+  padding: 0.55rem 0.7rem;
+  min-block-size: 44px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--surface);
+  color: var(--text);
+}
+
+.intake-field input:focus-visible,
+.intake-field select:focus-visible,
+.intake-radio-item input:focus-visible {
+  outline: 3px solid var(--accent, #2563eb);
+  outline-offset: 2px;
+}
+
+.intake-hint {
+  font-size: 0.76rem;
+  color: var(--text-muted);
+  font-family: var(--mono);
+}
+
+.intake-fieldset {
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 0.65rem 0.85rem;
+  margin: 0;
+}
+
+.intake-fieldset legend {
+  font-size: 0.86rem;
+  font-weight: 600;
+  padding-inline: 0.25rem;
+}
+
+.intake-radio-group {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.75rem;
+  margin-block-start: 0.35rem;
+}
+
+.intake-radio-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.4rem;
+  min-block-size: 36px;
+}
+
+.intake-radio-item input {
+  accent-color: var(--accent, #2563eb);
+}

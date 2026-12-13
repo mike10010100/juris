@@ -47,6 +47,8 @@
 pub mod deontic;
 /// Kleene 3-valued rule interpreter, bitemporal resolver, fixpoints, and test runner.
 pub mod eval;
+/// Kleene 3-valued minimal-fact adaptive intake solver (`next_questions`).
+pub mod intake;
 /// Pluggable judicial/agency Oracle map and statutory return-bound validator.
 pub mod oracle;
 /// Auditable legal justification and statutory citation proof trace.
@@ -61,6 +63,7 @@ pub use deontic::{
 pub use eval::{
     EvalError, EvalOptions, EvalOutput, TestReport, eval_rule, eval_rule_from_json, run_tests,
 };
+pub use intake::{IntakeQuestion, IntakeResult, IntakeStatus, next_questions, rule_input_schema};
 pub use oracle::{OracleMap, OracleRuling};
 pub use trace::{ProofTrace, TraceEntry, TraceKind};
 pub use value::{AdjudicationRequest, EvalVal, Value};

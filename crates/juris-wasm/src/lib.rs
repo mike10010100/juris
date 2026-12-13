@@ -55,8 +55,8 @@ use juris_core::{
     sync_program_with_corpus,
 };
 use juris_eval::{
-    DeonticSimulationResult, EvalOptions, EvalOutput, TestReport, TimelineEvent, Value,
-    eval_rule_from_json, run_tests, simulate_deontic,
+    DeonticSimulationResult, EvalOptions, EvalOutput, IntakeResult, TestReport, TimelineEvent,
+    Value, eval_rule_from_json, next_questions, run_tests, simulate_deontic,
 };
 use juris_lean::export_lean4;
 use juris_syntax::parse_source_recovering;
@@ -414,6 +414,93 @@ pub fn audit_source(source: &str, filename: &str) -> String {
             report: None,
             text: None,
             error: Some(err),
+        }),
+    }
+}
+
+#[derive(Debug, Serialize)]
+struct IntakeResponse {
+    ok: bool,
+    intake: Option<IntakeResult>,
+    error: Option<String>,
+}
+
+/// Run one Kleene 3-valued minimal-fact adaptive intake step (`next_questions`) in the browser.
+#[wasm_bindgen]
+pub fn intake_source(
+    source: &str,
+    filename: &str,
+    rule_name: &str,
+    partial_inputs_json: &str,
+    as_of: &str,
+    court: &str,
+) -> String {
+    let checked = match check_single_source(source, filename) {
+        Ok(c) => c,
+        Err(err) => {
+            return to_json(&IntakeResponse {
+                ok: false,
+                intake: None,
+                error: Some(err),
+            });
+        }
+    };
+    let parsed_inputs: serde_json::Map<String, serde_json::Value> =
+        if partial_inputs_json.trim().is_empty() {
+            serde_json::Map::new()
+        } else {
+            match serde_json::from_str::<serde_json::Value>(partial_inputs_json) {
+                Ok(serde_json::Value::Object(m)) => m,
+                Ok(_) => {
+                    return to_json(&IntakeResponse {
+                        ok: false,
+                        intake: None,
+                        error: Some("partial inputs must be a JSON object".to_string()),
+                    });
+                }
+                Err(err) => {
+                    return to_json(&IntakeResponse {
+                        ok: false,
+                        intake: None,
+                        error: Some(format!("invalid inputs JSON: {err}")),
+                    });
+                }
+            }
+        };
+    let date = if as_of.trim().is_empty() {
+        default_today()
+    } else {
+        match parse_iso_date(as_of.trim()) {
+            Ok(d) => d,
+            Err(err) => {
+                return to_json(&IntakeResponse {
+                    ok: false,
+                    intake: None,
+                    error: Some(err),
+                });
+            }
+        }
+    };
+    let opts = EvalOptions {
+        event_date: date,
+        as_of: date,
+        court: if court.trim().is_empty() {
+            None
+        } else {
+            Some(court.trim().to_string())
+        },
+        ..Default::default()
+    };
+    match next_questions(&checked, rule_name.trim(), &parsed_inputs, opts) {
+        Ok(intake) => to_json(&IntakeResponse {
+            ok: true,
+            intake: Some(intake),
+            error: None,
+        }),
+        Err(err) => to_json(&IntakeResponse {
+            ok: false,
+            intake: None,
+            error: Some(err.to_string()),
         }),
     }
 }
@@ -1304,6 +1391,115 @@ pure rule credit(income: Money<USD>, qualified: Bool) -> Money<USD> {
                 .any(|f| f["code"] == "L001"),
             "expected L001 from .docx bytes, got: {docx_res}"
         );
+    }
+
+    #[test]
+    fn wasm_api_supports_intake_cascade_and_sync() {
+        let intake_src = r#"
+authority Statute(Federal);
+domain Benefits;
+
+struct Applicant {
+    eligible: Bool,
+    income: Money<USD>,
+}
+
+pure rule qualify(a: Applicant) -> Money<USD> {
+    if !a.eligible {
+        $0.00
+    } else if a.income <= $40_000.00 {
+        $1_200.00
+    } else {
+        $0.00
+    }
+}
+"#;
+        // Empty facts -> asks a.eligible first
+        let s1: serde_json::Value = serde_json::from_str(&intake_source(
+            intake_src,
+            "benefits.law",
+            "qualify",
+            "{}",
+            "2026-01-01",
+            "",
+        ))
+        .unwrap();
+        assert_eq!(s1["ok"], true, "{s1}");
+        assert_eq!(s1["intake"]["status"], "NeedsInput");
+        assert_eq!(s1["intake"]["next_questions"][0]["field"], "a.eligible");
+
+        // Providing eligible = false short-circuits without ever asking a.income
+        let s2: serde_json::Value = serde_json::from_str(&intake_source(
+            intake_src,
+            "benefits.law",
+            "qualify",
+            r#"{"a":{"eligible":false}}"#,
+            "2026-01-01",
+            "",
+        ))
+        .unwrap();
+        assert_eq!(s2["ok"], true, "{s2}");
+        assert_eq!(s2["intake"]["status"], "Resolved");
+        assert_eq!(s2["intake"]["outcome"], "$0.00");
+        assert_eq!(s2["intake"]["skipped_questions_count"], 1);
+
+        // Delegation cascade
+        let cascade_src = r#"
+authority Statute(Federal);
+party Agency, Regulated;
+
+deontic statute_grant(agency: Party, regulated: Party) {
+    power rulemaking:
+        bearer agency
+        beneficiary regulated
+        delegates RegulateEmissions
+}
+
+authority Regulation(Federal: EPA);
+pure rule agency_reg(tons: Int) -> Money<USD>
+  delegated_by statute_grant::rulemaking
+{
+    if tons > 100 { $500.00 } else { $0.00 }
+}
+"#;
+        let cas: serde_json::Value = serde_json::from_str(&cascade_source(
+            cascade_src,
+            "delegation.law",
+            r#"["statute_grant::rulemaking"]"#,
+        ))
+        .unwrap();
+        assert_eq!(cas["ok"], true, "{cas}");
+        assert_eq!(cas["report"]["total_invalidated"], 1);
+        assert!(
+            cas["report"]["impacts"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|a| a["name"] == "agency_reg"),
+            "expected agency_reg affected, got: {cas}"
+        );
+
+        // Clause-bound sync
+        let sync_src = r#"
+authority Statute(Federal);
+
+#[usc("/us/usc/t26/s32/i")]
+pure rule inv_limit(inv: Money<USD>) -> Bool {
+    inv <= $11_600.00
+}
+"#;
+        let xml = r#"<uscDoc xmlns="http://xml.house.gov/schemas/uslm/1.0"><main>
+          <section identifier="/us/usc/t26/s32"><num value="32">§ 32.</num>
+            <subsection identifier="/us/usc/t26/s32/i"><num value="i">(i)</num>
+              <content>Denial of credit for individuals having excessive investment income.</content>
+            </subsection>
+          </section>
+        </main></uscDoc>"#;
+        let syn: serde_json::Value =
+            serde_json::from_str(&sync_source(sync_src, "eitc.law", xml, "usc26.xml")).unwrap();
+        assert_eq!(syn["ok"], true, "{syn}");
+        assert_eq!(syn["report"]["bound_declarations"], 1);
+        assert_eq!(syn["report"]["items"].as_array().unwrap().len(), 1);
     }
 
     fn build_minimal_stored_zip(entry_name: &str, payload: &[u8]) -> Vec<u8> {

@@ -80,6 +80,7 @@
         <div class="tabs-container">
           <div class="tablist" role="tablist" aria-label="Output views">
             <button type="button" role="tab" id="tab-check" aria-selected="true">Check &amp; Lint</button>
+            <button type="button" role="tab" id="tab-intake" aria-selected="false" tabindex="-1">Adaptive Intake</button>
             <button type="button" role="tab" id="tab-report" aria-selected="false" tabindex="-1">Lawyer Brief</button>
             <button type="button" role="tab" id="tab-compile" aria-selected="false" tabindex="-1">Compile</button>
             <button type="button" role="tab" id="tab-eval" aria-selected="false" tabindex="-1">Eval (Kleene)</button>
@@ -95,6 +96,23 @@
               <div class="panel-body">
                 <div id="check-cards" class="diag-list"></div>
                 <pre role="region" aria-label="Check and lint output" tabindex="0"><code id="out-check"></code></pre>
+              </div>
+            </div>
+
+            <div role="tabpanel" id="panel-intake" aria-labelledby="tab-intake" hidden="until-found">
+              <div class="panel-body">
+                <div class="panel-actions">
+                  <button type="button" id="btn-intake-reset">Restart Intake</button>
+                  <span id="intake-badge" class="badge" role="status" aria-live="polite">—</span>
+                </div>
+                <form id="intake-form" class="intake-form" aria-labelledby="tab-intake" novalidate>
+                  <div id="intake-fields" class="intake-fields"></div>
+                  <div id="intake-submit-row" class="panel-actions" hidden>
+                    <button type="submit" id="btn-intake-submit" class="btn-primary">Submit Answer</button>
+                  </div>
+                </form>
+                <div id="intake-result" class="diag-list" role="status" aria-live="polite"></div>
+                <pre role="region" aria-label="Adaptive intake trace and partial facts" tabindex="0"><code id="out-intake"></code></pre>
               </div>
             </div>
 

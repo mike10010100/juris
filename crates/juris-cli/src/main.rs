@@ -15,15 +15,17 @@
 
 //! Command-line interface for the `juris` formally verified legal programming language.
 
+mod serve;
+
 use clap::{Parser, Subcommand};
 use juris_core::date::{default_today, parse_iso_date};
 use juris_core::decimal::ExactDecimal;
 use juris_core::{
-    ActCrosswalk, BaselineKey, BatchLintReport, CheckedProgram, CodegenTarget, GlobalStatusIndex,
-    IngestOptions, LintReport, ReportFormat, StatuteGraph, StatutoryCorpus, WatchReport,
-    XmlSchemaKind, analyze_delegation_cascade, audit_program, baseline_finding_keys,
-    bound_usc_title_keys, build_lawyer_report, build_usc_and_ecfr_index, compile_program,
-    corpus_to_law_md, discover_usc_title_files, lint_bill_against_corpus_full,
+    ActCrosswalk, BaselineKey, BatchLintReport, CheckedProgram, CodegenTarget, CodegenTestCase,
+    GlobalStatusIndex, IngestOptions, LintReport, ReportFormat, StatuteGraph, StatutoryCorpus,
+    WatchReport, XmlSchemaKind, analyze_delegation_cascade, audit_program, baseline_finding_keys,
+    bound_usc_title_keys, build_lawyer_report, build_usc_and_ecfr_index, compile_package,
+    compile_program, corpus_to_law_md, discover_usc_title_files, lint_bill_against_corpus_full,
     lint_bill_against_corpus_with_crosswalk, lint_checked_program, lint_corpus,
     lint_corpus_with_global_index, lint_ecfr_against_usc_index, load_and_check_path,
     load_backrefs_from_index, load_corpus_from_index, load_ecfr_backrefs_from_index,
@@ -475,12 +477,29 @@ enum Commands {
         /// Target language: `python`, `typescript`, or `rust`
         #[arg(long)]
         target: String,
-        /// Output file path (writes to stdout if omitted)
+        /// Output file path for single-file output (writes to stdout if omitted)
         #[arg(short, long)]
         output: Option<PathBuf>,
+        /// Emit a complete importable SDK package directory (`pyproject.toml`, `package.json`, or `Cargo.toml`)
+        #[arg(long)]
+        package: Option<PathBuf>,
+        /// Custom package name for `--package` (defaults to the output directory name)
+        #[arg(long)]
+        package_name: Option<String>,
+        /// Skip bundling Z3-synthesized boundary regression tests in `--package` mode
+        #[arg(long)]
+        no_tests: bool,
         /// Output structured JSON metadata + source
         #[arg(long)]
         json: bool,
+    },
+    /// Serve a checked statute as a pure-Rust HTTP/1.1 Contestable Decision Engine (`/intake`, `/decide`, `/recourse`, `/schema`)
+    Serve {
+        /// `.law`/`.law.md` file, `juris.toml` manifest, or package directory
+        file: PathBuf,
+        /// Bind host and port (default `127.0.0.1:8080`)
+        #[arg(long, default_value = "127.0.0.1:8080")]
+        bind: String,
     },
     /// Generate a plain-English legal review packet and branch-by-branch decision tables for counsel
     Report {
@@ -1534,6 +1553,9 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
             file,
             target,
             output,
+            package,
+            package_name,
+            no_tests,
             json,
         } => {
             let cg_target = CodegenTarget::parse(&target).ok_or_else(|| {
@@ -1542,6 +1564,72 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
                 )
             })?;
             let prog = load_program(&file)?;
+
+            if let Some(pkg_dir) = package {
+                let pkg_name = package_name.unwrap_or_else(|| {
+                    pkg_dir
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .map_or_else(|| "juris_rules".to_string(), ToString::to_string)
+                });
+                let test_cases: Vec<CodegenTestCase> = if no_tests {
+                    Vec::new()
+                } else {
+                    let att = attest_program(&prog, &AttestOptions::default());
+                    att.rules
+                        .into_iter()
+                        .flat_map(|r| r.scenarios.into_iter())
+                        .filter(|s| {
+                            s.outcome_kind == "Resolved" || s.outcome_kind == "NeedsAdjudication"
+                        })
+                        .map(|s| CodegenTestCase {
+                            name: s.covered_reasons.join("; "),
+                            rule_name: s.rule_name,
+                            inputs_json: s.inputs_json,
+                            expected_value: if s.outcome_kind == "Resolved" {
+                                Some(s.outcome_value)
+                            } else {
+                                None
+                            },
+                            expect_adjudication: s.outcome_kind == "NeedsAdjudication",
+                        })
+                        .collect()
+                };
+                let files = compile_package(&prog, cg_target, &pkg_name, &test_cases);
+                let mut written = Vec::with_capacity(files.len());
+                for f in &files {
+                    let full_path = pkg_dir.join(&f.relative_path);
+                    if let Some(parent) = full_path.parent() {
+                        std::fs::create_dir_all(parent)
+                            .map_err(|e| format!("failed to create `{}`: {e}", parent.display()))?;
+                    }
+                    std::fs::write(&full_path, &f.content)
+                        .map_err(|e| format!("failed to write `{}`: {e}", full_path.display()))?;
+                    written.push(f.relative_path.clone());
+                }
+                if json {
+                    println!(
+                        "{}",
+                        to_pretty_json(&serde_json::json!({
+                            "target": cg_target.as_str(),
+                            "package_name": pkg_name,
+                            "output_dir": pkg_dir.display().to_string(),
+                            "test_cases_bundled": test_cases.len(),
+                            "files": written,
+                        }))?
+                    );
+                } else {
+                    println!(
+                        "Emitted {} SDK package `{pkg_name}` to `{}` ({} file(s), {} Z3 boundary test(s)).",
+                        cg_target,
+                        pkg_dir.display(),
+                        written.len(),
+                        test_cases.len()
+                    );
+                }
+                return Ok(ExitCode::SUCCESS);
+            }
+
             let artifact = compile_program(&prog, cg_target);
             if let Some(out_path) = output {
                 std::fs::write(&out_path, &artifact.source)
@@ -1572,6 +1660,12 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
             } else {
                 print!("{}", artifact.source);
             }
+            Ok(ExitCode::SUCCESS)
+        }
+
+        Commands::Serve { file, bind } => {
+            let prog = load_program(&file)?;
+            serve::serve_program(&prog, &bind)?;
             Ok(ExitCode::SUCCESS)
         }
 

@@ -11,6 +11,13 @@ const el = {
   btnTests: document.getElementById("btn-tests"),
   btnSimulate: document.getElementById("btn-simulate"),
   btnCopyCompile: document.getElementById("btn-copy-compile"),
+  btnIntakeReset: document.getElementById("btn-intake-reset"),
+  intakeBadge: document.getElementById("intake-badge"),
+  intakeForm: document.getElementById("intake-form"),
+  intakeFields: document.getElementById("intake-fields"),
+  intakeSubmitRow: document.getElementById("intake-submit-row"),
+  intakeResult: document.getElementById("intake-result"),
+  outIntake: document.getElementById("out-intake"),
   filename: document.getElementById("filename-input"),
   modeBadge: document.getElementById("mode-badge"),
   source: document.getElementById("source-editor"),
@@ -43,6 +50,8 @@ let wasm = null;
 let debounceTimer = null;
 let activeBaseXml = null;
 let activeDocxBytes = null;
+let intakeFacts = {};
+let activeIntakeQuestions = [];
 
 function selectTab(targetTab, moveFocus = false) {
   for (const tab of el.tabs) {
@@ -129,6 +138,13 @@ function resetBadge(badge) {
 function resetExecutionOutputs() {
   resetBadge(el.evalBadge);
   resetBadge(el.testsBadge);
+  resetBadge(el.intakeBadge);
+  intakeFacts = {};
+  activeIntakeQuestions = [];
+  el.intakeFields.replaceChildren();
+  el.intakeResult.replaceChildren();
+  el.intakeSubmitRow.hidden = true;
+  el.outIntake.textContent = "Kleene 3-valued adaptive intake asks only the minimal decisive facts still affecting the rule outcome.";
   el.outEval.textContent = 'Select a rule and click "Evaluate Rule" (or "Run All") to inspect Kleene evaluation traces.';
   el.outTests.textContent = "";
   el.outSimulate.textContent = 'Provide a deontic contract name and timeline events, then click "Simulate Deontic Timeline".';
@@ -137,6 +153,11 @@ function resetExecutionOutputs() {
 function applyXmlModePlaceholders() {
   resetBadge(el.evalBadge);
   resetBadge(el.testsBadge);
+  resetBadge(el.intakeBadge);
+  el.intakeFields.replaceChildren();
+  el.intakeResult.replaceChildren();
+  el.intakeSubmitRow.hidden = true;
+  el.outIntake.textContent = "XML/DOCX corpus mode — switch to a .law or .law.md file to run Kleene adaptive intake.";
   el.outReport.textContent = "XML/DOCX corpus mode — see Check & Lint (including Ramseyer Before/After diffs) and Lean 4.36 certificate tabs.";
   el.outCompile.textContent = "XML/DOCX corpus mode — switch to a .law or .law.md file to compile production Python, TypeScript, or Rust.";
   el.outAudit.textContent = "XML/DOCX corpus mode — see Check & Lint and Lean 4.36 certificate tabs.";
@@ -351,6 +372,202 @@ function runSimulate() {
   el.outSimulate.textContent = res.ok ? res.text : res.error || "Simulation failed";
 }
 
+function setNestedFact(target, fieldPath, value) {
+  const parts = fieldPath.split(".");
+  let cursor = target;
+  for (let i = 0; i < parts.length - 1; i += 1) {
+    const key = parts[i];
+    if (typeof cursor[key] !== "object" || cursor[key] === null || Array.isArray(cursor[key])) {
+      cursor[key] = {};
+    }
+    cursor = cursor[key];
+  }
+  cursor[parts[parts.length - 1]] = value;
+}
+
+function coerceIntakeInput(question, rawValue) {
+  const trimmed = String(rawValue ?? "").trim();
+  if (question.input_kind === "bool") {
+    return trimmed.toLowerCase() === "true";
+  }
+  if (question.input_kind === "int") {
+    const parsed = Number.parseInt(trimmed.replace(/[,_\s]/g, ""), 10);
+    return Number.isNaN(parsed) ? trimmed : parsed;
+  }
+  if (question.input_kind === "money" && trimmed && !trimmed.startsWith("$") && !/^[A-Z]{3}\s/.test(trimmed)) {
+    return `$${trimmed}`;
+  }
+  if (question.input_kind === "percent" && trimmed && !trimmed.endsWith("%")) {
+    return `${trimmed}%`;
+  }
+  if (question.input_kind === "physical" && trimmed && /^-?\d+(?:\.\d+)?$/.test(trimmed)) {
+    const unitMap = { Feet: "ft", SqFt: "sqft", Mph: "mph", Acres: "acres" };
+    const suffix = unitMap[question.ty];
+    if (suffix) {
+      return `${trimmed}.${suffix}`;
+    }
+  }
+  return trimmed;
+}
+
+function renderIntakeQuestionControl(q, idx) {
+  const controlId = `intake-q-${idx}`;
+  if (q.choices && q.choices.length >= 2 && q.choices.length <= 5) {
+    const fs = document.createElement("fieldset");
+    fs.className = "intake-fieldset";
+    const legend = document.createElement("legend");
+    legend.textContent = `${q.prompt} (${q.field})`;
+    fs.append(legend);
+    const group = document.createElement("div");
+    group.className = "intake-radio-group";
+    q.choices.forEach((choice, cidx) => {
+      const wrap = document.createElement("div");
+      wrap.className = "intake-radio-item";
+      const radio = document.createElement("input");
+      radio.type = "radio";
+      radio.id = `${controlId}-${cidx}`;
+      radio.name = q.field;
+      radio.value = choice;
+      radio.required = true;
+      const lbl = document.createElement("label");
+      lbl.htmlFor = radio.id;
+      lbl.textContent = choice;
+      wrap.append(radio, lbl);
+      group.append(wrap);
+    });
+    fs.append(group);
+    return fs;
+  }
+
+  const group = document.createElement("div");
+  group.className = "intake-field";
+  const lbl = document.createElement("label");
+  lbl.htmlFor = controlId;
+  lbl.textContent = q.prompt;
+  const hint = document.createElement("span");
+  hint.id = `${controlId}-hint`;
+  hint.className = "intake-hint";
+  hint.textContent = `Field: ${q.field} · Type: ${q.ty}`;
+
+  if (q.choices && q.choices.length > 5) {
+    const sel = document.createElement("select");
+    sel.id = controlId;
+    sel.name = q.field;
+    sel.required = true;
+    sel.setAttribute("aria-describedby", hint.id);
+    const placeholder = document.createElement("option");
+    placeholder.value = "";
+    placeholder.textContent = "Choose an option…";
+    sel.append(placeholder);
+    for (const choice of q.choices) {
+      const opt = document.createElement("option");
+      opt.value = choice;
+      opt.textContent = choice;
+      sel.append(opt);
+    }
+    group.append(lbl, sel, hint);
+    return group;
+  }
+
+  const input = document.createElement("input");
+  input.id = controlId;
+  input.name = q.field;
+  input.required = true;
+  input.setAttribute("aria-describedby", hint.id);
+  input.setAttribute("enterkeyhint", "next");
+  input.spellcheck = false;
+  if (q.input_kind === "date") {
+    input.type = "date";
+  } else {
+    input.type = "text";
+    if (q.input_kind === "int") {
+      input.inputMode = "numeric";
+    } else if (q.input_kind === "money" || q.input_kind === "decimal" || q.input_kind === "percent") {
+      input.inputMode = "decimal";
+    }
+  }
+  group.append(lbl, input, hint);
+  return group;
+}
+
+function runIntake() {
+  if (!wasm || isCorpusFile(el.filename.value)) return;
+  const ruleName = el.rule.value.trim();
+  if (!ruleName) {
+    el.intakeFields.replaceChildren();
+    el.intakeResult.replaceChildren();
+    el.intakeSubmitRow.hidden = true;
+    el.intakeBadge.textContent = "No Rule";
+    el.outIntake.textContent = "Enter a rule name in Evaluation & Simulation Inputs to start Kleene adaptive intake.";
+    return;
+  }
+  const res = JSON.parse(
+    wasm.intake_source(
+      el.source.value,
+      el.filename.value.trim() || "playground.law",
+      ruleName,
+      JSON.stringify(intakeFacts),
+      el.asOf.value.trim(),
+      el.court.value.trim()
+    )
+  );
+  el.intakeFields.replaceChildren();
+  el.intakeResult.replaceChildren();
+
+  if (!res.ok || !res.intake) {
+    el.intakeBadge.textContent = "Error";
+    el.intakeBadge.dataset.state = "error";
+    el.intakeSubmitRow.hidden = true;
+    el.outIntake.textContent = res.error || "Intake evaluation failed";
+    return;
+  }
+
+  const intake = res.intake;
+  activeIntakeQuestions = intake.next_questions || [];
+  if (intake.done) {
+    el.intakeSubmitRow.hidden = true;
+    const isAdj = intake.status === "NeedsAdjudication";
+    el.intakeBadge.textContent = isAdj
+      ? "Human Adjudication"
+      : `Resolved (${intake.outcome})`;
+    el.intakeBadge.dataset.state = isAdj ? "warn" : "ok";
+
+    const card = document.createElement("div");
+    card.className = "diag-card";
+    card.dataset.kind = isAdj ? "warn" : "ok";
+    const title = document.createElement("strong");
+    title.textContent = isAdj
+      ? `Escalated to ${intake.adjudication?.adjudicator || "Adjudicator"}`
+      : `Determination: ${intake.outcome}`;
+    const body = document.createElement("p");
+    body.textContent = isAdj
+      ? `[${intake.adjudication?.citation || ""}] ${intake.adjudication?.prompt || ""}`
+      : `Answered ${intake.known_inputs_count}/${intake.total_fields_count} fields (${intake.skipped_questions_count} skipped via Kleene short-circuiting).`;
+    card.append(title, body);
+    el.intakeResult.append(card);
+  } else {
+    el.intakeBadge.textContent = `${intake.known_inputs_count}/${intake.total_fields_count} answered · ${activeIntakeQuestions.length} decisive question(s)`;
+    el.intakeBadge.dataset.state = "warn";
+    activeIntakeQuestions.forEach((q, idx) => {
+      el.intakeFields.append(renderIntakeQuestionControl(q, idx));
+    });
+    el.intakeSubmitRow.hidden = false;
+  }
+
+  el.outIntake.textContent = JSON.stringify(
+    {
+      rule: intake.rule,
+      status: intake.status,
+      done: intake.done,
+      answered_facts: intakeFacts,
+      skipped_questions_count: intake.skipped_questions_count,
+      controlling_citations: intake.controlling_citations,
+    },
+    null,
+    2
+  );
+}
+
 function runAll() {
   resetExecutionOutputs();
   runCheckAndDerived();
@@ -360,6 +577,7 @@ function runAll() {
       runSimulate();
     } else if (el.rule.value.trim()) {
       runEval();
+      runIntake();
     }
   }
 }
@@ -400,6 +618,22 @@ el.btnTests.addEventListener("click", () => {
 el.btnSimulate.addEventListener("click", () => {
   runSimulate();
   selectTab(document.getElementById("tab-simulate"));
+});
+el.btnIntakeReset.addEventListener("click", () => {
+  intakeFacts = {};
+  runIntake();
+});
+el.intakeForm.addEventListener("submit", (ev) => {
+  ev.preventDefault();
+  if (!el.intakeForm.reportValidity()) return;
+  const formData = new FormData(el.intakeForm);
+  for (const q of activeIntakeQuestions) {
+    const raw = formData.get(q.field);
+    if (raw !== null && String(raw).trim() !== "") {
+      setNestedFact(intakeFacts, q.field, coerceIntakeInput(q, raw));
+    }
+  }
+  runIntake();
 });
 el.graphFormat.addEventListener("change", runCheckAndDerived);
 el.compileTarget.addEventListener("change", runCheckAndDerived);
