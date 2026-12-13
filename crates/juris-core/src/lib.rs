@@ -52,6 +52,8 @@ pub mod date;
 pub mod decimal;
 /// Hohfeldian delegation graph and transitive vacatur cascade analyzer.
 pub mod delegation;
+/// Pure-safe Rust Microsoft Word (`.docx` / OOXML) margin-comment annotator.
+pub mod docx_annotate;
 /// Pure-safe Rust Microsoft Word (`.docx` / OOXML) legislative and contract draft ingester.
 pub mod docx_ingest;
 /// Multi-file statutory dependency and authority-supremacy graph extraction and rendering.
@@ -84,6 +86,7 @@ pub use decimal::ExactDecimal;
 pub use delegation::{
     CascadeImpact, DelegationCascadeReport, analyze_delegation_cascade, is_internal_delegation_ref,
 };
+pub use docx_annotate::{annotate_docx_bytes, annotate_docx_file};
 pub use docx_ingest::{parse_docx_bytes, parse_docx_file};
 pub use graph::StatuteGraph;
 pub use ir::{CheckedHolding, CheckedInterpretation, CheckedProgram, PrecedentStatus};

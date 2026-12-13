@@ -12,7 +12,14 @@ use crate::xml_ingest::{
 };
 use quick_xml::Reader;
 use quick_xml::events::Event;
+use std::collections::BTreeMap;
 use std::path::Path;
+
+#[derive(Debug, Clone)]
+pub(crate) struct IndexedParagraph {
+    pub(crate) xml_index: usize,
+    pub(crate) text: String,
+}
 
 /// Parse a Microsoft Word `.docx` file from disk into a [`StatutoryCorpus`].
 pub fn parse_docx_file(path: &Path) -> Result<StatutoryCorpus, XmlIngestError> {
@@ -33,8 +40,8 @@ pub fn parse_docx_bytes(
     source_name: &str,
 ) -> Result<StatutoryCorpus, XmlIngestError> {
     let doc_xml = extract_zip_entry(bytes, "word/document.xml", source_name)?;
-    let paragraphs = extract_word_paragraphs(&doc_xml, source_name)?;
-    Ok(build_corpus_from_paragraphs(&paragraphs, source_name))
+    let paragraphs = extract_word_paragraphs_indexed(&doc_xml, source_name)?;
+    Ok(build_corpus_with_para_map(&paragraphs, source_name).0)
 }
 
 /// Extract a named file (e.g., `"word/document.xml"`) from a standard ZIP archive using
@@ -161,13 +168,18 @@ fn read_u32_le(data: &[u8], offset: usize) -> u32 {
     u32::from_le_bytes([b0, b1, b2, b3])
 }
 
-fn extract_word_paragraphs(xml: &str, source_name: &str) -> Result<Vec<String>, XmlIngestError> {
+pub(crate) fn extract_word_paragraphs_indexed(
+    xml: &str,
+    source_name: &str,
+) -> Result<Vec<IndexedParagraph>, XmlIngestError> {
     let mut reader = Reader::from_str(xml);
     reader.config_mut().trim_text(false);
     let mut buf = Vec::with_capacity(4096);
     let mut paragraphs = Vec::new();
     let mut current = String::new();
-    let mut in_para = false;
+    let mut para_depth = 0usize;
+    let mut next_xml_index = 0usize;
+    let mut active_xml_index = 0usize;
     let mut in_text = false;
 
     loop {
@@ -176,21 +188,25 @@ fn extract_word_paragraphs(xml: &str, source_name: &str) -> Result<Vec<String>, 
                 let qname = e.name();
                 let local = local_name(qname.as_ref());
                 if local == "p" {
-                    in_para = true;
-                    current.clear();
-                } else if in_para && local == "t" {
+                    if para_depth == 0 {
+                        active_xml_index = next_xml_index;
+                        next_xml_index += 1;
+                        current.clear();
+                    }
+                    para_depth += 1;
+                } else if para_depth > 0 && local == "t" {
                     in_text = true;
                 }
             }
             Ok(Event::Empty(e)) => {
                 let qname = e.name();
                 let local = local_name(qname.as_ref());
-                if in_para && (local == "tab" || local == "br") {
+                if para_depth > 0 && (local == "tab" || local == "br") {
                     current.push(' ');
                 }
             }
             Ok(Event::Text(t)) => {
-                if in_para && in_text {
+                if para_depth > 0 && in_text {
                     let raw: &str = t.as_ref();
                     let text = quick_xml::escape::unescape(raw)
                         .map_or_else(|_| raw.to_string(), std::borrow::Cow::into_owned);
@@ -202,13 +218,19 @@ fn extract_word_paragraphs(xml: &str, source_name: &str) -> Result<Vec<String>, 
                 let local = local_name(qname.as_ref());
                 if local == "t" {
                     in_text = false;
-                } else if local == "p" {
-                    in_para = false;
-                    let cleaned: String = current.split_whitespace().collect::<Vec<_>>().join(" ");
-                    if !cleaned.is_empty() {
-                        paragraphs.push(cleaned);
+                } else if local == "p" && para_depth > 0 {
+                    para_depth -= 1;
+                    if para_depth == 0 {
+                        let cleaned: String =
+                            current.split_whitespace().collect::<Vec<_>>().join(" ");
+                        if !cleaned.is_empty() {
+                            paragraphs.push(IndexedParagraph {
+                                xml_index: active_xml_index,
+                                text: cleaned,
+                            });
+                        }
+                        current.clear();
                     }
-                    current.clear();
                 }
             }
             Ok(Event::Eof) => break,
@@ -229,7 +251,10 @@ fn local_name(raw: &str) -> &str {
     raw.rsplit_once(':').map_or(raw, |(_, tail)| tail)
 }
 
-fn build_corpus_from_paragraphs(paragraphs: &[String], source_name: &str) -> StatutoryCorpus {
+pub(crate) fn build_corpus_with_para_map(
+    paragraphs: &[IndexedParagraph],
+    source_name: &str,
+) -> (StatutoryCorpus, BTreeMap<String, usize>) {
     let slug: String = source_name
         .chars()
         .map(|c| {
@@ -244,6 +269,7 @@ fn build_corpus_from_paragraphs(paragraphs: &[String], source_name: &str) -> Sta
     let mut corpus = StatutoryCorpus::new(source_name, XmlSchemaKind::Docx);
     corpus.source_files.push(source_name.to_string());
     corpus.loaded_scopes.insert(root_scope.clone());
+    let mut para_map: BTreeMap<String, usize> = BTreeMap::new();
 
     let mut cur_sec: Option<String> = None;
     let mut cur_subsec: Option<String> = None;
@@ -251,7 +277,9 @@ fn build_corpus_from_paragraphs(paragraphs: &[String], source_name: &str) -> Sta
     let mut cur_subpara: Option<String> = None;
     let mut last_id: Option<String> = None;
 
-    for para in paragraphs {
+    for ip in paragraphs {
+        let para = &ip.text;
+        let xml_idx = ip.xml_index;
         if let Some((sec_num, heading, body)) = parse_section_heading(para) {
             let id = format!("{root_scope}/s{sec_num}");
             let mut node = ProvisionNode {
@@ -274,9 +302,11 @@ fn build_corpus_from_paragraphs(paragraphs: &[String], source_name: &str) -> Sta
                 corpus
                     .duplicate_ids
                     .push((String::new(), id.clone(), sec_num));
+                para_map.insert(format!("dup:{id}"), xml_idx);
             } else {
                 corpus.section_order.push(id.clone());
                 corpus.provisions.insert(id.clone(), node);
+                para_map.insert(id.clone(), xml_idx);
             }
             cur_sec = Some(id.clone());
             cur_subsec = None;
@@ -328,8 +358,10 @@ fn build_corpus_from_paragraphs(paragraphs: &[String], source_name: &str) -> Sta
                 }
                 if corpus.provisions.contains_key(&id) {
                     corpus.duplicate_ids.push((pid, id.clone(), num));
+                    para_map.insert(format!("dup:{id}"), xml_idx);
                 } else {
                     corpus.provisions.insert(id.clone(), node);
+                    para_map.insert(id.clone(), xml_idx);
                 }
                 match kind {
                     SubdivisionKind::Subsection => {
@@ -380,12 +412,13 @@ fn build_corpus_from_paragraphs(paragraphs: &[String], source_name: &str) -> Sta
             extract_docx_refs(&id, para, &mut node.cross_refs);
             corpus.section_order.push(id.clone());
             corpus.provisions.insert(id.clone(), node);
+            para_map.insert(id.clone(), xml_idx);
             cur_sec = Some(id.clone());
             last_id = Some(id);
         }
     }
 
-    corpus
+    (corpus, para_map)
 }
 
 fn parse_section_heading(line: &str) -> Option<(String, Option<String>, String)> {

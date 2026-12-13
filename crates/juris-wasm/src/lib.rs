@@ -50,9 +50,9 @@ use juris_core::decimal::ExactDecimal;
 use juris_core::{
     AuditReport, CheckedProgram, CodegenArtifact, CodegenTarget, CorpusIndex,
     DelegationCascadeReport, LawyerReport, LintReport, StatuteGraph, SyncReport,
-    analyze_delegation_cascade, audit_program, build_lawyer_report, check_program, compile_program,
-    lint_bill_against_corpus, lint_checked_program, lint_corpus, parse_docx_bytes, parse_xml_str,
-    sync_program_with_corpus,
+    analyze_delegation_cascade, annotate_docx_bytes, audit_program, build_lawyer_report,
+    check_program, compile_program, lint_bill_against_corpus, lint_checked_program, lint_corpus,
+    parse_docx_bytes, parse_xml_str, sync_program_with_corpus,
 };
 use juris_eval::{
     DeonticSimulationResult, EvalOptions, EvalOutput, IntakeResult, TestReport, TimelineEvent,
@@ -1038,6 +1038,20 @@ pub fn lint_docx_bytes(bytes: &[u8], filename: &str) -> String {
     }
 }
 
+/// Annotate a Microsoft Word `.docx` archive with native Word margin comments for every `juris lint`
+/// finding (`L001`–`L017`), returning the updated `.docx` bytes directly in the browser.
+///
+/// Returns an empty vector if `bytes` cannot be parsed as a `.docx` archive.
+#[wasm_bindgen]
+pub fn annotate_docx_bytes_wasm(bytes: &[u8], filename: &str) -> Vec<u8> {
+    let fname = normalize_filename(filename, "draft.docx");
+    let Ok(corpus) = parse_docx_bytes(bytes, fname) else {
+        return Vec::new();
+    };
+    let report = lint_corpus(&corpus);
+    annotate_docx_bytes(bytes, fname, &report.findings).unwrap_or_default()
+}
+
 /// Compile a checked `.law` or `.law.md` source string into production exact-decimal
 /// `"python"`, `"typescript"`, or `"rust"` source code.
 #[wasm_bindgen]
@@ -1390,6 +1404,26 @@ pure rule credit(income: Money<USD>, qualified: Bool) -> Money<USD> {
                 .iter()
                 .any(|f| f["code"] == "L001"),
             "expected L001 from .docx bytes, got: {docx_res}"
+        );
+
+        // 4) Pure-Rust browser .docx margin-comment annotation roundtrip
+        let annotated_docx = annotate_docx_bytes_wasm(&docx_bytes, "draft.docx");
+        assert!(
+            annotated_docx.len() > docx_bytes.len(),
+            "expected annotated .docx with comments.xml"
+        );
+        // Re-linting the annotated .docx must still parse cleanly and preserve the exact same L001 finding!
+        let re_lint: serde_json::Value =
+            serde_json::from_str(&lint_docx_bytes(&annotated_docx, "draft_annotated.docx"))
+                .unwrap();
+        assert_eq!(re_lint["ok"], true, "{re_lint}");
+        assert!(
+            re_lint["report"]["findings"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|f| f["code"] == "L001"),
+            "annotated .docx must preserve original paragraphs and findings: {re_lint}"
         );
     }
 

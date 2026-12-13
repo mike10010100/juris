@@ -187,7 +187,7 @@ cargo build --release
 # ./target/release/juris lint --ecfr-dir ./ecfr --usc-dir ./usc_all
 # ./target/release/juris watch --index ./usc_index --congress 119 --session 2 --limit 40 --output-dir ./congress-ci
 # ./target/release/juris lint --usc-dir ./usc_all --cross-title --report-md usc_crosstitle_audit.md
-# ./target/release/juris lint draft_bill.docx   # Word .docx or Akoma Ntoso XML directly
+# ./target/release/juris lint draft_bill.docx --annotate-docx draft_bill_redlined.docx   # Native Word margin comments directly on offending paragraphs!
 
 # Format `.law` / `.law.md` files canonically (preserving comments & Markdown prose)
 ./target/release/juris fmt examples/01_us_tax_code/irc_tax_showcase.law.md --stdout

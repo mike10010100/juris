@@ -4,6 +4,14 @@ All notable changes to `juris` are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and `juris` adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html) starting at `1.0.0`.
 
+## [2.2.0] - 2026-12-13
+
+### Added
+- **Native Microsoft Word `.docx` Margin-Comment Annotator (`crates/juris-core/src/docx_annotate.rs`, `juris lint --annotate-docx`, `annotate_docx_bytes_wasm`)**:
+  - Pure-safe Rust (`#![forbid(unsafe_code)]`, zero added crate dependencies, exact IEEE CRC-32 + `miniz_oxide` Deflate) OOXML writer that preserves every original style, table, header, footer, media asset, and existing human review comment while injecting native Word margin comments (`word/comments.xml`, `<w:commentRangeStart>` strictly after `</w:pPr>`, `<w:commentRangeEnd>`, `<w:commentReference>`, `[Content_Types].xml`, and `word/_rels/document.xml.rels`) directly onto the offending paragraphs for every `L001`–`L017` finding (including suggestions and Ramseyer Before/After diffs).
+  - CLI support via `juris lint draft.docx --annotate-docx redlined.docx` (and `juris lint --index ./usc_idx --bill draft_bill.docx --annotate-docx redlined.docx`).
+  - Client-side browser support via `annotate_docx_bytes_wasm` in `juris-wasm` and a one-click **"Download Commented .docx"** button in the WebAssembly Playground whenever a `.docx` file is loaded.
+
 ## [2.1.0] - 2026-12-13
 
 ### Added
