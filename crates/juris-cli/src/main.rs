@@ -27,10 +27,11 @@ use juris_core::{
     bound_usc_title_keys, build_lawyer_report, build_usc_and_ecfr_index, compile_package,
     compile_program, corpus_to_law_md, discover_usc_title_files, lint_bill_against_corpus_full,
     lint_bill_against_corpus_with_crosswalk, lint_checked_program, lint_corpus,
-    lint_corpus_with_global_index, lint_ecfr_against_usc_index, load_and_check_path,
-    load_backrefs_from_index, load_corpus_from_index, load_ecfr_backrefs_from_index,
-    parse_docx_file, parse_xml_file, parse_xml_str, referenced_usc_titles_with_crosswalk,
-    render_lawyer_report, sync_program_with_bill, sync_program_with_corpus,
+    lint_corpus_structural_only, lint_corpus_with_global_index, lint_ecfr_against_usc_index,
+    load_and_check_path, load_backrefs_from_index, load_corpus_from_index,
+    load_ecfr_backrefs_from_index, parse_docx_file, parse_xml_file, parse_xml_str,
+    referenced_usc_titles_with_crosswalk, render_lawyer_report, sync_program_with_bill,
+    sync_program_with_corpus,
 };
 use juris_eval::{
     EvalOptions, OracleMap, TimelineEvent, Value, eval_rule_from_json, run_tests, simulate_deontic,
@@ -1312,7 +1313,7 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
                     let (_loaded, base) = load_corpus_from_index(idx_path, Some(&wanted))?;
                     let backrefs = load_backrefs_from_index(idx_path)?;
                     let ecfr_backrefs = load_ecfr_backrefs_from_index(idx_path)?;
-                    let baseline = baseline_finding_keys(&lint_corpus(&base));
+                    let baseline = baseline_finding_keys(&lint_corpus_structural_only(&base));
                     lint_bill_against_corpus_full(
                         &base,
                         bill_corpus,
@@ -1349,7 +1350,8 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
                     fetched_bill.as_ref().map_or_else(
                         || lint_corpus(&base),
                         |bill_corpus| {
-                            let baseline = baseline_finding_keys(&lint_corpus(&base));
+                            let baseline =
+                                baseline_finding_keys(&lint_corpus_structural_only(&base));
                             lint_bill_against_corpus_with_crosswalk(
                                 &base,
                                 bill_corpus,
@@ -2126,7 +2128,7 @@ impl UscTitleCache {
                 return Ok(None);
             };
             let corpus = parse_xml_file(&path, sections).map_err(|e| e.to_string())?;
-            let baseline = baseline_finding_keys(&lint_corpus(&corpus));
+            let baseline = baseline_finding_keys(&lint_corpus_structural_only(&corpus));
             if self.entries.len() >= self.max_entries
                 && let Some(oldest) = self.order.pop_front()
             {
@@ -2178,7 +2180,7 @@ fn lint_bill_with_usc_cache(
             }
         }
     }
-    let baseline = baseline_finding_keys(&lint_corpus(&merged));
+    let baseline = baseline_finding_keys(&lint_corpus_structural_only(&merged));
     let rep = lint_bill_against_corpus_with_crosswalk(&merged, bill, &baseline, crosswalk);
     Ok((matched_titles, rep))
 }
@@ -2290,7 +2292,7 @@ fn run_bills_dir_sweep(
             let bill = parse_legislative_file(path, &[])?;
             let wanted = referenced_usc_titles_with_crosswalk(&bill, crosswalk);
             let (loaded, base) = load_corpus_from_index(idx_path, Some(&wanted))?;
-            let baseline = baseline_finding_keys(&lint_corpus(&base));
+            let baseline = baseline_finding_keys(&lint_corpus_structural_only(&base));
             let rep = lint_bill_against_corpus_full(
                 &base,
                 &bill,
@@ -2347,7 +2349,7 @@ fn run_bills_dir_sweep(
         }
     } else {
         let base = load_xml_corpus(base_files, sections)?;
-        let baseline = baseline_finding_keys(&lint_corpus(&base));
+        let baseline = baseline_finding_keys(&lint_corpus_structural_only(&base));
         for path in &bill_paths {
             let bill = parse_legislative_file(path, &[])?;
             let rep = lint_bill_against_corpus_with_crosswalk(&base, &bill, &baseline, crosswalk);
@@ -2578,7 +2580,7 @@ fn run_watch_sweep(
                 let single: BTreeSet<String> = std::iter::once(tkey.clone()).collect();
                 let (loaded, part) = load_corpus_from_index(index_path, Some(&single))?;
                 if !loaded.is_empty() {
-                    let base_keys = baseline_finding_keys(&lint_corpus(&part));
+                    let base_keys = baseline_finding_keys(&lint_corpus_structural_only(&part));
                     shard_cache.insert(tkey.clone(), (part, base_keys));
                 }
             }
@@ -2624,7 +2626,7 @@ fn run_watch_sweep(
                     }
                 }
             }
-            let base_keys = baseline_finding_keys(&lint_corpus(&merged));
+            let base_keys = baseline_finding_keys(&lint_corpus_structural_only(&merged));
             let rep = lint_bill_against_corpus_full(
                 &merged,
                 &bill_corpus,

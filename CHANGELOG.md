@@ -4,6 +4,18 @@ All notable changes to `juris` are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and `juris` adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html) starting at `1.0.0`.
 
+## [2.1.0] - 2026-12-13
+
+### Added
+- **Zero-Hand-Encoding Semantic & Drafting Lints Over Raw XML & `.docx` (`L013`–`L017`, `crates/juris-core/src/lint/semantic.rs`)**:
+  - **`L013` (`BrokenDefinedTermRef`, Error):** detects `"the term 'X' has the meaning given in <ref>"` pointing to an in-force statutory provision that never defines or mentions `'X'` (handling explicit aliased incorporations like `"has the meaning given the term 'Y' in ..."`). Live-fire sweep across all 58 U.S. Code titles (772,497 provisions in 14.07 s) surfaced 26 real federal defects, including `10 U.S.C. § 4872(f)(3)` citing `§ 4863(m)` for `"end item"` (when `§ 4863(m)` defines `"specialty metal"`) and `7 U.S.C. § 1627c(a)(3)` citing `§ 1632a(a)` for `"family farm"`.
+  - **`L014` (`ConflictingOrCircularDefinition`, Error):** detects duplicate conflicting inline definitions inside the same explicit statutory/contract scope (`clause`/`subparagraph`/`paragraph`/`subsection`/`section`) and circular definition dependency cycles (`A -> B -> A`).
+  - **`L015` (`OrphanDefinedTerm`, Warning):** detects locally scoped defined terms (`"In this section..."`, `"For purposes of this subsection..."`, or `.docx` drafts) never referenced anywhere outside their own defining clause.
+  - **`L016` (`MixedConjunctiveDisjunctiveList`, Warning):** detects sibling list subdivisions mixing `; and` and `; or` connectors at the same nesting level without explicit grouping (*Pulsifer* / *Duguid* boolean precedence ambiguity; 23 verified hits across the entire 58-title U.S. Code including `5 U.S.C. § 557(c)` and `15 U.S.C. § 2821(17)`).
+  - **`L017` (`NumericBoundaryGapOrDateInversion`, Error / Warning):** detects effective dates strictly after sunset/termination dates (`Error`), sibling strict numeric boundary holes (`< V` paired with `> V` leaving exact `== V` unhandled), and double-inclusive conditional tier overlaps (`<= V` paired with `>= V`).
+- **Incremental Touched-Section Semantic Diffing (`lint_corpus_structural_only` & `lint_corpus_semantic_sections`)**:
+  - Bill-against-corpus simulation runs `L013`–`L017` incrementally on only the U.S. Code sections modified by the bill (diffed by `(kind, section_prefix, target)` to avoid redesignation noise) plus freestanding bill sections, and exports all 5 new `FaultKind` constructors into zero-`sorry` Lean 4.36 structural certificates.
+
 ## [2.0.0] - 2026-12-13
 
 ### Added
