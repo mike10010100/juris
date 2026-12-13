@@ -51,8 +51,11 @@ let wasm = null;
 let debounceTimer = null;
 let activeBaseXml = null;
 let activeDocxBytes = null;
+let lastDocxFindings = null;
 let intakeFacts = {};
 let activeIntakeQuestions = [];
+const uscShardCache = new Map();
+let uscManifestCache = undefined;
 
 function selectTab(targetTab, moveFocus = false) {
   for (const tab of el.tabs) {
@@ -207,6 +210,9 @@ function renderXmlLintResult(res) {
     return;
   }
   const findings = res.report?.findings || [];
+  if (activeDocxBytes) {
+    lastDocxFindings = findings;
+  }
   el.diagSummary.textContent =
     findings.length === 0
       ? `${res.schema} — 0 findings`
@@ -583,10 +589,78 @@ function runAll() {
   }
 }
 
+async function fetchGzipText(url) {
+  if (uscShardCache.has(url)) return uscShardCache.get(url);
+  const resp = await fetch(url);
+  if (!resp.ok) return null;
+  let text;
+  if (url.endsWith(".gz") && typeof DecompressionStream !== "undefined" && resp.body) {
+    const decompressed = resp.body.pipeThrough(new DecompressionStream("gzip"));
+    text = await new Response(decompressed).text();
+  } else {
+    text = await resp.text();
+  }
+  uscShardCache.set(url, text);
+  return text;
+}
+
+async function loadUscShardManifest() {
+  if (uscManifestCache !== undefined) return uscManifestCache;
+  try {
+    const resp = await fetch("./shards/manifest.json");
+    if (!resp.ok) {
+      uscManifestCache = null;
+      return null;
+    }
+    uscManifestCache = await resp.json();
+    return uscManifestCache;
+  } catch {
+    uscManifestCache = null;
+    return null;
+  }
+}
+
+async function maybeLintUploadedAgainstLiveShards(fname, xmlText, docxBytes) {
+  if (!wasm) return;
+  const det = docxBytes
+    ? JSON.parse(wasm.detect_docx_usc_titles_bytes(docxBytes, fname))
+    : JSON.parse(wasm.detect_bill_usc_titles_source(xmlText, fname));
+  if (!det.ok || !Array.isArray(det.titles) || det.titles.length === 0) return;
+
+  const manifest = await loadUscShardManifest();
+  if (!manifest || !manifest.shards) return;
+
+  const wanted = det.titles.filter((t) => manifest.shards[t]).slice(0, 6);
+  if (wanted.length === 0) return;
+
+  el.diagSummary.textContent = `Fetching live U.S.C. Title(s) ${wanted.join(", ")}…`;
+  const shardTexts = (
+    await Promise.all(wanted.map((t) => fetchGzipText(`./shards/${manifest.shards[t]}.gz`)))
+  ).filter(Boolean);
+  if (shardTexts.length === 0) return;
+
+  const backrefsText = manifest.backrefs_file
+    ? (await fetchGzipText(`./shards/${manifest.backrefs_file}.gz`)) || ""
+    : "";
+  const shardsArrayJson = `[${shardTexts.join(",")}]`;
+  const res = docxBytes
+    ? JSON.parse(
+        wasm.lint_docx_bill_against_shards_bytes(shardsArrayJson, docxBytes, fname, backrefsText)
+      )
+    : JSON.parse(
+        wasm.lint_bill_against_shards_source(shardsArrayJson, xmlText, fname, backrefsText)
+      );
+  if (res.ok) {
+    res.schema = `${res.schema} (Titles ${wanted.join(", ")})`;
+    renderXmlLintResult(res);
+  }
+}
+
 function loadPreset(presetId) {
   const preset = PRESETS.find((p) => p.id === presetId) || PRESETS[0];
   activeBaseXml = preset.baseXml || null;
   activeDocxBytes = null;
+  lastDocxFindings = null;
   if (el.btnDownloadDocx) el.btnDownloadDocx.hidden = true;
   el.filename.value = preset.filename;
   el.source.value = preset.source;
@@ -655,7 +729,14 @@ if (el.btnDownloadDocx) {
   el.btnDownloadDocx.addEventListener("click", () => {
     if (!wasm || !activeDocxBytes) return;
     const origName = el.filename.value.trim() || "draft.docx";
-    const annotated = wasm.annotate_docx_bytes_wasm(activeDocxBytes, origName);
+    const annotated =
+      lastDocxFindings && lastDocxFindings.length > 0
+        ? wasm.annotate_docx_with_findings_bytes_wasm(
+            activeDocxBytes,
+            origName,
+            JSON.stringify(lastDocxFindings)
+          )
+        : wasm.annotate_docx_bytes_wasm(activeDocxBytes, origName);
     if (!annotated || annotated.length === 0) return;
     const blob = new Blob([annotated], {
       type: "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
@@ -676,6 +757,7 @@ el.fileUpload.addEventListener("change", async () => {
   if (!file || !wasm) return;
   activeBaseXml = null;
   activeDocxBytes = null;
+  lastDocxFindings = null;
   if (el.btnDownloadDocx) el.btnDownloadDocx.hidden = true;
   el.filename.value = file.name;
   if (file.name.toLowerCase().endsWith(".docx")) {
@@ -685,9 +767,15 @@ el.fileUpload.addEventListener("change", async () => {
     el.source.value = `[Binary Word .docx loaded: ${file.name} (${bytes.length} bytes) — linted locally in WebAssembly; click "Download Commented .docx" for native Word margin comments]`;
     runCheckAndDerived();
     selectTab(document.getElementById("tab-check"));
+    void maybeLintUploadedAgainstLiveShards(file.name, "", bytes);
   } else {
-    el.source.value = await file.text();
+    const text = await file.text();
+    el.source.value = text;
     runAll();
+    if (isXmlFile(file.name)) {
+      selectTab(document.getElementById("tab-check"));
+      void maybeLintUploadedAgainstLiveShards(file.name, text, null);
+    }
   }
   el.fileUpload.value = "";
 });

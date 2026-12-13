@@ -48,11 +48,13 @@
 use juris_core::date::{default_today, parse_iso_date};
 use juris_core::decimal::ExactDecimal;
 use juris_core::{
-    AuditReport, CheckedProgram, CodegenArtifact, CodegenTarget, CorpusIndex,
-    DelegationCascadeReport, LawyerReport, LintReport, StatuteGraph, SyncReport,
-    analyze_delegation_cascade, annotate_docx_bytes, audit_program, build_lawyer_report,
-    check_program, compile_program, lint_bill_against_corpus, lint_checked_program, lint_corpus,
-    parse_docx_bytes, parse_xml_str, sync_program_with_corpus,
+    ActCrosswalk, AuditReport, CheckedProgram, CodegenArtifact, CodegenTarget, CorpusIndex,
+    CrossTitleBackref, DelegationCascadeReport, LawyerReport, LintFinding, LintReport,
+    StatuteGraph, StatutoryCorpus, SyncReport, XmlSchemaKind, analyze_delegation_cascade,
+    annotate_docx_bytes, audit_program, baseline_finding_keys, build_lawyer_report, check_program,
+    compile_program, lint_bill_against_corpus, lint_bill_against_corpus_full, lint_checked_program,
+    lint_corpus, lint_corpus_structural_only, parse_docx_bytes, parse_xml_str,
+    referenced_usc_titles_with_crosswalk, sync_program_with_corpus,
 };
 use juris_eval::{
     DeonticSimulationResult, EvalOptions, EvalOutput, IntakeResult, TestReport, TimelineEvent,
@@ -1038,6 +1040,245 @@ pub fn lint_docx_bytes(bytes: &[u8], filename: &str) -> String {
     }
 }
 
+#[derive(Debug, Serialize)]
+struct DetectTitlesResponse {
+    ok: bool,
+    titles: Vec<String>,
+    error: Option<String>,
+}
+
+/// Detect canonical U.S. Code title keys (e.g. `["22", "50"]`) referenced or amended by a
+/// Congress Bill XML string so the browser playground can fetch only the needed U.S.C. shards.
+#[wasm_bindgen]
+pub fn detect_bill_usc_titles_source(bill_xml: &str, filename: &str) -> String {
+    let fname = normalize_filename(filename, "bill.xml");
+    match parse_xml_str(bill_xml, fname, &[]) {
+        Ok(bill) => {
+            let cw = ActCrosswalk::builtin_federal();
+            let titles: Vec<String> = referenced_usc_titles_with_crosswalk(&bill, &cw)
+                .into_iter()
+                .collect();
+            to_json(&DetectTitlesResponse {
+                ok: true,
+                titles,
+                error: None,
+            })
+        }
+        Err(err) => to_json(&DetectTitlesResponse {
+            ok: false,
+            titles: Vec::new(),
+            error: Some(err.to_string()),
+        }),
+    }
+}
+
+/// Detect canonical U.S. Code title keys referenced or amended by an uploaded `.docx` draft bill.
+#[wasm_bindgen]
+pub fn detect_docx_usc_titles_bytes(bytes: &[u8], filename: &str) -> String {
+    let fname = normalize_filename(filename, "draft.docx");
+    match parse_docx_bytes(bytes, fname) {
+        Ok(doc) => {
+            let cw = ActCrosswalk::builtin_federal();
+            let titles: Vec<String> = referenced_usc_titles_with_crosswalk(&doc, &cw)
+                .into_iter()
+                .collect();
+            to_json(&DetectTitlesResponse {
+                ok: true,
+                titles,
+                error: None,
+            })
+        }
+        Err(err) => to_json(&DetectTitlesResponse {
+            ok: false,
+            titles: Vec::new(),
+            error: Some(err.to_string()),
+        }),
+    }
+}
+
+fn merge_corpus_shards(shards_json_array: &str) -> Result<StatutoryCorpus, String> {
+    let shards: Vec<CorpusIndex> = serde_json::from_str(shards_json_array)
+        .map_err(|e| format!("invalid CorpusIndex shard array JSON: {e}"))?;
+    let mut merged = StatutoryCorpus::new("Live U.S. Code Shards", XmlSchemaKind::Uslm);
+    for idx in shards {
+        let part = idx.to_corpus();
+        merged.loaded_scopes.extend(part.loaded_scopes);
+        merged.source_files.extend(part.source_files);
+        for sid in part.section_order {
+            if !merged.provisions.contains_key(&sid) {
+                merged.section_order.push(sid);
+            }
+        }
+        for (id, node) in part.provisions {
+            merged.provisions.entry(id).or_insert(node);
+        }
+        merged.duplicate_ids.extend(part.duplicate_ids);
+    }
+    Ok(merged)
+}
+
+fn parse_optional_backrefs(
+    backrefs_json: &str,
+) -> Result<Option<BTreeMap<String, Vec<CrossTitleBackref>>>, String> {
+    if backrefs_json.trim().is_empty() {
+        return Ok(None);
+    }
+    serde_json::from_str::<BTreeMap<String, Vec<CrossTitleBackref>>>(backrefs_json)
+        .map(Some)
+        .map_err(|e| format!("invalid backrefs JSON: {e}"))
+}
+
+/// Lint a Congress Bill XML against one or more on-demand [`CorpusIndex`] U.S. Code title shards
+/// plus optional cross-title `backrefs.jidx.json`, returning Ramseyer Before/After diffs.
+#[wasm_bindgen]
+pub fn lint_bill_against_shards_source(
+    shards_json_array: &str,
+    bill_xml: &str,
+    bill_filename: &str,
+    backrefs_json: &str,
+) -> String {
+    let base = match merge_corpus_shards(shards_json_array) {
+        Ok(c) => c,
+        Err(err) => {
+            return to_json(&XmlLintResponse {
+                ok: false,
+                schema: None,
+                report: None,
+                text: None,
+                lean4_certificate: None,
+                error: Some(err),
+            });
+        }
+    };
+    let backrefs = match parse_optional_backrefs(backrefs_json) {
+        Ok(b) => b,
+        Err(err) => {
+            return to_json(&XmlLintResponse {
+                ok: false,
+                schema: None,
+                report: None,
+                text: None,
+                lean4_certificate: None,
+                error: Some(err),
+            });
+        }
+    };
+    let bname = normalize_filename(bill_filename, "bill.xml");
+    match parse_xml_str(bill_xml, bname, &[]) {
+        Ok(bill) => {
+            let cw = ActCrosswalk::builtin_federal();
+            let baseline = baseline_finding_keys(&lint_corpus_structural_only(&base));
+            let schema = format!("{} vs Live U.S.C. Shards", bill.schema);
+            let report = lint_bill_against_corpus_full(
+                &base,
+                &bill,
+                &baseline,
+                &cw,
+                backrefs.as_ref(),
+                None,
+            );
+            let text = report.render_text();
+            let cert = report.to_lean4_certificate("PlaygroundShardBillLint");
+            to_json(&XmlLintResponse {
+                ok: true,
+                schema: Some(schema),
+                report: Some(report),
+                text: Some(text),
+                lean4_certificate: Some(cert),
+                error: None,
+            })
+        }
+        Err(err) => to_json(&XmlLintResponse {
+            ok: false,
+            schema: None,
+            report: None,
+            text: None,
+            lean4_certificate: None,
+            error: Some(err.to_string()),
+        }),
+    }
+}
+
+/// Lint an uploaded `.docx` draft bill against one or more on-demand [`CorpusIndex`] U.S. Code
+/// title shards plus optional cross-title `backrefs.jidx.json`.
+#[wasm_bindgen]
+pub fn lint_docx_bill_against_shards_bytes(
+    shards_json_array: &str,
+    bytes: &[u8],
+    filename: &str,
+    backrefs_json: &str,
+) -> String {
+    let base = match merge_corpus_shards(shards_json_array) {
+        Ok(c) => c,
+        Err(err) => {
+            return to_json(&XmlLintResponse {
+                ok: false,
+                schema: None,
+                report: None,
+                text: None,
+                lean4_certificate: None,
+                error: Some(err),
+            });
+        }
+    };
+    let backrefs = match parse_optional_backrefs(backrefs_json) {
+        Ok(b) => b,
+        Err(err) => {
+            return to_json(&XmlLintResponse {
+                ok: false,
+                schema: None,
+                report: None,
+                text: None,
+                lean4_certificate: None,
+                error: Some(err),
+            });
+        }
+    };
+    let fname = normalize_filename(filename, "draft.docx");
+    match parse_docx_bytes(bytes, fname) {
+        Ok(doc) => {
+            let cw = ActCrosswalk::builtin_federal();
+            let baseline = baseline_finding_keys(&lint_corpus_structural_only(&base));
+            let schema = "DOCX vs Live U.S.C. Shards".to_string();
+            let report =
+                lint_bill_against_corpus_full(&base, &doc, &baseline, &cw, backrefs.as_ref(), None);
+            let text = report.render_text();
+            let cert = report.to_lean4_certificate("PlaygroundDocxShardLint");
+            to_json(&XmlLintResponse {
+                ok: true,
+                schema: Some(schema),
+                report: Some(report),
+                text: Some(text),
+                lean4_certificate: Some(cert),
+                error: None,
+            })
+        }
+        Err(err) => to_json(&XmlLintResponse {
+            ok: false,
+            schema: None,
+            report: None,
+            text: None,
+            lean4_certificate: None,
+            error: Some(err.to_string()),
+        }),
+    }
+}
+
+/// Annotate a Microsoft Word `.docx` archive with native Word margin comments for caller-supplied
+/// JSON findings (e.g., from `lint_docx_bill_against_shards_bytes` or `lint_docx_bytes`).
+#[wasm_bindgen]
+pub fn annotate_docx_with_findings_bytes_wasm(
+    bytes: &[u8],
+    filename: &str,
+    findings_json: &str,
+) -> Vec<u8> {
+    let fname = normalize_filename(filename, "draft.docx");
+    let Ok(findings) = serde_json::from_str::<Vec<LintFinding>>(findings_json) else {
+        return Vec::new();
+    };
+    annotate_docx_bytes(bytes, fname, &findings).unwrap_or_default()
+}
+
 /// Annotate a Microsoft Word `.docx` archive with native Word margin comments for every `juris lint`
 /// finding (`L001`–`L017`), returning the updated `.docx` bytes directly in the browser.
 ///
@@ -1424,6 +1665,32 @@ pure rule credit(income: Money<USD>, qualified: Bool) -> Money<USD> {
                 .iter()
                 .any(|f| f["code"] == "L001"),
             "annotated .docx must preserve original paragraphs and findings: {re_lint}"
+        );
+
+        // 5) On-demand multi-shard title detection + cross-title backrefs bill linting
+        let det: serde_json::Value =
+            serde_json::from_str(&detect_bill_usc_titles_source(bill_xml, "hr9086.xml")).unwrap();
+        assert_eq!(det["ok"], true, "{det}");
+        assert!(
+            det["titles"].as_array().unwrap().iter().any(|t| t == "22"),
+            "expected title 22 detected, got: {det}"
+        );
+        let shards_arr = format!("[{idx_json}]");
+        let shard_res: serde_json::Value = serde_json::from_str(&lint_bill_against_shards_source(
+            &shards_arr,
+            bill_xml,
+            "hr9086.xml",
+            "",
+        ))
+        .unwrap();
+        assert_eq!(shard_res["ok"], true, "{shard_res}");
+        assert!(
+            shard_res["report"]["findings"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|f| f["code"] == "L010"),
+            "expected L010 via multi-shard lint, got: {shard_res}"
         );
     }
 
