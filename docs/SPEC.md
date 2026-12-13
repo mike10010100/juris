@@ -1,6 +1,6 @@
-# The `juris` Language & Verification Specification (v1.3)
+# The `juris` Language & Verification Specification (v2.0)
 
-This specification defines the syntax, static semantics, runtime evaluation rules, production code generation, formal verification encodings, diagnostic codes, and backend soundness boundaries for **`juris` 1.x** (current release: **`1.3.0`**).
+This specification defines the syntax, static semantics, runtime evaluation rules, adaptive intake semantics, contestable HTTP decision engine, production SDK code generation, formal verification encodings, diagnostic codes, and backend soundness boundaries for **`juris` 2.x** (current release: **`2.0.0`**).
 
 ---
 
@@ -46,6 +46,7 @@ Item          := ImportDecl
                | EnumDecl
                | RuleDecl
                | FixpointDecl
+               | InterpretationDecl
                | HoldingDecl
                | RepealDecl
                | DeonticDecl
@@ -55,7 +56,8 @@ Item          := ImportDecl
 
 ImportDecl    := "import" StringLit [ "as" Ident ] ";" ;
 
-AuthorityDecl := "authority" AuthorityLevel [ "non_derogable" ] ";" ;
+PreemptionMode := "non_derogable" | "floor" | "ceiling" | "field" ;
+AuthorityDecl := "authority" AuthorityLevel [ PreemptionMode ] ";" ;
 AuthorityLevel:= "Constitution"
                | "Statute" "(" ( "Federal" | "State" [ ":" Ident ] | "Local" | Ident ) ")"
                | "Regulation" [ "(" ( "Federal" [ ":" Ident ] | "State" [ ":" Ident ] | Ident ) ")" ]
@@ -78,13 +80,21 @@ FixpointDecl  := [ CiteAttr ] [ "pure" ] "fixpoint" Ident "(" [ ParamList ] ")"
 FixpointHeader:= "max_iters" IntLit
                | "tolerance" ( DecimalLit | IntLit ) ;
 
+SourceAttr    := "#[" ( "cite" | "usc" | "cfr" | "provision_hash" ) "(" StringLit ")" "]" ;
+
 RuleHeader    := "effective" DateLit ".." [ DateLit ]
                | "enacted" DateLit
                | "overrides" Ident
                | "amends" Ident
                | "follows" Ident { "," Ident }
+               | "delegated_by" QualifiedIdent { "," QualifiedIdent }
                | "grandfather_if" Expr
-               | "cite" StringLit ;
+               | "cite" StringLit
+               | PreemptionMode ;
+
+InterpretationDecl := { SourceAttr } "interpretation" Ident "of" Ident
+                      [ "by" StringLit ] { RuleHeader }
+                      "(" [ ParamList ] ")" "->" TypeExpr [ EffectClause ] Block ;
 
 EffectClause  := "!" EffectItem { "+" EffectItem } ;
 EffectItem    := "Discretionary" "<" Ident ">"
@@ -109,10 +119,11 @@ CourtTier     := "SupremeCourt"
 RepealDecl    := "repeals" Ident [ "effective" DateLit ] [ "enacted" DateLit ]
                  [ "grandfather_if" Expr ] ";" ;
 
-DeonticDecl   := [ CiteAttr ] "deontic" Ident "(" [ ParamList ] ")" "{" { ClauseDecl } "}" ;
-ClauseDecl    := ( "obligation" | "permission" | "prohibition" ) Ident ":"
+DeonticDecl   := { SourceAttr } "deontic" Ident "(" [ ParamList ] ")" { RuleHeader } "{" { ClauseDecl } "}" ;
+ClauseDecl    := ( "obligation" | "permission" | "prohibition" | "power" | "immunity" ) Ident ":"
                  "bearer" Expr
-                 ( "must" | "may" | "must_not" ) Ident
+                 [ "beneficiary" Expr ]
+                 ( "must" | "may" | "must_not" | "delegates" | "may_enact" | "immune_from" ) Ident
                  [ "when" Expr ]
                  [ "within" Expr ]
                  [ "on_breach" "=>" BreachAction { "," BreachAction } ]
@@ -307,12 +318,14 @@ Supported corpus inputs for `juris lint` / `juris index`: OLRC USLM U.S. Code XM
 
 ---
 
-## 10. `1.x` Compatibility & Stability Guarantees
+## 10. `2.x` Compatibility, HTTP Engine & Stability Guarantees
 
-Starting with `v1.0.0`, `juris` commits to the following stability contracts across all `1.x` releases:
+Starting with `v1.0.0` and continuing through `v2.0.0`, `juris` commits to the following stability contracts across all `2.x` releases:
 
-1. **Source Language Compatibility**: Valid `1.0` `.law` and `.law.md` programs remain valid across `1.x` minor releases; new syntax is strictly additive.
-2. **CLI `--json` Contracts**: Existing top-level JSON keys produced by `check`, `audit`, `verify`, `eval`, `graph`, `diff`, `lint`, `explain`, `optimize`, `hunt`, `compile`, and `report` will not be removed or incompatibly retyped in `1.x` (additive fields only; verified by `integration_e2e.rs`).
-3. **MCP Tool Contracts**: All 16 MCP tools (`juris_abduce`, `juris_audit`, `juris_check`, `juris_compile`, `juris_diff`, `juris_eval`, `juris_explain`, `juris_export_lean`, `juris_graph`, `juris_hunt`, `juris_ingest`, `juris_lint`, `juris_optimize`, `juris_report`, `juris_simulate_deontic`, `juris_verify`) maintain backward-compatible names and input schemas across `1.x`.
-4. **LSP Protocol Compatibility**: `juris lsp` conforms to LSP 3.17 `Content-Length` stdio framing.
-5. **Engineering Invariants**: `#![forbid(unsafe_code)]`, zero production panics, zero `sorry`s in exported Lean 4 proofs, and transparent boundedness reporting remain mandatory across all `1.x` releases.
+1. **Source Language Compatibility**: Valid `1.x` and `2.0` `.law` and `.law.md` programs remain valid across `2.x` minor releases; new syntax is strictly additive.
+2. **CLI `--json` Contracts**: Existing top-level JSON keys produced by `check`, `audit`, `verify`, `eval`, `graph`, `diff`, `lint`, `explain`, `optimize`, `hunt`, `compile`, `report`, `exposure`, `cascade`, `sync`, `attest`, and `watch` will not be removed or incompatibly retyped in `2.x` (additive fields only; verified by `integration_e2e.rs` and milestone suites).
+3. **Contestable Decision Engine HTTP/1.1 API (`juris serve`)**: Exposes `GET /health`, `GET /schema`, `POST /intake` (Kleene 3-valued minimal-fact adaptive intake), `POST /decide` (exact-decimal evaluation with proof traces and `NeedsAdjudication` escalation), and `POST /recourse` (Z3 counterfactual abduction for adverse rulings) over pure-Rust `#![forbid(unsafe_code)]` HTTP/1.1 with 1 MiB body limits and 10s socket timeouts.
+4. **Packaged SDK Output (`juris compile --package`)**: Emits zero-runtime-dependency, exact-decimal Python (`pyproject.toml` + `unittest`), TypeScript (`package.json` + `node:test`), and Rust (`Cargo.toml` + `#[test]`) SDKs bundled with Z3-synthesized boundary test suites.
+5. **MCP Tool Contracts**: All 21 MCP tools (`juris_abduce`, `juris_attest`, `juris_audit`, `juris_cascade`, `juris_check`, `juris_compile`, `juris_diff`, `juris_eval`, `juris_explain`, `juris_export_lean`, `juris_exposure`, `juris_graph`, `juris_hunt`, `juris_ingest`, `juris_intake`, `juris_lint`, `juris_optimize`, `juris_report`, `juris_simulate_deontic`, `juris_sync`, `juris_verify`) maintain backward-compatible names and input schemas across `2.x`.
+6. **LSP Protocol Compatibility**: `juris lsp` conforms to LSP 3.17 `Content-Length` stdio framing.
+7. **Engineering Invariants**: `#![forbid(unsafe_code)]`, zero production panics, zero `sorry`s in exported Lean 4 proofs, and transparent boundedness reporting remain mandatory across all `2.x` releases.

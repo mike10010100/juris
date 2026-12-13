@@ -4,6 +4,31 @@ All notable changes to `juris` are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and `juris` adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html) starting at `1.0.0`.
 
+## [2.0.0] - 2026-12-13
+
+### Added
+- **Kleene 3-Valued Minimal-Fact Adaptive Intake Solver (`crates/juris-eval/src/intake.rs`, `juris_intake` MCP, `intake_source` WASM)**:
+  - New `next_questions` and `rule_input_schema` APIs evaluate any legal rule under partial JSON facts using strong Kleene 3-valued logic, recursively expanding omitted struct parameters into per-field `Unknown` leaves so evaluation short-circuits at the earliest decisive guard and **never asks legally irrelevant questions**.
+  - Returns typed, UI-ready `IntakeQuestion` metadata (`field`, `param`, `subpath`, `ty`, `input_kind`, discrete `choices`, plain-English `prompt`, and `decisive` flag) ordered by AST evaluation order, alongside `known_inputs_count`, `total_fields_count`, `skipped_questions_count`, controlling statutory citations, and full Kleene proof traces.
+- **Pure-Rust Contestable Automated Decision Engine (`juris serve`, `crates/juris-cli/src/serve.rs`)**:
+  - New `juris serve <PATH> [--bind 127.0.0.1:8080] [--as-of YYYY-MM-DD] [--court COURT]` subcommand launches a zero-dependency, `#![forbid(unsafe_code)]` HTTP/1.1 microservice directly from any `.law`, `.law.md`, or `juris.toml` package (with 1 MiB body caps, 10s socket timeouts, and CORS headers):
+    - `GET /health` — liveness, version, loaded rules, and active defaults.
+    - `GET /schema` — complete flattened typed input/output schema for every rule.
+    - `POST /intake` — one Kleene minimal-fact adaptive intake step (`next_questions`).
+    - `POST /decide` — deterministic exact-decimal evaluation with full proof trace, controlling citations, safe harbors, and structured `NeedsAdjudication` escalation.
+    - `POST /recourse` — formal Z3 counterfactual abduction (`juris explain` over HTTP) returning the exact minimal factual change required to flip an adverse determination (`target` outcome) for legally contestable due-process notices.
+- **Ready-to-Ship Python, TypeScript, and Rust SDK Packages (`juris compile --package <DIR>`, `crates/juris-core/src/codegen/package.rs`)**:
+  - Extended `juris compile` with `--package <OUT_DIR>`, `--package-name <NAME>`, and `--no-tests` to emit complete, zero-runtime-dependency, immediately testable packages bundled with Z3-synthesized boundary test suites (`juris attest`):
+    - **Python**: `pyproject.toml`, `src/<pkg>/__init__.py`, `src/<pkg>/rules.py` (`decimal.Decimal`), `tests/test_rules.py` (`unittest`), `README.md`.
+    - **TypeScript**: `package.json`, `tsconfig.json`, `src/index.ts` (exact 6-decimal `bigint`), `tests/rules.test.ts` (`node:test`), `README.md`.
+    - **Rust**: `Cargo.toml`, `src/lib.rs` (`#![forbid(unsafe_code)]`, `JurisDec(i128)` + `#[cfg(test)]` Z3 boundary tests), `README.md`.
+- **Interactive Adaptive Intake Tab in the WebAssembly Playground (`playground/`, `crates/juris-wasm`)**:
+  - Added an accessible **Adaptive Intake** tab (`#tab-intake` / `#panel-intake`) backed by `intake_source` in WASM with semantic `<form>`, `<fieldset>`/`<legend>` radio controls for 2–5 choices, `<select>` for 6+, `inputmode` numeric keyboards, `aria-live="polite"` status updates, `:focus-visible` outlines, and live Kleene short-circuiting counters.
+
+### Changed
+- **MCP Server Expansion**: grew from 20 to **21 tools** with `juris_intake`.
+- **Major Release Milestone (`2.0.0`)**: culminates the 4-milestone statutory-engineering roadmap (`v1.4.0` 3-layer Bills→U.S.C.→eCFR CI → `v1.5.0` 3D preemption, statutory ambiguity `MaxSMT` exposure & Hohfeldian delegation cascades → `v1.6.0` clause-bound XML drift sync & Z3 boundary attestation → `v2.0.0` Kleene adaptive intake, contestable `juris serve` decision engine & Z3-tested Python/TypeScript/Rust SDK packages) while maintaining 100% backward compatibility for valid `1.x` `.law` / `.law.md` programs.
+
 ## [1.6.0] - 2026-12-13
 
 ### Added

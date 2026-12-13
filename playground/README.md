@@ -6,6 +6,7 @@ Zero-install, 100% client-side interactive browser playground powered by `crates
 
 ## Features
 
+- **Adaptive Intake** tab (`intake_source`) running strong Kleene 3-valued minimal-fact questioning in the browser—automatically short-circuiting and skipping legally irrelevant questions once facts are decisive
 - Live syntax/type/authority/precedent checking + structural lint (`L001`–`L012`) with **Ramseyer Before/After redline diff cards**
 - **Plain-English Lawyer Brief** tab (`juris report`) with rule-by-rule decision tables and statutory citations
 - **Production Code Compiler** tab (`juris compile`) targeting zero-dependency exact-decimal **Python**, **TypeScript**, and **Rust** (with one-click copy)
@@ -13,7 +14,7 @@ Zero-install, 100% client-side interactive browser playground powered by `crates
 - Kleene 3-valued partial-fact & forum-aware evaluation (`juris eval`)
 - In-file `test "..." { ... }` execution (`juris test`)
 - Event-driven deontic contract timeline simulator (`juris simulate`)
-- Legal Soundness Audit (`juris audit`)
+- Legal Soundness Audit (`juris audit`), Hohfeldian delegation cascade analysis (`cascade_source`), and clause-bound XML drift sync (`sync_source`)
 - Statutory & case-law precedent graphs (Text / Mermaid / DOT)
 - Zero-`sorry` Lean 4.36 formalization export (`juris export --target lean4`)
 - Live official legislative XML & Word linting: USLM 2.0 Public Laws, **H.R. 9086 vs. 22 U.S.C. live Ramseyer bill simulation**, **OASIS LegalDocML Akoma Ntoso**, eCFR, and client-side **`Open File…`** upload for **`.docx`**, `.xml`, `.law`, and `.law.md`

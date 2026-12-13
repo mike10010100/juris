@@ -77,7 +77,9 @@ pub mod xml_ingest;
 
 pub use audit::{AuditReport, audit_program};
 pub use checker::{CheckDiagnostic, ModuleCheckInput, check_program, check_program_units};
-pub use codegen::{CodegenArtifact, CodegenTarget, compile_program};
+pub use codegen::{
+    CodegenArtifact, CodegenTarget, CodegenTestCase, PackageFile, compile_package, compile_program,
+};
 pub use decimal::ExactDecimal;
 pub use delegation::{
     CascadeImpact, DelegationCascadeReport, analyze_delegation_cascade, is_internal_delegation_ref,

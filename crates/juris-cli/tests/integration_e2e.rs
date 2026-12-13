@@ -387,6 +387,7 @@ fn mcp_server_contract_and_14_tool_schemas_are_stable() {
         "juris_graph",
         "juris_hunt",
         "juris_ingest",
+        "juris_intake",
         "juris_lint",
         "juris_optimize",
         "juris_report",
@@ -399,7 +400,7 @@ fn mcp_server_contract_and_14_tool_schemas_are_stable() {
     let actual_tools: BTreeSet<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
     assert_eq!(
         actual_tools, expected_tools,
-        "MCP 20-tool schema drift detected!"
+        "MCP 21-tool schema drift detected!"
     );
     for tool in tools {
         assert!(!tool["description"].as_str().unwrap_or("").is_empty());

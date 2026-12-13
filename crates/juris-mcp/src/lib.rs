@@ -43,7 +43,8 @@ use juris_core::{
     render_lawyer_report, sync_program_with_bill, sync_program_with_corpus,
 };
 use juris_eval::{
-    EvalOptions, EvalVal, OracleMap, TimelineEvent, Value, eval_rule_from_json, simulate_deontic,
+    EvalOptions, EvalVal, OracleMap, TimelineEvent, Value, eval_rule_from_json, next_questions,
+    simulate_deontic,
 };
 use juris_lean::{export_lean4, verify_lean4};
 use juris_smt::{
@@ -457,6 +458,24 @@ fn tool_schemas() -> JsonValue {
                     "max_domain": { "type": "string", "description": "Upper numeric bound for unbounded parameters (default 1000000)" },
                     "max_scenarios": { "type": "integer", "description": "Maximum minimal scenarios per rule (default 24)" }
                 }
+            }
+        },
+        {
+            "name": "juris_intake",
+            "description": "Run one Kleene 3-valued minimal-fact adaptive intake step (`next_questions`), returning either a short-circuited legal determination (`Resolved` / `NeedsAdjudication`) or ONLY the exact minimal next decisive question(s) still affecting the outcome.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string" },
+                    "source": { "type": "string" },
+                    "filename": { "type": "string" },
+                    "rule": { "type": "string", "description": "Target rule name" },
+                    "inputs": { "type": "object", "description": "Partial JSON facts already collected" },
+                    "event_date": { "type": "string" },
+                    "as_of": { "type": "string" },
+                    "court": { "type": "string" }
+                },
+                "required": ["rule"]
             }
         }
     ])
@@ -1111,6 +1130,31 @@ fn handle_tool_call(params: &JsonValue) -> Result<JsonValue, (i32, String)> {
             }
             Ok(payload)
         })(),
+        "juris_intake" => (|| {
+            let checked = load_checked(&args)?;
+            let rule = args
+                .get("rule")
+                .and_then(JsonValue::as_str)
+                .ok_or("missing `rule`")?;
+            let inputs = args
+                .get("inputs")
+                .and_then(JsonValue::as_object)
+                .cloned()
+                .unwrap_or_default();
+            let mut opts = EvalOptions::default();
+            if let Some(ed) = args.get("event_date").and_then(JsonValue::as_str) {
+                opts.event_date = parse_iso_date(ed)?;
+            }
+            if let Some(ao) = args.get("as_of").and_then(JsonValue::as_str) {
+                opts.as_of = parse_iso_date(ao)?;
+            }
+            opts.court = args
+                .get("court")
+                .and_then(JsonValue::as_str)
+                .map(ToString::to_string);
+            let res = next_questions(&checked, rule, &inputs, opts).map_err(|e| e.to_string())?;
+            serde_json::to_value(&res).map_err(|e| format!("serialization error: {e}"))
+        })(),
         other => return Err((-32602, format!("Unknown tool: {other}"))),
     };
 
@@ -1206,7 +1250,7 @@ mod tests {
         assert_eq!(init["result"]["serverInfo"]["name"], "juris-mcp");
 
         let list = handle_request(&json!({"jsonrpc":"2.0","id":2,"method":"tools/list"})).unwrap();
-        assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 20);
+        assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 21);
 
         let compile_resp = handle_request(&json!({
             "jsonrpc": "2.0",
