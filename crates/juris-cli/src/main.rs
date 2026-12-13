@@ -22,22 +22,22 @@ use juris_core::{
     ActCrosswalk, BaselineKey, BatchLintReport, CheckedProgram, CodegenTarget, GlobalStatusIndex,
     IngestOptions, LintReport, ReportFormat, StatuteGraph, StatutoryCorpus, WatchReport,
     XmlSchemaKind, analyze_delegation_cascade, audit_program, baseline_finding_keys,
-    build_lawyer_report, build_usc_and_ecfr_index, compile_program, corpus_to_law_md,
-    discover_usc_title_files, lint_bill_against_corpus_full,
+    bound_usc_title_keys, build_lawyer_report, build_usc_and_ecfr_index, compile_program,
+    corpus_to_law_md, discover_usc_title_files, lint_bill_against_corpus_full,
     lint_bill_against_corpus_with_crosswalk, lint_checked_program, lint_corpus,
     lint_corpus_with_global_index, lint_ecfr_against_usc_index, load_and_check_path,
     load_backrefs_from_index, load_corpus_from_index, load_ecfr_backrefs_from_index,
     parse_docx_file, parse_xml_file, parse_xml_str, referenced_usc_titles_with_crosswalk,
-    render_lawyer_report,
+    render_lawyer_report, sync_program_with_bill, sync_program_with_corpus,
 };
 use juris_eval::{
     EvalOptions, OracleMap, TimelineEvent, Value, eval_rule_from_json, run_tests, simulate_deontic,
 };
 use juris_lean::{export_lean4, verify_lean4};
 use juris_smt::{
-    DiffOptions, ExposureOptions, HuntOptions, OptimizeDirection, OptimizeOutcome,
-    RuleOptimizeOptions, abduce_rule, analyze_exposure, diff_programs, explain_rule, hunt_program,
-    optimize_program, optimize_rule, verify_program,
+    AttestFormat, AttestOptions, DiffOptions, ExposureOptions, HuntOptions, OptimizeDirection,
+    OptimizeOutcome, RuleOptimizeOptions, abduce_rule, analyze_exposure, attest_program,
+    diff_programs, explain_rule, hunt_program, optimize_program, optimize_rule, verify_program,
 };
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::{Path, PathBuf};
@@ -422,6 +422,49 @@ enum Commands {
         #[arg(long = "vacate", required = true)]
         vacate: Vec<String>,
         /// Output structured JSON cascade report
+        #[arg(long)]
+        json: bool,
+    },
+    /// Check clause-bound `.law`/`.law.md` rules (`#[usc(...)]`/`#[cfr(...)]`) for statutory drift or pending-bill impact
+    Sync {
+        /// `.law`/`.law.md` file, `juris.toml` manifest, or package directory
+        file: PathBuf,
+        /// Official XML corpus file (USLM U.S. Code, eCFR, or Akoma Ntoso) to sync against
+        #[arg(long)]
+        corpus: Option<PathBuf>,
+        /// Directory of OLRC U.S. Code XML files (`usc*.xml`) for lazy title loading
+        #[arg(long)]
+        usc_dir: Option<PathBuf>,
+        /// Compact pre-built structural index file or sharded directory (`juris index`)
+        #[arg(long)]
+        index: Option<PathBuf>,
+        /// Optional pending Congress.gov Bill XML to check for direct amendment impacts on bound clauses
+        #[arg(long)]
+        bill: Option<PathBuf>,
+        /// Output structured JSON sync report
+        #[arg(long)]
+        json: bool,
+    },
+    /// Synthesize minimal Z3 boundary attestation scenarios (Markdown/HTML attorney checklist or `.law` tests)
+    Attest {
+        /// `.law`/`.law.md` file, `juris.toml` manifest, or package directory
+        file: PathBuf,
+        /// Optional single rule name to attest
+        #[arg(long)]
+        rule: Option<String>,
+        /// Output format: `markdown` (default), `html`, or `tests` (exportable `.law` `test` blocks)
+        #[arg(long, default_value = "markdown")]
+        format: String,
+        /// Upper numeric domain bound for unbounded parameters (e.g. `1000000`)
+        #[arg(long, default_value = "1000000")]
+        max_domain: String,
+        /// Maximum deduplicated boundary scenarios per rule
+        #[arg(long, default_value_t = 24)]
+        max_scenarios: usize,
+        /// Optional output file path (writes to stdout if omitted)
+        #[arg(short, long)]
+        output: Option<PathBuf>,
+        /// Output structured JSON attestation report
         #[arg(long)]
         json: bool,
     },
@@ -1616,6 +1659,117 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
                 println!("{}", to_pretty_json(&report)?);
             } else {
                 print!("{}", report.render_pretty());
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+
+        Commands::Sync {
+            file,
+            corpus,
+            usc_dir,
+            index,
+            bill,
+            json,
+        } => {
+            let prog = load_program(&file)?;
+            let wanted_titles: BTreeSet<String> = bound_usc_title_keys(&prog).into_iter().collect();
+
+            let base_corpus = if let Some(cpath) = &corpus {
+                parse_legislative_file(cpath, &[])?
+            } else if let Some(idx_path) = &index {
+                let filter = if wanted_titles.is_empty() {
+                    None
+                } else {
+                    Some(&wanted_titles)
+                };
+                let (_loaded, c) = load_corpus_from_index(idx_path, filter)?;
+                c
+            } else if let Some(udir) = &usc_dir {
+                let title_files = discover_usc_title_files(udir).map_err(|e| e.to_string())?;
+                let mut merged = StatutoryCorpus::new(
+                    format!("U.S. Code ({})", udir.display()),
+                    XmlSchemaKind::Uslm,
+                );
+                for (tkey, tpath) in title_files {
+                    if wanted_titles.is_empty() || wanted_titles.contains(&tkey) {
+                        let part = parse_xml_file(&tpath, &[]).map_err(|e| e.to_string())?;
+                        merged.merge(part);
+                    }
+                }
+                merged
+            } else {
+                return Err(
+                    "provide one of --corpus <XML>, --usc-dir <DIR>, or --index <PATH>".to_string(),
+                );
+            };
+
+            let report = if let Some(bill_path) = &bill {
+                let bill_corpus = parse_legislative_file(bill_path, &[])?;
+                sync_program_with_bill(
+                    &prog,
+                    &base_corpus,
+                    &bill_corpus,
+                    &ActCrosswalk::builtin_federal(),
+                )
+            } else {
+                sync_program_with_corpus(&prog, &base_corpus)
+            };
+
+            if json {
+                println!("{}", to_pretty_json(&report)?);
+            } else {
+                print!("{}", report.render_pretty());
+            }
+            Ok(if report.is_clean() {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::from(2)
+            })
+        }
+
+        Commands::Attest {
+            file,
+            rule,
+            format,
+            max_domain,
+            max_scenarios,
+            output,
+            json,
+        } => {
+            let fmt = AttestFormat::parse(&format).ok_or_else(|| {
+                format!("unsupported attest format `{format}` (expected markdown, html, or tests)")
+            })?;
+            let prog = load_program(&file)?;
+            let parsed_max = ExactDecimal::parse(
+                &max_domain
+                    .trim()
+                    .trim_start_matches('$')
+                    .replace([',', '_'], ""),
+            )?;
+            let opts = AttestOptions {
+                rule_filter: rule,
+                max_domain: parsed_max,
+                max_scenarios_per_rule: max_scenarios,
+                ..Default::default()
+            };
+            let report = attest_program(&prog, &opts);
+            let rendered = if json {
+                to_pretty_json(&report)?
+            } else {
+                report.render(fmt)
+            };
+            if let Some(out_path) = output {
+                std::fs::write(&out_path, &rendered)
+                    .map_err(|e| format!("failed to write `{}`: {e}", out_path.display()))?;
+                println!(
+                    "Wrote boundary attestation ({}) to `{}` ({} scenario(s) across {} rule(s)).",
+                    if json { "json" } else { &format },
+                    out_path.display(),
+                    report.total_scenarios,
+                    report.rules_attested
+                );
+            } else {
+                print!("{rendered}");
             }
             Ok(ExitCode::SUCCESS)
         }

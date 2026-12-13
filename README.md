@@ -22,6 +22,8 @@
 - **First-Class Statutory Ambiguity (`interpretation`) & Z3 `MaxSMT` Exposure (`juris exposure`):** Model competing agency, textualist, or litigant readings of ambiguous statutes side-by-side; Z3 SAT proves equivalence or synthesizes concrete flip witnesses while Z3 `Optimize` (`MaxSMT`) quantifies worst-case directional dollar/liability exposure in both directions.
 - **Hohfeldian `power` / `immunity` & Delegation Cascades (`juris cascade`):** Model second-order legal powers (`delegates`), constitutional/statutory immunities (`immune_from`, statically enforced via `E0306`), and `delegated_by` chains; trace multi-hop vacatur blast radius across rules, agencies, and interpretations (`juris cascade --vacate ...`).
 - **Exact-Decimal Production Codegen (`juris compile`):** Compiles checked `.law` / `.law.md` rules into zero-dependency, exact-decimal **Python** (`decimal.Decimal`), **TypeScript** (6-decimal `bigint`), and **Rust** (`#![forbid(unsafe_code)]`, `JurisDec(i128)`) with bit-for-bit micro-dollar runtime parity against `juris-eval`.
+- **Clause-Bound `.law.md` ↔ Official XML Drift Synchronization (`juris sync`):** Pin encoded rules directly to official USLM/eCFR URIs (`#[usc("/us/usc/...")]`, `#[cfr("/us/cfr/...")]`, `#[provision_hash("...")]`); detect statutory text drift, repeals, or pending-bill amendment impacts automatically across full U.S. Code indexes or live bills.
+- **Z3 Minimal Boundary Attestation (`juris attest`):** Automatically synthesize a minimal attorney-auditable set of concrete boundary cases (both sides of every statutory numeric threshold cliff, every branch, safe harbor, and discretionary escalation), evaluated via `juris-eval` into Markdown checklists, printable HTML sign-off worksheets, or ready-to-run `.law` regression `test` blocks.
 - **Plain-English Lawyer Review Packets (`juris report`):** Renders checked statutes into attorney-auditable Markdown or standalone printable HTML briefs with branch-by-branch decision tables, statutory citations, safe harbors, discretionary escalation points, and optional Z3 verification results (`--with-z3`).
 - **Rust-`unsafe`-Style `discretionary` Boundaries:** Effect-tracked blocks (`! Discretionary<Adjudicator>`) with bounded return types, deterministic `safe_harbor` fast paths, structured `NeedsAdjudication` runtime escalation, `cargo-geiger`-style `juris audit` reporting, and worst-case symbolic verification in SMT.
 - **Kleene 3-Valued Partial Info & Abduction:** Native `Unknown` propagation with lazy relevance pruning, minimal missing-fact reporting, and SMT-backed `juris abduce` ("what-if") solving.
@@ -37,7 +39,7 @@
 - **Plain-Language Challengeable Explanations (`juris explain`):** Combines `juris-eval` proof traces (controlling citations, safe harbors, discretionary escalation) with single-factor & multi-factor Z3 counterfactual abduction to show the minimal factual/evidentiary delta that flips an adverse legal determination.
 - **Automated Statutory Loophole & Dead-Law Hunter (`juris hunt`):** Zero-config Z3 SAT & `MaxSMT` sweep over any statute or package without requiring hand-written `verify` or `optimize` blocks—proving dead branches (`H001`), vacuous guards (`H002`), shadowed safe harbors (`H003`), unreachable discretionary blocks (`H004`), benefit cliffs (`H005`), >100% marginal tax spikes (`H006`), and entity/income-splitting arbitrage (`H007`) via exact 4-point Cauchy non-additivity.
 - **Case-Law Precedent, Court Hierarchy & Circuit-Split Verification (`holding`):** First-class `holding` declarations with `SupremeCourt > Appellate(Circuit) > Trial(District)` stare decisis (`E0701`–`E0704`), `overrules`, `follows`, `distinguishes`, and statutory `abrogated_by`; transitive zombie-precedent auditing (`L012` / `verify { no_zombie_precedent }`); Z3 symbolic appellate circuit-split witness synthesis (`verify { no_circuit_split }`); bitemporal forum-aware `juris eval --court`; precedent edges in `juris graph`; and zero-`sorry` Lean 4.36 precedent proofs.
-- **Zero-`sorry` Lean 4 Export, Canonical Formatter, LSP, VS Code, WebAssembly Playground & MCP:** Built-in SMT-LIB2 verifier (`z3`/`cvc5` or `uv` `z3-solver`), zero-`sorry` Lean 4.36+ proof synthesizer & kernel verifier (`juris export --target lean4 --verify`), comment- & Markdown-preserving canonical formatter (`juris fmt`), recovering parser with multi-span cross-file diagnostics, pure-Rust stdio Language Server (`juris lsp`) + VS Code extension ([editors/vscode/](editors/vscode/README.md)), zero-install [WebAssembly Browser Playground](https://mike10010100.github.io/juris/) ([playground/](playground/README.md) + `crates/juris-wasm`), and an 18-tool stdio MCP server (`juris mcp`).
+- **Zero-`sorry` Lean 4 Export, Canonical Formatter, LSP, VS Code, WebAssembly Playground & MCP:** Built-in SMT-LIB2 verifier (`z3`/`cvc5` or `uv` `z3-solver`), zero-`sorry` Lean 4.36+ proof synthesizer & kernel verifier (`juris export --target lean4 --verify`), comment- & Markdown-preserving canonical formatter (`juris fmt`), recovering parser with multi-span cross-file diagnostics, pure-Rust stdio Language Server (`juris lsp`) + VS Code extension ([editors/vscode/](editors/vscode/README.md)), zero-install [WebAssembly Browser Playground](https://mike10010100.github.io/juris/) ([playground/](playground/README.md) + `crates/juris-wasm`), and a 20-tool stdio MCP server (`juris mcp`).
 
 ## Quick Start
 
@@ -167,8 +169,13 @@ cargo build --release
 ./target/release/juris compile examples/08_us_tax_benefit_cliff_stack --target typescript --output tax_engine.ts
 ./target/release/juris compile examples/08_us_tax_benefit_cliff_stack --target rust --output tax_engine.rs
 
-# Generate a plain-English attorney review packet & decision tables (Markdown or printable HTML)
+# Generate a plain-English attorney review packet & Z3 minimal boundary attestation worksheet / regression tests
 ./target/release/juris report examples/08_us_tax_benefit_cliff_stack --format html --output review_brief.html
+./target/release/juris attest examples/08_us_tax_benefit_cliff_stack --rule irc_32_eitc --format markdown
+./target/release/juris attest examples/08_us_tax_benefit_cliff_stack --rule irc_32_eitc --format tests
+
+# Sync clause-bound `.law.md` rules (`#[usc(...)]` + `#[provision_hash(...)]`) against live XML or pending bills
+# ./target/release/juris sync my_statute.law.md --index ./usc_index --bill BILLS-119hr930ih.xml
 
 # Build a compact 3-layer sharded index (58 U.S. Code titles + eCFR `<AUTH>` & CFR→U.S.C. links), then lint bills or run Congress CI
 # ./target/release/juris index --usc-dir ./usc_all --ecfr-dir ./ecfr --output ./usc_index --sharded
@@ -181,7 +188,7 @@ cargo build --release
 # Format `.law` / `.law.md` files canonically (preserving comments & Markdown prose)
 ./target/release/juris fmt examples/01_us_tax_code/irc_tax_showcase.law.md --stdout
 
-# Start the Language Server Protocol (LSP) server or AI-native 18-tool MCP server over stdio
+# Start the Language Server Protocol (LSP) server or AI-native 20-tool MCP server over stdio
 ./target/release/juris lsp
 ./target/release/juris mcp
 ```

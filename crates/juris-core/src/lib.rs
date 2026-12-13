@@ -68,6 +68,8 @@ pub mod manifest;
 pub mod precedent;
 /// Plain-English attorney review packets and branch-by-branch decision tables (`juris report`).
 pub mod report;
+/// Clause-level `.law` / `.law.md` ↔ official XML statutory drift & bill-impact synchronization (`juris sync`).
+pub mod sync;
 /// Canonical resolved type representation and evidentiary lattice subtyping.
 pub mod types;
 /// Streaming official legislative XML ingester (OLRC USLM, Congress.gov Bill DTD, and eCFR).
@@ -106,6 +108,10 @@ pub use precedent::{
 };
 pub use report::{
     DecisionRow, LawyerReport, ReportFormat, RuleBrief, build_lawyer_report, render_lawyer_report,
+};
+pub use sync::{
+    SyncItem, SyncReport, SyncStatus, bound_usc_title_keys, compute_provision_hash,
+    provision_node_hash, sync_program_with_bill, sync_program_with_corpus,
 };
 pub use types::Ty;
 pub use xml_ingest::{
