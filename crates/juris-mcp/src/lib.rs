@@ -36,9 +36,10 @@
 use juris_core::date::{default_today, parse_iso_date};
 use juris_core::decimal::ExactDecimal;
 use juris_core::{
-    CheckedProgram, IngestOptions, StatuteGraph, StatutoryCorpus, XmlSchemaKind, audit_program,
-    check_program, corpus_to_law_md, lint_bill_against_corpus, lint_checked_program, lint_corpus,
-    load_and_check_path, parse_xml_file, parse_xml_str,
+    CheckedProgram, CodegenTarget, IngestOptions, ReportFormat, StatuteGraph, StatutoryCorpus,
+    XmlSchemaKind, audit_program, build_lawyer_report, check_program, compile_program,
+    corpus_to_law_md, lint_bill_against_corpus, lint_checked_program, lint_corpus,
+    load_and_check_path, parse_xml_file, parse_xml_str, render_lawyer_report,
 };
 use juris_eval::{
     EvalOptions, EvalVal, OracleMap, TimelineEvent, Value, eval_rule_from_json, simulate_deontic,
@@ -362,6 +363,33 @@ fn tool_schemas() -> JsonValue {
                     "enable_dead_code": { "type": "boolean" },
                     "enable_cliffs": { "type": "boolean" },
                     "enable_arbitrage": { "type": "boolean" }
+                }
+            }
+        },
+        {
+            "name": "juris_compile",
+            "description": "Compile verified Juris rules into zero-dependency, exact-decimal production Python, TypeScript, or Rust source code.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string" },
+                    "source": { "type": "string" },
+                    "filename": { "type": "string" },
+                    "target": { "type": "string", "enum": ["python", "typescript", "rust"], "description": "Target language" }
+                },
+                "required": ["target"]
+            }
+        },
+        {
+            "name": "juris_report",
+            "description": "Generate a plain-English attorney review packet and branch-by-branch decision tables (Markdown or standalone HTML) from a checked Juris statute.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string" },
+                    "source": { "type": "string" },
+                    "filename": { "type": "string" },
+                    "format": { "type": "string", "enum": ["markdown", "html"], "description": "Output format (default markdown)" }
                 }
             }
         }
@@ -889,6 +917,38 @@ fn handle_tool_call(params: &JsonValue) -> Result<JsonValue, (i32, String)> {
             let report = hunt_program(&checked, &opts);
             serde_json::to_value(&report).map_err(|e| format!("serialization error: {e}"))
         })(),
+        "juris_compile" => (|| {
+            let checked = load_checked(&args)?;
+            let target_str = args
+                .get("target")
+                .and_then(JsonValue::as_str)
+                .ok_or_else(|| "missing `target` (python, typescript, or rust)".to_string())?;
+            let target = CodegenTarget::parse(target_str).ok_or_else(|| {
+                format!("unsupported compile target `{target_str}` (expected python, typescript, or rust)")
+            })?;
+            let artifact = compile_program(&checked, target);
+            serde_json::to_value(&artifact).map_err(|e| format!("serialization error: {e}"))
+        })(),
+        "juris_report" => (|| {
+            let checked = load_checked(&args)?;
+            let fmt_str = args
+                .get("format")
+                .and_then(JsonValue::as_str)
+                .unwrap_or("markdown");
+            let fmt = ReportFormat::parse(fmt_str).ok_or_else(|| {
+                format!("unsupported report format `{fmt_str}` (expected markdown or html)")
+            })?;
+            let brief = build_lawyer_report(&checked, &[]);
+            let rendered = render_lawyer_report(&checked, fmt, &[]);
+            Ok(json!({
+                "format": fmt_str,
+                "source_name": brief.source_name,
+                "rule_count": brief.rule_count,
+                "pure_rule_count": brief.pure_rule_count,
+                "discretionary_rule_count": brief.discretionary_rule_count,
+                "content": rendered,
+            }))
+        })(),
         other => return Err((-32602, format!("Unknown tool: {other}"))),
     };
 
@@ -984,7 +1044,37 @@ mod tests {
         assert_eq!(init["result"]["serverInfo"]["name"], "juris-mcp");
 
         let list = handle_request(&json!({"jsonrpc":"2.0","id":2,"method":"tools/list"})).unwrap();
-        assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 14);
+        assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 16);
+
+        let compile_resp = handle_request(&json!({
+            "jsonrpc": "2.0",
+            "id": 98,
+            "method": "tools/call",
+            "params": {
+                "name": "juris_compile",
+                "arguments": {
+                    "source": "pure rule double(x: Int) -> Int { x * 2 }",
+                    "target": "python"
+                }
+            }
+        }))
+        .unwrap();
+        assert_eq!(compile_resp["result"]["isError"], false);
+
+        let report_resp = handle_request(&json!({
+            "jsonrpc": "2.0",
+            "id": 99,
+            "method": "tools/call",
+            "params": {
+                "name": "juris_report",
+                "arguments": {
+                    "source": "pure rule double(x: Int) -> Int { x * 2 }",
+                    "format": "markdown"
+                }
+            }
+        }))
+        .unwrap();
+        assert_eq!(report_resp["result"]["isError"], false);
 
         let src = r#"
 rule check_expense(amount: Money<USD>) -> Money<USD> ! Discretionary<TaxCourt> {

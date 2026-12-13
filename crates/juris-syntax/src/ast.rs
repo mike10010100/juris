@@ -14,32 +14,41 @@ pub struct Program {
 }
 
 /// Legal supremacy authority tier.
+///
+/// Follows U.S. Supremacy Clause hierarchy (*Fidelity Federal Savings & Loan Ass'n v. de la Cuesta*,
+/// 458 U.S. 141 (1982)): valid federal agency regulations preempt state statutes, while state
+/// regulations sit beneath state statutes.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub enum AuthorityTier {
     /// Private agreement (`rank = 0`).
     Contract,
     /// Municipal or county ordinance (`rank = 1`).
     Local(Option<String>),
-    /// Administrative agency regulation (`rank = 2`).
-    Regulation(Option<String>),
+    /// State or provincial administrative agency regulation (`rank = 2`).
+    RegulationState(Option<String>),
     /// State or provincial statute (`rank = 3`).
     StatuteState(Option<String>),
-    /// Federal or national statute (`rank = 4`).
+    /// Federal or national administrative agency regulation (`rank = 4`).
+    RegulationFederal(Option<String>),
+    /// Federal or national statute (`rank = 5`).
     StatuteFederal,
-    /// Constitutional provision (`rank = 5`).
+    /// Constitutional provision (`rank = 6`).
     Constitution,
 }
 
 impl AuthorityTier {
-    /// Numeric supremacy rank: `Constitution` > `StatuteFederal` > `StatuteState` > `Regulation` > `Local` > `Contract`.
+    /// Numeric supremacy rank:
+    /// `Constitution (6)` > `StatuteFederal (5)` > `RegulationFederal (4)` >
+    /// `StatuteState (3)` > `RegulationState (2)` > `Local (1)` > `Contract (0)`.
     pub const fn rank(&self) -> u8 {
         match self {
             Self::Contract => 0,
             Self::Local(_) => 1,
-            Self::Regulation(_) => 2,
+            Self::RegulationState(_) => 2,
             Self::StatuteState(_) => 3,
-            Self::StatuteFederal => 4,
-            Self::Constitution => 5,
+            Self::RegulationFederal(_) => 4,
+            Self::StatuteFederal => 5,
+            Self::Constitution => 6,
         }
     }
 }
@@ -51,8 +60,10 @@ impl fmt::Display for AuthorityTier {
             Self::StatuteFederal => write!(f, "Statute(Federal)"),
             Self::StatuteState(Some(s)) => write!(f, "Statute(State:{s})"),
             Self::StatuteState(None) => write!(f, "Statute(State)"),
-            Self::Regulation(Some(a)) => write!(f, "Regulation({a})"),
-            Self::Regulation(None) => write!(f, "Regulation"),
+            Self::RegulationFederal(Some(a)) => write!(f, "Regulation(Federal:{a})"),
+            Self::RegulationFederal(None) => write!(f, "Regulation(Federal)"),
+            Self::RegulationState(Some(s)) => write!(f, "Regulation(State:{s})"),
+            Self::RegulationState(None) => write!(f, "Regulation(State)"),
             Self::Local(Some(l)) => write!(f, "Local({l})"),
             Self::Local(None) => write!(f, "Local"),
             Self::Contract => write!(f, "Contract"),
