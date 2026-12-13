@@ -19,12 +19,13 @@ use clap::{Parser, Subcommand};
 use juris_core::date::{default_today, parse_iso_date};
 use juris_core::decimal::ExactDecimal;
 use juris_core::{
-    BaselineKey, BatchLintReport, CheckedProgram, CodegenTarget, IngestOptions, LintReport,
-    ReportFormat, StatuteGraph, StatutoryCorpus, XmlSchemaKind, audit_program,
-    baseline_finding_keys, build_lawyer_report, compile_program, corpus_to_law_md,
-    discover_usc_title_files, lint_bill_against_corpus, lint_bill_against_corpus_with_baseline,
-    lint_checked_program, lint_corpus, load_and_check_path, parse_xml_file, referenced_usc_titles,
-    render_lawyer_report,
+    ActCrosswalk, BaselineKey, BatchLintReport, CheckedProgram, CodegenTarget, GlobalStatusIndex,
+    IngestOptions, LintReport, ReportFormat, StatuteGraph, StatutoryCorpus, XmlSchemaKind,
+    audit_program, baseline_finding_keys, build_lawyer_report, build_usc_index, compile_program,
+    corpus_to_law_md, discover_usc_title_files, lint_bill_against_corpus_with_crosswalk,
+    lint_checked_program, lint_corpus, lint_corpus_with_global_index, load_and_check_path,
+    load_corpus_from_index, parse_docx_file, parse_xml_file, parse_xml_str,
+    referenced_usc_titles_with_crosswalk, render_lawyer_report,
 };
 use juris_eval::{
     EvalOptions, OracleMap, TimelineEvent, Value, eval_rule_from_json, run_tests, simulate_deontic,
@@ -232,19 +233,49 @@ enum Commands {
         #[arg(long)]
         json: bool,
     },
-    /// Structurally lint official XML corpora, pending bills against US Code XML, or `.law` programs
+    /// Build a compact structural U.S. Code index (single JSON or per-title sharded directory) for fast bill linting
+    Index {
+        /// Directory of OLRC U.S. Code XML files (`usc01.xml`..`usc54.xml`)
+        #[arg(long)]
+        usc_dir: PathBuf,
+        /// Output file path (default single JSON) or directory path (when `--sharded` is set)
+        #[arg(short, long)]
+        output: PathBuf,
+        /// Emit per-title shard files (`t22.jidx.json`, ...) + `manifest.json` suitable for static web hosting
+        #[arg(long)]
+        sharded: bool,
+        /// Print manifest JSON to stdout
+        #[arg(long)]
+        json: bool,
+    },
+    /// Structurally lint official XML/DOCX corpora, pending bills against US Code XML/index, or `.law` programs
     Lint {
-        /// Base XML file(s) or a `.law`/`.law.md`/`juris.toml` target (omit when using `--usc-dir`)
+        /// Base XML/DOCX file(s) or a `.law`/`.law.md`/`juris.toml` target (omit when using `--usc-dir` or `--index`)
         files: Vec<PathBuf>,
         /// Optional directory of OLRC U.S. Code XML files (`usc01.xml`..`usc54.xml`) for full-code sweeps or lazy title loading
         #[arg(long)]
         usc_dir: Option<PathBuf>,
-        /// Optional pending Congress.gov Bill XML to apply structurally against base XML files or `--usc-dir`
+        /// Optional pre-built compact U.S. Code structural index file or sharded directory (`juris index`)
+        #[arg(long)]
+        index: Option<PathBuf>,
+        /// Optional pending Congress.gov Bill XML or `.docx` draft to apply structurally against base corpus / `--usc-dir` / `--index`
         #[arg(long)]
         bill: Option<PathBuf>,
-        /// Optional directory of pending Congress.gov Bill XML files to batch-lint against `--usc-dir` or base XML files
+        /// Optional GovInfo/Congress.gov bill shorthand (e.g., `119-hr-9086-eh`) fetched over HTTPS
+        #[arg(long)]
+        congress: Option<String>,
+        /// Optional HTTPS URL to a legislative XML bill fetched directly
+        #[arg(long)]
+        bill_url: Option<String>,
+        /// Optional directory of pending Congress.gov Bill XML files to batch-lint against `--usc-dir`, `--index`, or base files
         #[arg(long)]
         bills_dir: Option<PathBuf>,
+        /// Optional custom JSON Act-name -> U.S. Code crosswalk merged with the built-in federal crosswalk
+        #[arg(long)]
+        crosswalk: Option<PathBuf>,
+        /// Enable two-pass cross-title citation checking across all U.S. Code titles in `--usc-dir`
+        #[arg(long)]
+        cross_title: bool,
         /// Optional section filter for streaming large USLM titles (repeatable)
         #[arg(long = "section")]
         sections: Vec<String>,
@@ -951,26 +982,75 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
             Ok(ExitCode::SUCCESS)
         }
 
+        Commands::Index {
+            usc_dir,
+            output,
+            sharded,
+            json,
+        } => {
+            let manifest = build_usc_index(&usc_dir, &output, sharded)?;
+            if json {
+                println!("{}", to_pretty_json(&manifest)?);
+            } else {
+                println!(
+                    "Indexed {} U.S. Code title(s) ({} provisions, {} explicit refs) into `{}` ({}).",
+                    manifest.title_count,
+                    manifest.total_provisions,
+                    manifest.total_refs,
+                    output.display(),
+                    if sharded {
+                        "sharded directory"
+                    } else {
+                        "single JSON"
+                    }
+                );
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+
         Commands::Lint {
             files,
             usc_dir,
+            index,
             bill,
+            congress,
+            bill_url,
             bills_dir,
+            crosswalk,
+            cross_title,
             sections,
             report_md,
             export_lean,
             verify_lean,
             json,
         } => {
-            if bill.is_some() && bills_dir.is_some() {
-                return Err("cannot specify both --bill and --bills-dir".to_string());
+            let single_bill_sources = usize::from(bill.is_some())
+                + usize::from(congress.is_some())
+                + usize::from(bill_url.is_some());
+            if single_bill_sources > 1 {
+                return Err("specify at most one of --bill, --congress, or --bill-url".to_string());
             }
-            if files.is_empty() && usc_dir.is_none() {
-                return Err("provide at least one input file or --usc-dir <DIR>".to_string());
+            if single_bill_sources > 0 && bills_dir.is_some() {
+                return Err(
+                    "cannot combine --bill/--congress/--bill-url with --bills-dir".to_string(),
+                );
+            }
+            if files.is_empty() && usc_dir.is_none() && index.is_none() {
+                return Err(
+                    "provide at least one input file, --usc-dir <DIR>, or --index <PATH>"
+                        .to_string(),
+                );
             }
 
-            // Batch modes: `--bills-dir` sweep or full `--usc-dir` corpus sweep without `--bill`
-            if bills_dir.is_some() || (usc_dir.is_some() && bill.is_none() && files.is_empty()) {
+            let cw = match &crosswalk {
+                Some(cw_path) => ActCrosswalk::load_with_builtin(cw_path)?,
+                None => ActCrosswalk::builtin_federal(),
+            };
+
+            // Batch modes: `--bills-dir` sweep or full `--usc-dir` corpus sweep without single bill
+            if bills_dir.is_some()
+                || (usc_dir.is_some() && single_bill_sources == 0 && files.is_empty())
+            {
                 if export_lean.is_some() || verify_lean {
                     return Err(
                         "--export-lean / --verify-lean apply to single-target `juris lint` runs, not directory batch sweeps"
@@ -978,9 +1058,16 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
                     );
                 }
                 let batch = if let Some(bdir) = &bills_dir {
-                    run_bills_dir_sweep(usc_dir.as_deref(), &files, bdir, &sections)?
+                    run_bills_dir_sweep(
+                        usc_dir.as_deref(),
+                        index.as_deref(),
+                        &files,
+                        bdir,
+                        &sections,
+                        &cw,
+                    )?
                 } else if let Some(udir) = &usc_dir {
-                    run_usc_dir_sweep(udir, &sections)?
+                    run_usc_dir_sweep(udir, &sections, cross_title)?
                 } else {
                     return Err("invalid batch lint configuration".to_string());
                 };
@@ -1004,28 +1091,55 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
                 });
             }
 
-            // Single-report modes: explicit files, or `--usc-dir` + `--bill` (lazy title loading)
-            let report = if let (Some(udir), Some(bill_path)) = (&usc_dir, &bill) {
+            let fetched_bill: Option<StatutoryCorpus> = if let Some(bill_path) = &bill {
+                Some(parse_legislative_file(bill_path, &[])?)
+            } else if let Some(spec) = &congress {
+                Some(fetch_congress_bill_xml(spec)?)
+            } else if let Some(url) = &bill_url {
+                Some(fetch_https_bill_xml(url)?)
+            } else {
+                None
+            };
+
+            // Single-report modes: `--index`, `--usc-dir` + bill, or explicit files
+            let report = if let Some(idx_path) = &index {
+                if let Some(bill_corpus) = &fetched_bill {
+                    let wanted = referenced_usc_titles_with_crosswalk(bill_corpus, &cw);
+                    let (_loaded, base) = load_corpus_from_index(idx_path, Some(&wanted))?;
+                    let baseline = baseline_finding_keys(&lint_corpus(&base));
+                    lint_bill_against_corpus_with_crosswalk(&base, bill_corpus, &baseline, &cw)
+                } else {
+                    let (_loaded, base) = load_corpus_from_index(idx_path, None)?;
+                    lint_corpus(&base)
+                }
+            } else if let (Some(udir), Some(bill_corpus)) = (&usc_dir, &fetched_bill) {
                 let mut cache = UscTitleCache::from_dir(udir)?;
-                let bill_corpus = parse_xml_file(bill_path, &[]).map_err(|e| e.to_string())?;
-                let (_loaded, rep) = lint_bill_with_usc_cache(&mut cache, &bill_corpus, &sections)?;
+                let (_loaded, rep) =
+                    lint_bill_with_usc_cache(&mut cache, bill_corpus, &sections, &cw)?;
                 rep
             } else {
-                let is_xml = files
-                    .iter()
-                    .all(|p| p.extension().is_some_and(|e| e.eq_ignore_ascii_case("xml")));
-                if is_xml {
+                let is_doc_or_xml = files.iter().all(|p| {
+                    p.extension().is_some_and(|e| {
+                        e.eq_ignore_ascii_case("xml") || e.eq_ignore_ascii_case("docx")
+                    })
+                });
+                if is_doc_or_xml {
                     let base = load_xml_corpus(&files, &sections)?;
-                    if let Some(bill_path) = &bill {
-                        let bill_corpus =
-                            parse_xml_file(bill_path, &[]).map_err(|e| e.to_string())?;
-                        lint_bill_against_corpus(&base, &bill_corpus)
-                    } else {
-                        lint_corpus(&base)
-                    }
+                    fetched_bill.as_ref().map_or_else(
+                        || lint_corpus(&base),
+                        |bill_corpus| {
+                            let baseline = baseline_finding_keys(&lint_corpus(&base));
+                            lint_bill_against_corpus_with_crosswalk(
+                                &base,
+                                bill_corpus,
+                                &baseline,
+                                &cw,
+                            )
+                        },
+                    )
                 } else {
-                    if bill.is_some() {
-                        return Err("--bill requires base USLM/eCFR XML file(s)".to_string());
+                    if fetched_bill.is_some() {
+                        return Err("--bill/--congress/--bill-url requires base XML/DOCX file(s), --usc-dir, or --index".to_string());
                     }
                     let checked = load_program(&files[0])?;
                     lint_checked_program(&checked)
@@ -1427,10 +1541,82 @@ fn run_fmt(paths: &[PathBuf], check: bool, stdout: bool) -> Result<ExitCode, Str
     }
 }
 
+fn parse_legislative_file(path: &Path, sections: &[String]) -> Result<StatutoryCorpus, String> {
+    if path
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("docx"))
+    {
+        parse_docx_file(path).map_err(|e| e.to_string())
+    } else {
+        parse_xml_file(path, sections).map_err(|e| e.to_string())
+    }
+}
+
+fn fetch_https_bill_xml(url: &str) -> Result<StatutoryCorpus, String> {
+    let trimmed = url.trim();
+    if !trimmed.starts_with("https://") {
+        return Err(format!(
+            "refusing non-HTTPS URL `{trimmed}` (only `https://` legislative XML URLs are allowed)"
+        ));
+    }
+    let out = std::process::Command::new("curl")
+        .args([
+            "--fail",
+            "--silent",
+            "--show-error",
+            "--location",
+            "--max-time",
+            "30",
+            trimmed,
+        ])
+        .output()
+        .map_err(|e| format!("failed to invoke `curl` to fetch `{trimmed}`: {e}"))?;
+    if !out.status.success() {
+        return Err(format!(
+            "failed to download `{trimmed}`: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        ));
+    }
+    let xml = String::from_utf8(out.stdout)
+        .map_err(|e| format!("non-UTF-8 response from `{trimmed}`: {e}"))?;
+    let name = trimmed.rsplit('/').next().unwrap_or("remote_bill.xml");
+    parse_xml_str(&xml, name, &[]).map_err(|e| e.to_string())
+}
+
+fn fetch_congress_bill_xml(spec: &str) -> Result<StatutoryCorpus, String> {
+    let cleaned = spec.trim().to_ascii_lowercase().replace([' ', '.'], "");
+    let parts: Vec<&str> = cleaned.split('-').filter(|s| !s.is_empty()).collect();
+    if parts.len() < 3 || parts.len() > 4 {
+        return Err(format!(
+            "invalid --congress bill spec `{spec}` (expected e.g. `119-hr-9086-eh` or `119-hr-9086`)"
+        ));
+    }
+    let cong = parts[0];
+    let chamber = parts[1];
+    let num = parts[2];
+    let versions: Vec<&str> = if parts.len() == 4 {
+        vec![parts[3]]
+    } else {
+        vec!["enr", "eh", "es", "rh", "rs", "ih", "is"]
+    };
+    let mut last_err = String::new();
+    for ver in versions {
+        let pkg = format!("BILLS-{cong}{chamber}{num}{ver}");
+        let url = format!("https://www.govinfo.gov/content/pkg/{pkg}/xml/{pkg}.xml");
+        match fetch_https_bill_xml(&url) {
+            Ok(corpus) => return Ok(corpus),
+            Err(e) => last_err = e,
+        }
+    }
+    Err(format!(
+        "could not fetch Congress bill `{spec}` from GovInfo Bulk Data ({last_err})"
+    ))
+}
+
 fn load_xml_corpus(files: &[PathBuf], sections: &[String]) -> Result<StatutoryCorpus, String> {
     let mut combined = StatutoryCorpus::new("", XmlSchemaKind::Uslm);
     for (idx, path) in files.iter().enumerate() {
-        let parsed = parse_xml_file(path, sections).map_err(|e| e.to_string())?;
+        let parsed = parse_legislative_file(path, sections)?;
         if idx == 0 {
             combined = parsed;
         } else {
@@ -1504,8 +1690,9 @@ fn lint_bill_with_usc_cache(
     cache: &mut UscTitleCache,
     bill: &StatutoryCorpus,
     sections: &[String],
+    crosswalk: &ActCrosswalk,
 ) -> Result<(Vec<String>, LintReport), String> {
-    let mut matched_titles: Vec<String> = referenced_usc_titles(bill)
+    let mut matched_titles: Vec<String> = referenced_usc_titles_with_crosswalk(bill, crosswalk)
         .into_iter()
         .filter(|t| cache.title_files.contains_key(t))
         .collect();
@@ -1513,12 +1700,16 @@ fn lint_bill_with_usc_cache(
 
     if matched_titles.is_empty() {
         let empty = StatutoryCorpus::new("No matching U.S. Code titles", XmlSchemaKind::Uslm);
-        return Ok((Vec::new(), lint_bill_against_corpus(&empty, bill)));
+        let empty_base = BTreeSet::new();
+        return Ok((
+            Vec::new(),
+            lint_bill_against_corpus_with_crosswalk(&empty, bill, &empty_base, crosswalk),
+        ));
     }
     if matched_titles.len() == 1 {
         let key = &matched_titles[0];
         if let Some((base, baseline)) = cache.get_or_load(key, sections)? {
-            let rep = lint_bill_against_corpus_with_baseline(base, bill, baseline);
+            let rep = lint_bill_against_corpus_with_crosswalk(base, bill, baseline, crosswalk);
             return Ok((matched_titles, rep));
         }
     }
@@ -1533,11 +1724,16 @@ fn lint_bill_with_usc_cache(
             }
         }
     }
-    let rep = lint_bill_against_corpus(&merged, bill);
+    let baseline = baseline_finding_keys(&lint_corpus(&merged));
+    let rep = lint_bill_against_corpus_with_crosswalk(&merged, bill, &baseline, crosswalk);
     Ok((matched_titles, rep))
 }
 
-fn run_usc_dir_sweep(usc_dir: &Path, sections: &[String]) -> Result<BatchLintReport, String> {
+fn run_usc_dir_sweep(
+    usc_dir: &Path,
+    sections: &[String],
+    cross_title: bool,
+) -> Result<BatchLintReport, String> {
     let title_files = discover_usc_title_files(usc_dir).map_err(|e| {
         format!(
             "failed to discover U.S. Code XML files in `{}`: {e}",
@@ -1553,13 +1749,30 @@ fn run_usc_dir_sweep(usc_dir: &Path, sections: &[String]) -> Result<BatchLintRep
     let mut keys: Vec<String> = title_files.keys().cloned().collect();
     keys.sort_by_key(|k| natural_title_sort_key(k));
 
-    let mut batch = BatchLintReport::new("usc-dir");
+    let global_idx = if cross_title {
+        let mut gidx = GlobalStatusIndex::default();
+        for key in &keys {
+            if let Some(path) = title_files.get(key) {
+                let corpus = parse_xml_file(path, sections).map_err(|e| e.to_string())?;
+                gidx.add_corpus(&corpus);
+            }
+        }
+        Some(gidx)
+    } else {
+        None
+    };
+
+    let mut batch = BatchLintReport::new(if cross_title {
+        "usc-dir-cross-title"
+    } else {
+        "usc-dir"
+    });
     for key in keys {
         let Some(path) = title_files.get(&key) else {
             continue;
         };
         let corpus = parse_xml_file(path, sections).map_err(|e| e.to_string())?;
-        let report = lint_corpus(&corpus);
+        let report = lint_corpus_with_global_index(&corpus, global_idx.as_ref());
         let name = path
             .file_name()
             .and_then(|n| n.to_str())
@@ -1572,9 +1785,11 @@ fn run_usc_dir_sweep(usc_dir: &Path, sections: &[String]) -> Result<BatchLintRep
 
 fn run_bills_dir_sweep(
     usc_dir: Option<&Path>,
+    index_path: Option<&Path>,
     base_files: &[PathBuf],
     bills_dir: &Path,
     sections: &[String],
+    crosswalk: &ActCrosswalk,
 ) -> Result<BatchLintReport, String> {
     let mut bill_paths = Vec::new();
     let entries = std::fs::read_dir(bills_dir).map_err(|e| {
@@ -1588,9 +1803,9 @@ fn run_bills_dir_sweep(
             .map_err(|e| format!("failed to read entry in `{}`: {e}", bills_dir.display()))?;
         let path = entry.path();
         if path.is_file()
-            && path
-                .extension()
-                .is_some_and(|ext| ext.eq_ignore_ascii_case("xml"))
+            && path.extension().is_some_and(|ext| {
+                ext.eq_ignore_ascii_case("xml") || ext.eq_ignore_ascii_case("docx")
+            })
         {
             bill_paths.push(path);
         }
@@ -1598,20 +1813,34 @@ fn run_bills_dir_sweep(
     bill_paths.sort();
     if bill_paths.is_empty() {
         return Err(format!(
-            "no bill XML files found in `{}`",
+            "no bill XML/DOCX files found in `{}`",
             bills_dir.display()
         ));
     }
 
     let mut batch = BatchLintReport::new("bills-against-usc-dir");
-    if let Some(udir) = usc_dir {
+    if let Some(idx_path) = index_path {
+        for path in &bill_paths {
+            let bill = parse_legislative_file(path, &[])?;
+            let wanted = referenced_usc_titles_with_crosswalk(&bill, crosswalk);
+            let (loaded, base) = load_corpus_from_index(idx_path, Some(&wanted))?;
+            let baseline = baseline_finding_keys(&lint_corpus(&base));
+            let rep = lint_bill_against_corpus_with_crosswalk(&base, &bill, &baseline, crosswalk);
+            let name = path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("bill.xml")
+                .to_string();
+            batch.push_report(name, loaded, rep);
+        }
+    } else if let Some(udir) = usc_dir {
         let mut cache = UscTitleCache::from_dir(udir)?;
         // Parse bills upfront (fast, kilobytes each) and sort by primary referenced U.S. Code title
         // so large U.S. Code titles hit the bounded LRU cache maximally.
         let mut parsed_bills: Vec<(String, Vec<String>, StatutoryCorpus)> = Vec::new();
         for path in &bill_paths {
-            let bill = parse_xml_file(path, &[]).map_err(|e| e.to_string())?;
-            let mut titles: Vec<String> = referenced_usc_titles(&bill)
+            let bill = parse_legislative_file(path, &[])?;
+            let mut titles: Vec<String> = referenced_usc_titles_with_crosswalk(&bill, crosswalk)
                 .into_iter()
                 .filter(|t| cache.title_files.contains_key(t))
                 .collect();
@@ -1635,7 +1864,7 @@ fn run_bills_dir_sweep(
 
         let mut results: Vec<(String, Vec<String>, LintReport)> = Vec::new();
         for (name, _hint_titles, bill) in parsed_bills {
-            let (loaded, rep) = lint_bill_with_usc_cache(&mut cache, &bill, sections)?;
+            let (loaded, rep) = lint_bill_with_usc_cache(&mut cache, &bill, sections, crosswalk)?;
             results.push((name, loaded, rep));
         }
         // Restore deterministic filename ordering in output report
@@ -1647,8 +1876,8 @@ fn run_bills_dir_sweep(
         let base = load_xml_corpus(base_files, sections)?;
         let baseline = baseline_finding_keys(&lint_corpus(&base));
         for path in &bill_paths {
-            let bill = parse_xml_file(path, &[]).map_err(|e| e.to_string())?;
-            let rep = lint_bill_against_corpus_with_baseline(&base, &bill, &baseline);
+            let bill = parse_legislative_file(path, &[])?;
+            let rep = lint_bill_against_corpus_with_crosswalk(&base, &bill, &baseline, crosswalk);
             let name = path
                 .file_name()
                 .and_then(|n| n.to_str())

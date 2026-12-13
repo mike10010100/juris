@@ -1,5 +1,6 @@
 //! Standalone structural corpus linter (`lint_corpus`) and `.law` AST linter (`lint_checked_program`).
 
+use super::index::GlobalStatusIndex;
 use super::{LintBasis, LintFinding, LintKind, LintReport, LintSeverity, push_finding};
 use crate::ir::CheckedProgram;
 use crate::xml_ingest::{
@@ -12,8 +13,19 @@ use std::collections::{BTreeMap, BTreeSet};
 ///
 /// Citations to `Repealed`, `Reserved`, or `Omitted` provisions (`L002`) are emitted as
 /// [`LintSeverity::Error`], whereas citations to editorially relocated `Transferred` provisions
-/// are emitted as [`LintSeverity::Warning`] to distinguish live recodifications from dead law.
+/// and context-carried abbreviated relative references are emitted as [`LintSeverity::Warning`].
 pub fn lint_corpus(corpus: &StatutoryCorpus) -> LintReport {
+    lint_corpus_with_global_index(corpus, None)
+}
+
+/// Lint a [`StatutoryCorpus`] with an optional cross-title [`GlobalStatusIndex`].
+///
+/// Validates cross-title U.S. Code citations against `global_index` rather than skipping them as
+/// out-of-scope.
+pub fn lint_corpus_with_global_index(
+    corpus: &StatutoryCorpus,
+    global_index: Option<&GlobalStatusIndex>,
+) -> LintReport {
     let mut findings = Vec::new();
     let mut references_checked = 0usize;
     let mut external_refs_skipped = 0usize;
@@ -54,6 +66,7 @@ pub fn lint_corpus(corpus: &StatutoryCorpus) -> LintReport {
                 suggestion: Some(format!(
                     "assign the next unused designation instead of repeating `({num})`"
                 )),
+                ramseyer: None,
             },
         );
     }
@@ -85,6 +98,7 @@ pub fn lint_corpus(corpus: &StatutoryCorpus) -> LintReport {
                             "renumber duplicate {} `({cnum})` to the next unused designation",
                             ckind.level_word()
                         )),
+                        ramseyer: None,
                     },
                 );
             }
@@ -101,6 +115,7 @@ pub fn lint_corpus(corpus: &StatutoryCorpus) -> LintReport {
                 CrossRefKind::ExplicitHref => {
                     if !xref.target_id.starts_with("/us/usc/")
                         && !xref.target_id.starts_with("/us/cfr/")
+                        && !xref.target_id.starts_with("/akn/")
                     {
                         external_refs_skipped += 1;
                         continue;
@@ -125,6 +140,7 @@ pub fn lint_corpus(corpus: &StatutoryCorpus) -> LintReport {
                                         "replace self-referential citation with intended target provision"
                                             .to_string(),
                                     ),
+                                    ramseyer: None,
                                 },
                             );
                         }
@@ -171,6 +187,7 @@ pub fn lint_corpus(corpus: &StatutoryCorpus) -> LintReport {
                                         target_node.status
                                     ),
                                     suggestion: Some(suggestion.to_string()),
+                                    ramseyer: None,
                                 },
                             );
                         }
@@ -193,8 +210,77 @@ pub fn lint_corpus(corpus: &StatutoryCorpus) -> LintReport {
                                     "verify target subdivision identifier or amend citation"
                                         .to_string(),
                                 ),
+                                ramseyer: None,
                             },
                         );
+                    } else if let Some(gidx) = global_index
+                        && gidx.is_in_scope(&xref.target_id)
+                    {
+                        references_checked += 1;
+                        if let Some(ext_status) = gidx.resolve_status(&xref.target_id) {
+                            if !ext_status.is_in_force()
+                                && !is_historical_grandfather_ref(&node.text, &xref.display_text)
+                            {
+                                let (severity, suggestion) = if ext_status
+                                    == ProvisionStatus::Transferred
+                                {
+                                    (
+                                        LintSeverity::Warning,
+                                        "update cross-title citation to relocated section after editorial transfer",
+                                    )
+                                } else {
+                                    (
+                                        LintSeverity::Error,
+                                        "update cross-title citation to successor provision or remove obsolete cross-reference",
+                                    )
+                                };
+                                push_finding(
+                                    &mut findings,
+                                    LintFinding {
+                                        kind: LintKind::RepealedOrReservedReference,
+                                        code: LintKind::RepealedOrReservedReference
+                                            .code()
+                                            .to_string(),
+                                        severity,
+                                        basis: LintBasis::StructuralProof,
+                                        site: node.id.clone(),
+                                        target: Some(xref.target_id.clone()),
+                                        message: format!(
+                                            "in-force provision `{}` cites cross-title `{}` ({}) whose status is `{ext_status}`",
+                                            node.id, xref.target_id, xref.display_text
+                                        ),
+                                        suggestion: Some(suggestion.to_string()),
+                                        ramseyer: None,
+                                    },
+                                );
+                            }
+                        } else {
+                            // Only emit cross-title L001 when the entire cited section is missing
+                            // (or target is a section-level citation), avoiding noisy inline run-in subdivisions across titles.
+                            let sec_id = crate::xml_ingest::section_prefix(&xref.target_id);
+                            if !gidx.statuses.contains_key(sec_id) {
+                                push_finding(
+                                    &mut findings,
+                                    LintFinding {
+                                        kind: LintKind::DanglingReference,
+                                        code: LintKind::DanglingReference.code().to_string(),
+                                        severity: LintSeverity::Error,
+                                        basis: LintBasis::StructuralProof,
+                                        site: node.id.clone(),
+                                        target: Some(xref.target_id.clone()),
+                                        message: format!(
+                                            "provision `{}` cites non-existent cross-title `{}` (`{}`)",
+                                            node.id, xref.target_id, xref.display_text
+                                        ),
+                                        suggestion: Some(
+                                            "verify cross-title U.S. Code citation or update to successor section"
+                                                .to_string(),
+                                        ),
+                                        ramseyer: None,
+                                    },
+                                );
+                            }
+                        }
                     } else {
                         external_refs_skipped += 1;
                     }
@@ -204,23 +290,30 @@ pub fn lint_corpus(corpus: &StatutoryCorpus) -> LintReport {
                     if !corpus.provisions.contains_key(&xref.target_id)
                         && resolve_inline_run_in_ancestor(corpus, &xref.target_id).is_none()
                     {
+                        let (severity, extra_note) = classify_relative_dangling(
+                            corpus,
+                            node,
+                            &xref.target_id,
+                            &xref.display_text,
+                        );
                         push_finding(
                             &mut findings,
                             LintFinding {
                                 kind: LintKind::DanglingReference,
                                 code: LintKind::DanglingReference.code().to_string(),
-                                severity: LintSeverity::Error,
+                                severity,
                                 basis: LintBasis::StructuralProof,
                                 site: node.id.clone(),
                                 target: Some(xref.target_id.clone()),
                                 message: format!(
-                                    "provision `{}` contains dangling internal reference `{}` -> `{}`",
+                                    "provision `{}` contains dangling internal reference `{}` -> `{}`{extra_note}",
                                     node.id, xref.display_text, xref.target_id
                                 ),
                                 suggestion: Some(
                                     "update internal reference to match existing subdivisions or name the value directly"
                                         .to_string(),
                                 ),
+                                ramseyer: None,
                             },
                         );
                     }
@@ -306,6 +399,7 @@ pub fn lint_checked_program(program: &CheckedProgram) -> LintReport {
                     "update `{}` to follow controlling precedent or overrule/repeal it",
                     z.dependent_name
                 )),
+                ramseyer: None,
             },
         );
     }
@@ -352,6 +446,7 @@ fn detect_cycle_dfs<'a>(
                             "declare cyclic statutory definitions as `fixpoint` with explicit `max_iters`"
                                 .to_string(),
                         ),
+                        ramseyer: None,
                     },
                 );
             } else if !visited.contains(next_ref) {
@@ -708,6 +803,7 @@ pub fn check_drafting_typos(site: &str, text: &str, findings: &mut Vec<LintFindi
                         words[i]
                     ),
                     suggestion: Some(format!("change to `{} {stem} of {next_tok}`", words[i])),
+                    ramseyer: None,
                 },
             );
             continue;
@@ -818,7 +914,93 @@ pub fn check_drafting_typos(site: &str, text: &str, findings: &mut Vec<LintFindi
                 target: None,
                 message: format!("{missing_desc} in statutory citation: `{phrase}`"),
                 suggestion: Some(suggestion),
+                ramseyer: None,
             },
         );
     }
+}
+
+/// Surgical triage for relative internal `L001` references:
+/// - Downgrades to [`LintSeverity::Warning`] when the referring text explicitly names a sibling
+///   container that holds a matching leaf designation (context-carried abbreviated citation, e.g.,
+///   `26 U.S.C. § 108(b)(3)(B)` naming `paragraph (2)` right before `subparagraph (A)`).
+/// - Downgrades to [`LintSeverity::Warning`] when a numeric designation is called `"subparagraph (1)"`
+///   under a parent whose own `<paragraph>` uses `(1)` (1938 FDCA / Title 21 statutory convention).
+/// - Preserves hard [`LintSeverity::Error`] for genuinely broken internal citations such as
+///   `Pub. L. 119-21 § 100010(c)(2)` (where paragraph `(2)` never references paragraph `(1)`).
+fn classify_relative_dangling(
+    corpus: &StatutoryCorpus,
+    node: &ProvisionNode,
+    target_id: &str,
+    display_text: &str,
+) -> (LintSeverity, String) {
+    let leaf = target_id.rsplit('/').next().unwrap_or("");
+    let lower_display = display_text.trim().to_ascii_lowercase();
+    let lower_text = node.text.to_ascii_lowercase();
+
+    // Case A: Non-standard pre-1950 statutory level word (`"subparagraph (1)"` where `(1)` exists as a sibling/parent paragraph)
+    if lower_display.starts_with("subparagraph ")
+        && !leaf.is_empty()
+        && leaf.bytes().all(|b| b.is_ascii_digit())
+    {
+        let mut cursor = node.parent_id.as_deref();
+        for _ in 0..3 {
+            let Some(anc_id) = cursor else { break };
+            let candidate = format!("{anc_id}/{leaf}");
+            if let Some(found) = corpus.provisions.get(&candidate)
+                && found.kind == SubdivisionKind::Paragraph
+            {
+                return (
+                    LintSeverity::Warning,
+                    format!(
+                        " (non-standard statutory level-word convention: numbered paragraph exists at `{candidate}`)"
+                    ),
+                );
+            }
+            cursor = corpus
+                .provisions
+                .get(anc_id)
+                .and_then(|n| n.parent_id.as_deref());
+        }
+    }
+
+    // Case B: Context-carried abbreviated ref where the sentence explicitly names a sibling container
+    // (e.g., `"paragraph (2)"` or `"subsection (b)"`) whose descendant matches `leaf`.
+    if !leaf.is_empty() {
+        let mut cursor = Some(node.id.as_str());
+        for _ in 0..2 {
+            let Some(cur_id) = cursor else { break };
+            let Some(parent_id) = corpus
+                .provisions
+                .get(cur_id)
+                .and_then(|n| n.parent_id.as_deref())
+            else {
+                break;
+            };
+            if let Some(parent) = corpus.provisions.get(parent_id) {
+                for (sib_kind, sib_num, sib_id) in &parent.child_designations {
+                    if sib_id == cur_id || sib_num.is_empty() {
+                        continue;
+                    }
+                    let sib_cue = format!(
+                        "{} ({})",
+                        sib_kind.level_word(),
+                        sib_num.to_ascii_lowercase()
+                    );
+                    let cand = format!("{sib_id}/{leaf}");
+                    if lower_text.contains(&sib_cue) && corpus.provisions.contains_key(&cand) {
+                        return (
+                            LintSeverity::Warning,
+                            format!(
+                                " (context-carried abbreviated citation via `{sib_cue}`; matching provision exists at `{cand}`)"
+                            ),
+                        );
+                    }
+                }
+            }
+            cursor = Some(parent_id);
+        }
+    }
+
+    (LintSeverity::Error, String::new())
 }

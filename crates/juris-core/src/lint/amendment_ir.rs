@@ -5,6 +5,7 @@
 
 use super::LintFinding;
 use super::corpus::check_drafting_typos;
+use super::crosswalk::ActCrosswalk;
 use crate::xml_ingest::{
     CrossRefKind, ProvisionNode, QuotedInsertion, StatutoryCorpus, SubdivisionKind,
 };
@@ -118,8 +119,19 @@ pub struct BillAmendmentPlan {
 }
 
 /// Parse a pending Congress.gov Bill XML [`StatutoryCorpus`] against a base corpus into a
-/// topologically scheduled [`BillAmendmentPlan`].
+/// topologically scheduled [`BillAmendmentPlan`] using the built-in federal Act crosswalk.
 pub fn parse_bill_amendments(base: &StatutoryCorpus, bill: &StatutoryCorpus) -> BillAmendmentPlan {
+    let cw = ActCrosswalk::builtin_federal();
+    parse_bill_amendments_with_crosswalk(base, bill, &cw)
+}
+
+/// Like [`parse_bill_amendments`], using a custom [`ActCrosswalk`] to resolve non-positive-law
+/// Act references (e.g., `"Section 223 of the Social Security Act"` without `(42 U.S.C. 423)`).
+pub fn parse_bill_amendments_with_crosswalk(
+    base: &StatutoryCorpus,
+    bill: &StatutoryCorpus,
+    crosswalk: &ActCrosswalk,
+) -> BillAmendmentPlan {
     let mut drafting_typos = Vec::new();
     let mut phasedown_years = Vec::new();
     let mut repeal_apply_years = Vec::new();
@@ -168,6 +180,14 @@ pub fn parse_bill_amendments(base: &StatutoryCorpus, bill: &StatutoryCorpus) -> 
                         &bnode.text,
                         &xref.display_text,
                     ))
+                }
+            } else if (lower_trim.contains("amended") || is_section_switch)
+                && let Some(cw_target) = crosswalk.resolve_in_text(&bnode.text)
+            {
+                if is_note_xref(&bnode.text, &cw_target) {
+                    None
+                } else {
+                    Some(cw_target)
                 }
             } else {
                 parent_target
