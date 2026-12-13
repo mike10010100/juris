@@ -19,10 +19,12 @@ use clap::{Parser, Subcommand};
 use juris_core::date::{default_today, parse_iso_date};
 use juris_core::decimal::ExactDecimal;
 use juris_core::{
-    BaselineKey, BatchLintReport, CheckedProgram, IngestOptions, LintReport, StatuteGraph,
-    StatutoryCorpus, XmlSchemaKind, audit_program, baseline_finding_keys, corpus_to_law_md,
+    BaselineKey, BatchLintReport, CheckedProgram, CodegenTarget, IngestOptions, LintReport,
+    ReportFormat, StatuteGraph, StatutoryCorpus, XmlSchemaKind, audit_program,
+    baseline_finding_keys, build_lawyer_report, compile_program, corpus_to_law_md,
     discover_usc_title_files, lint_bill_against_corpus, lint_bill_against_corpus_with_baseline,
     lint_checked_program, lint_corpus, load_and_check_path, parse_xml_file, referenced_usc_titles,
+    render_lawyer_report,
 };
 use juris_eval::{
     EvalOptions, OracleMap, TimelineEvent, Value, eval_rule_from_json, run_tests, simulate_deontic,
@@ -321,6 +323,37 @@ enum Commands {
         /// Print generated SMT-LIB2 scripts for each finding
         #[arg(long)]
         dump_smt: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Compile verified `.law` / `.law.md` rules into production exact-decimal Python, TypeScript, or Rust
+    Compile {
+        /// `.law`/`.law.md` file, `juris.toml` manifest, or package directory
+        file: PathBuf,
+        /// Target language: `python`, `typescript`, or `rust`
+        #[arg(long)]
+        target: String,
+        /// Output file path (writes to stdout if omitted)
+        #[arg(short, long)]
+        output: Option<PathBuf>,
+        /// Output structured JSON metadata + source
+        #[arg(long)]
+        json: bool,
+    },
+    /// Generate a plain-English legal review packet and branch-by-branch decision tables for counsel
+    Report {
+        /// `.law`/`.law.md` file, `juris.toml` manifest, or package directory
+        file: PathBuf,
+        /// Output format: `markdown` (default) or `html`
+        #[arg(long, default_value = "markdown")]
+        format: String,
+        /// Run Z3 formal `verify` checks and embed live verification outcomes into the brief
+        #[arg(long)]
+        with_z3: bool,
+        /// Output file path (writes to stdout if omitted)
+        #[arg(short, long)]
+        output: Option<PathBuf>,
+        /// Output structured JSON brief
         #[arg(long)]
         json: bool,
     },
@@ -1179,6 +1212,101 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
             } else {
                 ExitCode::SUCCESS
             })
+        }
+
+        Commands::Compile {
+            file,
+            target,
+            output,
+            json,
+        } => {
+            let cg_target = CodegenTarget::parse(&target).ok_or_else(|| {
+                format!(
+                    "unsupported compile target `{target}` (supported: python, typescript, rust)"
+                )
+            })?;
+            let prog = load_program(&file)?;
+            let artifact = compile_program(&prog, cg_target);
+            if let Some(out_path) = output {
+                std::fs::write(&out_path, &artifact.source)
+                    .map_err(|e| format!("failed to write `{}`: {e}", out_path.display()))?;
+                if json {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&artifact).map_err(|e| e.to_string())?
+                    );
+                } else {
+                    println!(
+                        "Compiled {} rule(s), {} struct(s), {} enum(s) to {} (`{}`).",
+                        artifact.rule_count,
+                        artifact.struct_count,
+                        artifact.enum_count,
+                        artifact.target,
+                        out_path.display()
+                    );
+                    for note in &artifact.notes {
+                        eprintln!("note: {note}");
+                    }
+                }
+            } else if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&artifact).map_err(|e| e.to_string())?
+                );
+            } else {
+                print!("{}", artifact.source);
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+
+        Commands::Report {
+            file,
+            format,
+            with_z3,
+            output,
+            json,
+        } => {
+            let fmt = ReportFormat::parse(&format).ok_or_else(|| {
+                format!("unsupported report format `{format}` (supported: markdown, html)")
+            })?;
+            let prog = load_program(&file)?;
+            let mut z3_notes = Vec::new();
+            if with_z3 {
+                let vrep = verify_program(&prog);
+                for item in &vrep.results {
+                    z3_notes.push(format!(
+                        "`{}`: {:?} ({})",
+                        item.name, item.outcome, item.summary
+                    ));
+                }
+            }
+            if json {
+                let brief = build_lawyer_report(&prog, &z3_notes);
+                let text = serde_json::to_string_pretty(&brief).map_err(|e| e.to_string())?;
+                if let Some(out_path) = output {
+                    std::fs::write(&out_path, &text)
+                        .map_err(|e| format!("failed to write `{}`: {e}", out_path.display()))?;
+                    println!(
+                        "Wrote JSON legal review packet to `{}`.",
+                        out_path.display()
+                    );
+                } else {
+                    println!("{text}");
+                }
+            } else {
+                let rendered = render_lawyer_report(&prog, fmt, &z3_notes);
+                if let Some(out_path) = output {
+                    std::fs::write(&out_path, &rendered)
+                        .map_err(|e| format!("failed to write `{}`: {e}", out_path.display()))?;
+                    println!(
+                        "Wrote legal review packet ({format}) to `{}`.",
+                        out_path.display()
+                    );
+                } else {
+                    print!("{rendered}");
+                }
+            }
+            Ok(ExitCode::SUCCESS)
         }
 
         Commands::Fmt {

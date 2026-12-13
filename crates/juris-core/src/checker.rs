@@ -2220,3 +2220,74 @@ fn format_bound_expr(e: &Expr) -> String {
         _ => "?".to_string(),
     }
 }
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod authority_tests {
+    use super::check_program;
+    use juris_syntax::ast::AuthorityTier;
+    use juris_syntax::parse_source;
+
+    #[test]
+    fn supremacy_clause_ranks_federal_regulation_above_state_statute() {
+        assert!(AuthorityTier::Constitution.rank() > AuthorityTier::StatuteFederal.rank());
+        assert!(
+            AuthorityTier::StatuteFederal.rank()
+                > AuthorityTier::RegulationFederal(Some("EPA".into())).rank()
+        );
+        assert!(
+            AuthorityTier::RegulationFederal(Some("EPA".into())).rank()
+                > AuthorityTier::StatuteState(Some("CA".into())).rank()
+        );
+        assert!(
+            AuthorityTier::StatuteState(Some("CA".into())).rank()
+                > AuthorityTier::RegulationState(Some("CA".into())).rank()
+        );
+        assert!(
+            AuthorityTier::RegulationState(Some("CA".into())).rank()
+                > AuthorityTier::Local(Some("SF".into())).rank()
+        );
+        assert!(AuthorityTier::Local(None).rank() > AuthorityTier::Contract.rank());
+    }
+
+    #[test]
+    fn federal_regulation_can_preempt_non_derogable_state_statute_but_state_reg_cannot() {
+        let valid_preemption = r"
+authority Statute(State:CA) non_derogable;
+pure rule state_limit(x: Int) -> Int { x }
+
+authority Regulation(Federal:OCC);
+pure rule fed_preempt(x: Int) -> Int overrides state_limit { x + 1 }
+";
+        let prog = parse_source(valid_preemption, "preempt.law").unwrap();
+        assert!(check_program(&prog).is_ok());
+
+        let invalid_state_reg = r"
+authority Statute(State:CA) non_derogable;
+pure rule state_limit(x: Int) -> Int { x }
+
+authority Regulation(State:CA);
+pure rule reg_override(x: Int) -> Int overrides state_limit { x + 1 }
+";
+        let prog2 = parse_source(invalid_state_reg, "invalid_reg.law").unwrap();
+        let errs = check_program(&prog2).unwrap_err();
+        assert!(
+            errs.iter().any(|e| e.code == "E0302"),
+            "expected E0302, got {errs:?}"
+        );
+
+        let invalid_state_over_fed_reg = r"
+authority Regulation(Federal:EPA) non_derogable;
+pure rule fed_reg_floor(x: Int) -> Int { x }
+
+authority Statute(State:TX);
+pure rule state_override(x: Int) -> Int overrides fed_reg_floor { x + 1 }
+";
+        let prog3 = parse_source(invalid_state_over_fed_reg, "invalid_state.law").unwrap();
+        let errs3 = check_program(&prog3).unwrap_err();
+        assert!(
+            errs3.iter().any(|e| e.code == "E0302"),
+            "expected E0302, got {errs3:?}"
+        );
+    }
+}

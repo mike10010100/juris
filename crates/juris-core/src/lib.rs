@@ -22,7 +22,7 @@
 //! Performs static verification of `juris` programs:
 //! - Lattice-indexed evidentiary subtyping (`Preponderance < ClearAndConvincing < BeyondReasonableDoubt < Stipulated`)
 //! - Rust-`unsafe`-inspired `discretionary` effect propagation and `pure` enforcement
-//! - Authority supremacy (`Constitution > Statute > Regulation > Local > Contract`) & `non_derogable` floors
+//! - Authority supremacy (`Constitution > Statute(Federal) > Regulation(Federal) > Statute(State) > Regulation(State) > Local > Contract`) & `non_derogable` floors
 //! - Bitemporal rule resolution, retroactivity auditing, and temporal-gap detection
 //!
 //! ## Example
@@ -44,6 +44,8 @@ pub mod audit;
 pub mod bitemporal;
 /// Static type, evidentiary-lattice, effect, and authority supremacy checker.
 pub mod checker;
+/// Production code generation to zero-dependency exact-decimal Python, TypeScript, and Rust.
+pub mod codegen;
 /// Exact Gregorian calendar arithmetic without floating-point or timezone drift.
 pub mod date;
 /// Exact 6-decimal fixed-point arithmetic for money, percentages, and units.
@@ -60,6 +62,8 @@ pub mod loader;
 pub mod manifest;
 /// Judicial precedent hierarchy, zombie-precedent tainting, and circuit-split analysis.
 pub mod precedent;
+/// Plain-English attorney review packets and branch-by-branch decision tables (`juris report`).
+pub mod report;
 /// Canonical resolved type representation and evidentiary lattice subtyping.
 pub mod types;
 /// Streaming official legislative XML ingester (OLRC USLM, Congress.gov Bill DTD, and eCFR).
@@ -67,6 +71,7 @@ pub mod xml_ingest;
 
 pub use audit::{AuditReport, audit_program};
 pub use checker::{CheckDiagnostic, ModuleCheckInput, check_program, check_program_units};
+pub use codegen::{CodegenArtifact, CodegenTarget, compile_program};
 pub use decimal::ExactDecimal;
 pub use graph::StatuteGraph;
 pub use ir::{CheckedHolding, CheckedProgram, PrecedentStatus};
@@ -83,6 +88,9 @@ pub use precedent::{
     CircuitSplitCandidate, ZombiePrecedentFinding, compute_holding_statuses, court_binds_forum,
     find_appellate_split_candidates, find_zombie_precedents, holding_status_as_of,
     resolve_binding_holding_for_court,
+};
+pub use report::{
+    DecisionRow, LawyerReport, ReportFormat, RuleBrief, build_lawyer_report, render_lawyer_report,
 };
 pub use types::Ty;
 pub use xml_ingest::{

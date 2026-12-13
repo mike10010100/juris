@@ -392,23 +392,42 @@ impl Parser {
     fn parse_authority_tier(&mut self) -> Result<(AuthorityTier, bool, Span), ParseError> {
         let (tier_name, start) = self.expect_ident("authority tier")?;
         let mut end = start.clone();
-        let arg = if self.eat(&TokenKind::LParen) {
-            let (inner, _) = self.expect_ident("authority scope")?;
+        let mut arg_scope: Option<String> = None;
+        let mut arg_detail: Option<String> = None;
+        if self.eat(&TokenKind::LParen) {
+            let (first, _) = self.expect_ident("authority scope")?;
+            if self.eat(&TokenKind::Colon) || self.eat(&TokenKind::Comma) {
+                let (second, _) = self.expect_ident("authority jurisdiction or agency")?;
+                arg_scope = Some(first);
+                arg_detail = Some(second);
+            } else {
+                arg_scope = Some(first);
+            }
             end = self.expect(&TokenKind::RParen, "')'")?.span;
-            Some(inner)
-        } else {
-            None
-        };
+        }
 
         let tier = match tier_name.as_str() {
             "Constitution" => AuthorityTier::Constitution,
-            "Statute" => match arg.as_deref() {
-                Some("Federal") | None => AuthorityTier::StatuteFederal,
-                Some("State") => AuthorityTier::StatuteState(None),
-                Some(other) => AuthorityTier::StatuteState(Some(other.to_string())),
+            "Statute" => match (arg_scope.as_deref(), arg_detail) {
+                (Some("Federal") | None, _) => AuthorityTier::StatuteFederal,
+                (Some("State"), detail) => AuthorityTier::StatuteState(detail),
+                (Some(other), _) => AuthorityTier::StatuteState(Some(other.to_string())),
             },
-            "Regulation" => AuthorityTier::Regulation(arg),
-            "Local" => AuthorityTier::Local(arg),
+            "Regulation" => match (arg_scope.as_deref(), arg_detail) {
+                (Some("State"), detail) => AuthorityTier::RegulationState(detail),
+                (Some("Federal") | None, detail) => AuthorityTier::RegulationFederal(detail),
+                (Some(agency), None) => AuthorityTier::RegulationFederal(Some(agency.to_string())),
+                (Some(scope), Some(detail)) => {
+                    AuthorityTier::RegulationFederal(Some(format!("{scope}:{detail}")))
+                }
+            },
+            "Local" => match (arg_scope, arg_detail) {
+                (Some(scope), Some(detail)) => {
+                    AuthorityTier::Local(Some(format!("{scope}:{detail}")))
+                }
+                (scope, None) => AuthorityTier::Local(scope),
+                (None, Some(detail)) => AuthorityTier::Local(Some(detail)),
+            },
             "Contract" => AuthorityTier::Contract,
             other => {
                 return Err(ParseError {
