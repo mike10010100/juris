@@ -332,7 +332,87 @@ pub fn lint_corpus_with_global_index(
         external_refs_skipped,
         amendments_applied: 0,
         findings,
+        downstream_cfr_impacts: Vec::new(),
     }
+}
+
+/// Lint an eCFR regulatory corpus against a full-Code U.S. Code [`GlobalStatusIndex`].
+///
+/// Validates both intra-title CFR citations, operative CFR→U.S.C. citations, and `<AUTH>`
+/// statutory authority grants (flagging regulations citing repealed or non-existent statutes).
+pub fn lint_ecfr_against_usc_index(
+    ecfr: &StatutoryCorpus,
+    global_index: &GlobalStatusIndex,
+) -> LintReport {
+    let mut report = lint_corpus_with_global_index(ecfr, Some(global_index));
+    for edge in &ecfr.cfr_usc_edges {
+        if edge.kind != crate::xml_ingest::CfrUscEdgeKind::AuthorityGrant {
+            continue;
+        }
+        // Skip expanded section ranges (e.g., `15 U.S.C. 41-58`) where individual intermediate
+        // sections may have been repealed while the surrounding Act remains in force.
+        if edge.raw_cite.contains('-') || edge.raw_cite.contains('\u{2013}') {
+            continue;
+        }
+        if !global_index.is_in_scope(&edge.usc_target) {
+            continue;
+        }
+        report.references_checked += 1;
+        if let Some(st) = global_index.resolve_status(&edge.usc_target) {
+            if !st.is_in_force() {
+                let severity = if st == ProvisionStatus::Transferred {
+                    LintSeverity::Warning
+                } else {
+                    LintSeverity::Error
+                };
+                push_finding(
+                    &mut report.findings,
+                    LintFinding {
+                        kind: LintKind::RepealedOrReservedReference,
+                        code: LintKind::RepealedOrReservedReference.code().to_string(),
+                        severity,
+                        basis: LintBasis::StructuralProof,
+                        site: edge.cfr_node.clone(),
+                        target: Some(edge.usc_target.clone()),
+                        message: format!(
+                            "regulation `{}` ({}) declares `<AUTH>` statutory authority `{}` (`{}`) whose status is `{st}`",
+                            edge.cfr_node, edge.cfr_heading, edge.raw_cite, edge.usc_target
+                        ),
+                        suggestion: Some(
+                            "update the CFR part's Authority citation to the current statutory grant or review rule validity"
+                                .to_string(),
+                        ),
+                        ramseyer: None,
+                    },
+                );
+            }
+        } else {
+            let sec_id = crate::xml_ingest::section_prefix(&edge.usc_target);
+            if !global_index.statuses.contains_key(sec_id) {
+                push_finding(
+                    &mut report.findings,
+                    LintFinding {
+                        kind: LintKind::DanglingReference,
+                        code: LintKind::DanglingReference.code().to_string(),
+                        severity: LintSeverity::Error,
+                        basis: LintBasis::StructuralProof,
+                        site: edge.cfr_node.clone(),
+                        target: Some(edge.usc_target.clone()),
+                        message: format!(
+                            "regulation `{}` ({}) declares `<AUTH>` statutory authority `{}` (`{}`), which does not exist in the U.S. Code",
+                            edge.cfr_node, edge.cfr_heading, edge.raw_cite, edge.usc_target
+                        ),
+                        suggestion: Some(
+                            "verify the statutory authority citation in the CFR part header"
+                                .to_string(),
+                        ),
+                        ramseyer: None,
+                    },
+                );
+            }
+        }
+    }
+    report
 }
 
 /// Lint a checked `juris` `.law` / `.law.md` program for structural issues such as unguarded
@@ -411,6 +491,7 @@ pub fn lint_checked_program(program: &CheckedProgram) -> LintReport {
         external_refs_skipped: 0,
         amendments_applied: 0,
         findings,
+        downstream_cfr_impacts: Vec::new(),
     }
 }
 

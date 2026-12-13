@@ -1,0 +1,97 @@
+name: Congressional & Regulatory CI (juris watch)
+
+on:
+  schedule:
+    # Run daily at 08:00 UTC against active Congress.gov / GovInfo bills
+    - cron: "0 8 * * *"
+  workflow_dispatch:
+    inputs:
+      congress:
+        description: "Congress number (e.g., 119)"
+        default: "119"
+        required: true
+      session:
+        description: "Session number (1 or 2)"
+        default: "2"
+        required: true
+      limit:
+        description: "Maximum bills to lint"
+        default: "40"
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  congress-ci:
+    name: Lint Active Congressional Bills Against Full U.S. Code
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Rust Toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo Artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build juris CLI (release)
+        run: cargo build --release --locked --bin juris
+
+      - name: Download Latest OLRC U.S. Code Bulk XML & Build Sharded Index
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p /tmp/olrc_usc /tmp/juris_idx
+          LATEST_ZIP=$(curl -fsSL https://uscode.house.gov/download/download.shtml \
+            | grep -oE 'releasepoints/us/pl/[0-9]+/[0-9]+/xml_uscAll@[0-9]+-[0-9]+\.zip' \
+            | head -n1)
+          if [ -z "$LATEST_ZIP" ]; then
+            echo "Could not resolve latest OLRC U.S. Code zip URL" >&2
+            exit 1
+          fi
+          echo "Downloading https://uscode.house.gov/download/${LATEST_ZIP} ..."
+          curl -fsSL "https://uscode.house.gov/download/${LATEST_ZIP}" -o /tmp/usc_all.zip
+          unzip -q /tmp/usc_all.zip -d /tmp/olrc_usc
+          ./target/release/juris index --usc-dir /tmp/olrc_usc --output /tmp/juris_idx --sharded
+
+      - name: Run juris watch Against Live GovInfo Bills
+        shell: bash
+        run: |
+          set -euo pipefail
+          CONGRESS="${{ github.event.inputs.congress || '119' }}"
+          SESSION="${{ github.event.inputs.session || '2' }}"
+          LIMIT="${{ github.event.inputs.limit || '40' }}"
+          ./target/release/juris watch \
+            --index /tmp/juris_idx \
+            --congress "$CONGRESS" \
+            --session "$SESSION" \
+            --limit "$LIMIT" \
+            --output-dir congress-ci \
+            --site-url "https://mike10010100.github.io/juris/"
+
+      - name: Write GitHub Step Summary
+        shell: bash
+        run: |
+          python3 - <<'PY' >> "$GITHUB_STEP_SUMMARY"
+          import json
+          d = json.load(open("congress-ci/feed.json"))
+          print(f"## Juris Congressional CI ({d['source']})")
+          print(f"- **Bills checked:** {d['bills_checked']}")
+          print(f"- **Bills with defects:** {d['bills_with_findings']} ({d['total_errors']} errors, {d['total_warnings']} warnings)")
+          print(f"- **Amendments simulated:** {d['total_amendments']}")
+          print(f"- **Downstream CFR impacts:** {d['total_cfr_impacts']}\n")
+          for e in d["entries"]:
+              if e["findings"]:
+                  print(f"### `{e['bill_id']}` — {e['title']} ({e['error_count']} err)")
+                  for f in e["findings"][:6]:
+                      print(f"- **[{f['code']}]** `{f['site']}`: {f['message']}")
+          PY
+
+      - name: Upload Static Congress CI Dashboard & Feeds
+        uses: actions/upload-artifact@v4
+        with:
+          name: juris-congress-ci-report
+          path: congress-ci/
+          retention-days: 30

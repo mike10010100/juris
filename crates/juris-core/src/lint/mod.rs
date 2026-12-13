@@ -15,23 +15,30 @@ pub mod crosswalk;
 /// Compact structural U.S. Code index (`juris index`) and cross-title status registry.
 pub mod index;
 mod patch_engine;
+/// Automated Congress CI dashboard and RSS feed builder (`juris watch`).
+pub mod watch;
 
 pub use amendment_ir::{
     AmendmentOp, BillAmendmentPlan, InsertMode, ParsedBillOp, parse_bill_amendments,
     parse_bill_amendments_with_crosswalk,
 };
-pub use corpus::{lint_checked_program, lint_corpus, lint_corpus_with_global_index};
+pub use corpus::{
+    lint_checked_program, lint_corpus, lint_corpus_with_global_index, lint_ecfr_against_usc_index,
+};
 pub use crosswalk::{ActCrosswalk, ActSectionRule};
 pub use index::{
-    CompactProvision, CompactRef, CorpusIndex, CrossTitleBackref, GlobalStatusIndex,
-    ShardedIndexManifest, build_usc_index, load_backrefs_from_index, load_corpus_from_index,
+    CfrBackref, CompactProvision, CompactRef, CorpusIndex, CrossTitleBackref, GlobalStatusIndex,
+    ShardedIndexManifest, build_usc_and_ecfr_index, build_usc_index, load_backrefs_from_index,
+    load_corpus_from_index, load_ecfr_backrefs_from_index,
 };
 pub use patch_engine::{
-    lint_bill_against_corpus, lint_bill_against_corpus_with_backrefs,
-    lint_bill_against_corpus_with_baseline, lint_bill_against_corpus_with_crosswalk,
+    lint_bill_against_corpus, lint_bill_against_corpus_full,
+    lint_bill_against_corpus_with_backrefs, lint_bill_against_corpus_with_baseline,
+    lint_bill_against_corpus_with_crosswalk,
 };
+pub use watch::{WatchBillEntry, WatchReport};
 
-use crate::xml_ingest::StatutoryCorpus;
+use crate::xml_ingest::{CfrUscEdgeKind, StatutoryCorpus};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
@@ -182,6 +189,23 @@ pub struct LintFinding {
     pub ramseyer: Option<RamseyerContext>,
 }
 
+/// Downstream federal regulation affected when a bill amends or strikes a U.S. Code provision.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CfrImpact {
+    /// Affected eCFR Part or Section URI (e.g., `"/us/cfr/t29/pt541"` or `"/us/cfr/t29/s541.600"`).
+    pub cfr_node: String,
+    /// Human-readable Part or Section heading.
+    pub cfr_heading: String,
+    /// U.S. Code URI touched by the bill.
+    pub usc_target: String,
+    /// Raw citation appearing in the regulation's `<AUTH>` header or text.
+    pub raw_cite: String,
+    /// Whether this link is an `<AUTH>` statutory authority delegation or operative citation.
+    pub edge_kind: CfrUscEdgeKind,
+    /// Concise explanation of why this regulation is impacted.
+    pub reason: String,
+}
+
 /// Complete structural lint report produced by `juris lint`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LintReport {
@@ -197,6 +221,9 @@ pub struct LintReport {
     pub amendments_applied: usize,
     /// All findings in deterministic discovery order.
     pub findings: Vec<LintFinding>,
+    /// Downstream eCFR regulations referencing or deriving authority from amended U.S.C. sections.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub downstream_cfr_impacts: Vec<CfrImpact>,
 }
 
 impl LintReport {
@@ -260,30 +287,57 @@ impl LintReport {
         );
         if self.findings.is_empty() {
             out.push_str("\nOK: 0 structural or drafting defects found.\n");
-            return out;
+        } else {
+            out.push('\n');
+            for (idx, f) in self.findings.iter().enumerate() {
+                let _ = writeln!(
+                    out,
+                    "  {}. [{} | {} | {}] @ {}",
+                    idx + 1,
+                    f.code,
+                    f.basis,
+                    f.severity,
+                    f.site
+                );
+                let _ = writeln!(out, "     {}", f.message);
+                if let Some(t) = &f.target {
+                    let _ = writeln!(out, "     target: {t}");
+                }
+                if let Some(s) = &f.suggestion {
+                    let _ = writeln!(out, "     fix: {s}");
+                }
+                if let Some(ram) = &f.ramseyer {
+                    let _ = writeln!(out, "     ramseyer ({}):", ram.provision);
+                    let _ = writeln!(out, "       - BEFORE: {}", ram.before);
+                    let _ = writeln!(out, "       + AFTER:  {}", ram.after);
+                }
+            }
         }
-        out.push('\n');
-        for (idx, f) in self.findings.iter().enumerate() {
+        if !self.downstream_cfr_impacts.is_empty() {
             let _ = writeln!(
                 out,
-                "  {}. [{} | {} | {}] @ {}",
-                idx + 1,
-                f.code,
-                f.basis,
-                f.severity,
-                f.site
+                "\nDownstream eCFR Regulatory Impacts: {} link(s)",
+                self.downstream_cfr_impacts.len()
             );
-            let _ = writeln!(out, "     {}", f.message);
-            if let Some(t) = &f.target {
-                let _ = writeln!(out, "     target: {t}");
+            for (idx, imp) in self.downstream_cfr_impacts.iter().take(25).enumerate() {
+                let _ = writeln!(
+                    out,
+                    "  {}. [{}] {} ({}) <- {} ({}) — {}",
+                    idx + 1,
+                    imp.edge_kind,
+                    imp.cfr_node,
+                    imp.cfr_heading,
+                    imp.usc_target,
+                    imp.raw_cite,
+                    imp.reason
+                );
             }
-            if let Some(s) = &f.suggestion {
-                let _ = writeln!(out, "     fix: {s}");
-            }
-            if let Some(ram) = &f.ramseyer {
-                let _ = writeln!(out, "     ramseyer ({}):", ram.provision);
-                let _ = writeln!(out, "       - BEFORE: {}", ram.before);
-                let _ = writeln!(out, "       + AFTER:  {}", ram.after);
+            if self.downstream_cfr_impacts.len() > 25 {
+                let _ = writeln!(
+                    out,
+                    "  ... and {} additional CFR impact(s) (use --json for full list)",
+                    self.downstream_cfr_impacts.len() - 25
+                );
             }
         }
         out

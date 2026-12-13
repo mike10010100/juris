@@ -1,10 +1,12 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use juris_core::{
-    ActCrosswalk, GlobalStatusIndex, LintKind, LintSeverity, XmlSchemaKind, baseline_finding_keys,
-    build_usc_index, lint_bill_against_corpus, lint_bill_against_corpus_with_backrefs, lint_corpus,
-    lint_corpus_with_global_index, load_backrefs_from_index, load_corpus_from_index,
-    parse_docx_bytes, parse_xml_str, referenced_usc_titles,
+    ActCrosswalk, CfrUscEdgeKind, GlobalStatusIndex, LintKind, LintSeverity, WatchReport,
+    XmlSchemaKind, baseline_finding_keys, build_usc_and_ecfr_index, build_usc_index,
+    extract_usc_cites_from_prose, lint_bill_against_corpus, lint_bill_against_corpus_full,
+    lint_bill_against_corpus_with_backrefs, lint_corpus, lint_corpus_with_global_index,
+    lint_ecfr_against_usc_index, load_backrefs_from_index, load_corpus_from_index,
+    load_ecfr_backrefs_from_index, parse_docx_bytes, parse_xml_str, referenced_usc_titles,
 };
 use std::collections::BTreeSet;
 use std::path::PathBuf;
@@ -512,5 +514,143 @@ fn precision_fixes_handle_olrc_ref_artifacts_deep_redesignations_deferred_l005_a
         "expected cross-title backref L010 on untouched Title 39 § 1003(b), got: {:?}",
         rep_backrefs.findings
     );
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn links_three_layer_bills_to_usc_to_ecfr_and_renders_watch_feeds() {
+    let cites = extract_usc_cites_from_prose(
+        "Authority: 15 U.S.C. 46, 57a; 5 U.S.C. 601 note; 5 U.S.C. appendix; 18 U.S.C. 207 (1988); 41 U.S.C. 38 and 39; 29 U.S.C. 201-203; 31 U.S.C. 3711(a)(2) and 29 CFR 100.604.",
+    );
+    let uris: BTreeSet<String> = cites.into_iter().map(|(u, _)| u).collect();
+    assert!(uris.contains("/us/usc/t15/s46"));
+    assert!(uris.contains("/us/usc/t15/s57a"));
+    assert!(uris.contains("/us/usc/t18/s207"));
+    assert!(uris.contains("/us/usc/t41/s38"));
+    assert!(uris.contains("/us/usc/t41/s39"));
+    assert!(uris.contains("/us/usc/t29/s201"));
+    assert!(uris.contains("/us/usc/t29/s202"));
+    assert!(uris.contains("/us/usc/t29/s203"));
+    assert!(uris.contains("/us/usc/t31/s3711/a/2"));
+    assert!(
+        !uris.contains("/us/usc/t31/s29"),
+        "must not read `29 CFR` as `31 U.S.C. 29`"
+    );
+    assert!(
+        !uris.contains("/us/usc/t5/s601"),
+        "must skip statutory notes"
+    );
+    assert!(!uris.contains("/us/usc/t18/s207/1988"), "must skip years");
+
+    let usc29_xml = r#"<uscDoc xmlns="http://xml.house.gov/schemas/uslm/1.0"><main><title identifier="/us/usc/t29">
+      <section identifier="/us/usc/t29/s207"><num value="207">§ 207.</num><heading>Maximum hours</heading>
+        <subsection identifier="/us/usc/t29/s207/a"><num value="a">(a)</num><content>Overtime compensation.</content></subsection>
+      </section>
+      <section identifier="/us/usc/t29/s999" status="repealed"><num value="999">§ 999.</num><heading>Repealed.</heading></section>
+    </title></main></uscDoc>"#;
+
+    let ecfr29_xml = r#"<ECFRBRWS><DIV1 N="29" NODE="29:1" TYPE="TITLE">
+      <DIV5 N="541" NODE="29:1.1.1" TYPE="PART">
+        <HEAD>PART 541—DEFINING AND DELIMITING EXEMPTIONS</HEAD>
+        <AUTH><HED>Authority:</HED><PSPACE>29 U.S.C. 207; 29 U.S.C. 999.</PSPACE></AUTH>
+        <DIV8 N="§ 541.600" TYPE="SECTION">
+          <HEAD>§ 541.600 Amount of salary required.</HEAD>
+          <P>Implements overtime exemptions under 29 U.S.C. 207(a).</P>
+        </DIV8>
+      </DIV5>
+    </DIV1></ECFRBRWS>"#;
+
+    let bill_xml = r#"<bill><form><legis-num>H.R. 7777</legis-num></form><legis-body>
+      <section><enum>1.</enum><text>Section 207 of title 29, United States Code, is amended—</text>
+        <paragraph><enum>(1)</enum><text>by redesignating subsection (a) as subsection (b); and</text></paragraph>
+        <paragraph><enum>(2)</enum><text>by inserting before subsection (b), as redesignated, the following:
+          <quoted-block><subsection><enum>(a)</enum><header>Definitions</header><text>Defines covered employer.</text></subsection></quoted-block>
+        </text></paragraph>
+      </section>
+    </legis-body></bill>"#;
+
+    // 1. Cross-layer eCFR audit catches repealed `<AUTH>` authority `29 U.S.C. 999`
+    let usc29 = parse_xml_str(usc29_xml, "usc29.xml", &[]).unwrap();
+    let ecfr29 = parse_xml_str(ecfr29_xml, "ECFR-title29.xml", &[]).unwrap();
+    let mut gidx = GlobalStatusIndex::default();
+    gidx.add_corpus(&usc29);
+    let ecfr_rep = lint_ecfr_against_usc_index(&ecfr29, &gidx);
+    assert!(
+        ecfr_rep.findings.iter().any(|f| {
+            f.kind == LintKind::RepealedOrReservedReference
+                && f.site == "/us/cfr/t29/pt541"
+                && f.target.as_deref() == Some("/us/usc/t29/s999")
+        }),
+        "expected repealed <AUTH> finding: {:?}",
+        ecfr_rep.findings
+    );
+
+    // 2. 3-layer sharded index (`usc` + `ecfr`) catches BOTH regulatory L010 redirect AND `<AUTH>` CfrImpact
+    let tmp = make_temp_dir("three_layer");
+    let udir = tmp.join("usc");
+    let edir = tmp.join("ecfr");
+    let idx_dir = tmp.join("idx");
+    std::fs::create_dir_all(&udir).unwrap();
+    std::fs::create_dir_all(&edir).unwrap();
+    std::fs::write(udir.join("usc29.xml"), usc29_xml).unwrap();
+    std::fs::write(edir.join("ECFR-title29.xml"), ecfr29_xml).unwrap();
+
+    let manifest = build_usc_and_ecfr_index(&udir, Some(&edir), &idx_dir, true).unwrap();
+    assert_eq!(
+        manifest.ecfr_backrefs_file.as_deref(),
+        Some("ecfr_backrefs.jidx.json")
+    );
+    assert!(manifest.ecfr_edges_count >= 3);
+
+    let only_29: BTreeSet<String> = ["29".to_string()].into_iter().collect();
+    let (_loaded, base) = load_corpus_from_index(&idx_dir, Some(&only_29)).unwrap();
+    let backrefs = load_backrefs_from_index(&idx_dir).unwrap();
+    let ecfr_backrefs = load_ecfr_backrefs_from_index(&idx_dir).unwrap();
+    let bill = parse_xml_str(bill_xml, "hr7777.xml", &[]).unwrap();
+    let cw = ActCrosswalk::builtin_federal();
+    let base_keys = baseline_finding_keys(&lint_corpus(&base));
+
+    let rep = lint_bill_against_corpus_full(
+        &base,
+        &bill,
+        &base_keys,
+        &cw,
+        Some(&backrefs),
+        Some(&ecfr_backrefs),
+    );
+    assert!(
+        rep.findings.iter().any(|f| {
+            f.kind == LintKind::SilentCrossReferenceRedirect
+                && f.site == "/us/cfr/t29/s541.600"
+                && f.target.as_deref() == Some("/us/usc/t29/s207/a")
+                && f.ramseyer.is_some()
+        }),
+        "expected regulatory L010 on 29 CFR § 541.600: {:?}",
+        rep.findings
+    );
+    assert!(
+        rep.downstream_cfr_impacts.iter().any(|i| {
+            i.cfr_node == "/us/cfr/t29/pt541" && i.edge_kind == CfrUscEdgeKind::AuthorityGrant
+        }),
+        "expected <AUTH> CfrImpact on 29 CFR Part 541: {:?}",
+        rep.downstream_cfr_impacts
+    );
+
+    // 3. WatchReport HTML & RSS rendering
+    let mut watch = WatchReport::new("2026-12-13", "Test Congress");
+    watch.push_bill(
+        "hr7777.xml".to_string(),
+        Some("https://example.org/hr7777.xml".to_string()),
+        vec!["29".to_string()],
+        rep,
+    );
+    watch.sort_by_severity();
+    let html = watch.render_html();
+    let rss = watch.render_rss("https://mike10010100.github.io/juris/");
+    assert!(html.contains("29 CFR") || html.contains("/us/cfr/t29/pt541"));
+    assert!(html.contains("Ramseyer"));
+    assert!(rss.contains("<rss version=\"2.0\">"));
+    assert!(rss.contains("hr7777.xml"));
+
     let _ = std::fs::remove_dir_all(&tmp);
 }

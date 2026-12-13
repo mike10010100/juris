@@ -5,13 +5,13 @@
 
 use super::amendment_ir::{AmendmentOp, InsertMode, parse_bill_amendments_with_crosswalk};
 use super::crosswalk::ActCrosswalk;
-use super::index::CrossTitleBackref;
+use super::index::{CfrBackref, CrossTitleBackref};
 use super::{
-    BaselineKey, LintBasis, LintFinding, LintKind, LintReport, LintSeverity, RamseyerContext,
-    baseline_finding_keys, lint_corpus, push_finding,
+    BaselineKey, CfrImpact, LintBasis, LintFinding, LintKind, LintReport, LintSeverity,
+    RamseyerContext, baseline_finding_keys, lint_corpus, push_finding,
 };
 use crate::xml_ingest::{
-    CrossRefKind, ProvisionNode, ProvisionStatus, StatutoryCorpus, SubdivisionKind,
+    CfrUscEdgeKind, CrossRefKind, ProvisionNode, ProvisionStatus, StatutoryCorpus, SubdivisionKind,
 };
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -59,6 +59,29 @@ pub fn lint_bill_against_corpus_with_backrefs(
     crosswalk: &ActCrosswalk,
     cross_title_backrefs: Option<&BTreeMap<String, Vec<CrossTitleBackref>>>,
 ) -> LintReport {
+    lint_bill_against_corpus_full(
+        base,
+        bill,
+        baseline_keys,
+        crosswalk,
+        cross_title_backrefs,
+        None,
+    )
+}
+
+/// Full 3-layer bill linter (`Bills` → `U.S. Code` → `eCFR`).
+///
+/// Checks intra-title & cross-title `U.S. Code` backrefs (`backrefs.jidx.json`) AND downstream
+/// `eCFR` regulatory authority/citation backrefs (`ecfr_backrefs.jidx.json`), reporting both
+/// direct `L010` redirections inside live regulations and downstream `CfrImpact` alerts.
+pub fn lint_bill_against_corpus_full(
+    base: &StatutoryCorpus,
+    bill: &StatutoryCorpus,
+    baseline_keys: &BTreeSet<BaselineKey>,
+    crosswalk: &ActCrosswalk,
+    cross_title_backrefs: Option<&BTreeMap<String, Vec<CrossTitleBackref>>>,
+    ecfr_backrefs: Option<&BTreeMap<String, Vec<CfrBackref>>>,
+) -> LintReport {
     let plan = parse_bill_amendments_with_crosswalk(base, bill, crosswalk);
 
     let mut patched = base.clone();
@@ -70,9 +93,14 @@ pub fn lint_bill_against_corpus_with_backrefs(
     let mut rebound_ids: BTreeMap<String, (String, String)> = BTreeMap::new();
     let mut conforming_updated_sites: BTreeSet<String> = BTreeSet::new();
     let mut pending_gap_checks: Vec<(String, String, SubdivisionKind, u32, String)> = Vec::new();
+    let mut amended_usc_targets: BTreeSet<String> = BTreeSet::new();
 
     for parsed in &plan.ops {
         let target_id = &parsed.target_id;
+        if target_id.starts_with("/us/usc/") {
+            amended_usc_targets.insert(target_id.clone());
+            amended_usc_targets.insert(crate::xml_ingest::section_prefix(target_id).to_string());
+        }
         match &parsed.op {
             AmendmentOp::ConformingRefRewrite {
                 old_suffix,
@@ -770,6 +798,87 @@ pub fn lint_bill_against_corpus_with_backrefs(
         }
     }
 
+    // Check 3-layer U.S. Code -> eCFR regulatory impact (`ecfr_backrefs.jidx.json`):
+    // 1) Any eCFR section directly citing a silently redirected `rebound_id` triggers an `L010` error!
+    // 2) Any eCFR `<AUTH>` authority grant or operative citation touching an amended/struck U.S.C.
+    //    section is surfaced in `downstream_cfr_impacts`.
+    let mut downstream_cfr_impacts: Vec<CfrImpact> = Vec::new();
+    if let Some(ecfr_map) = ecfr_backrefs {
+        for (rebound_target, (old_desc, moved_from)) in &rebound_ids {
+            if let Some(cfr_refs) = ecfr_map.get(rebound_target) {
+                let old_target = base
+                    .provisions
+                    .get(rebound_target)
+                    .map_or_else(|| old_desc.clone(), format_node_summary);
+                let new_target = patched
+                    .provisions
+                    .get(rebound_target)
+                    .map_or_else(|| moved_from.clone(), format_node_summary);
+                for cref in cfr_refs {
+                    push_finding(
+                        &mut combined,
+                        LintFinding {
+                            kind: LintKind::SilentCrossReferenceRedirect,
+                            code: LintKind::SilentCrossReferenceRedirect.code().to_string(),
+                            severity: LintSeverity::Error,
+                            basis: LintBasis::StructuralProof,
+                            site: cref.cfr_node.clone(),
+                            target: Some(rebound_target.clone()),
+                            message: format!(
+                                "federal regulation `{}` ({}) cites `{}` (`{rebound_target}`), which is silently redirected ({old_desc} and replaced by {moved_from})",
+                                cref.cfr_node, cref.cfr_heading, cref.raw_cite
+                            ),
+                            suggestion: Some(format!(
+                                "issue a conforming regulatory update to `{}` or preserve `{rebound_target}`",
+                                cref.cfr_node
+                            )),
+                            ramseyer: Some(RamseyerContext {
+                                provision: format!(
+                                    "{} ({}) cites `{}`",
+                                    cref.cfr_node, cref.cfr_heading, cref.raw_cite
+                                ),
+                                before: format!("{rebound_target} -> {old_target}"),
+                                after: format!("{rebound_target} -> {new_target}"),
+                            }),
+                        },
+                    );
+                }
+            }
+        }
+
+        let mut seen_impacts: BTreeSet<(String, String, CfrUscEdgeKind)> = BTreeSet::new();
+        for usc_uri in &amended_usc_targets {
+            if let Some(cfr_refs) = ecfr_map.get(usc_uri) {
+                let reason = if rebound_ids.contains_key(usc_uri) {
+                    "statutory target redesignated and replaced (high risk of regulatory misdirection)"
+                } else if struck_ids.contains(usc_uri) {
+                    "statutory target struck by bill"
+                } else {
+                    "bill amends statutory provision referenced by regulation"
+                };
+                for cref in cfr_refs {
+                    if seen_impacts.insert((cref.cfr_node.clone(), usc_uri.clone(), cref.kind)) {
+                        downstream_cfr_impacts.push(CfrImpact {
+                            cfr_node: cref.cfr_node.clone(),
+                            cfr_heading: cref.cfr_heading.clone(),
+                            usc_target: usc_uri.clone(),
+                            raw_cite: cref.raw_cite.clone(),
+                            edge_kind: cref.kind,
+                            reason: reason.to_string(),
+                        });
+                    }
+                }
+            }
+        }
+        // Sort authority grants ahead of operative citations, then by CFR URI
+        downstream_cfr_impacts.sort_by(|a, b| {
+            a.edge_kind
+                .cmp(&b.edge_kind)
+                .then_with(|| a.cfr_node.cmp(&b.cfr_node))
+                .then_with(|| a.usc_target.cmp(&b.usc_target))
+        });
+    }
+
     LintReport {
         title: format!("{} applied to {}", bill.title, base.title),
         provisions_checked: post_report.provisions_checked + bill.provisions.len(),
@@ -777,6 +886,7 @@ pub fn lint_bill_against_corpus_with_backrefs(
         external_refs_skipped: post_report.external_refs_skipped,
         amendments_applied,
         findings: combined,
+        downstream_cfr_impacts,
     }
 }
 

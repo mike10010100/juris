@@ -543,7 +543,10 @@ fn refine_target_from_lead(current: &str, text: &str) -> Option<String> {
     let trimmed = text.trim_start();
     let lower = trimmed.to_ascii_lowercase();
     // Handle chapter-level lead-ins (`Chapter 9 of title 31 is amended— (1) in section 902(a)—`)
-    if let Some(rest) = lower.strip_prefix("in section ") {
+    // Only apply when `current` is a bare title URI (`/us/usc/t31`), never overriding an active section.
+    if !current.contains("/s")
+        && let Some(rest) = lower.strip_prefix("in section ")
+    {
         let orig_rest = &trimmed["in section ".len()..];
         let sec_len = rest
             .bytes()

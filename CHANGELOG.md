@@ -4,9 +4,17 @@ All notable changes to `juris` are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and `juris` adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html) starting at `1.0.0`.
 
-## [Unreleased]
+## [1.4.0] - 2026-12-13
 
 ### Added
+- **3-Layer Statutory ↔ Regulatory Graph (`Bills → U.S. Code → eCFR`, `xml_ingest.rs`, `index.rs`, `patch_engine.rs`)**:
+  - Extracts eCFR `<AUTH>` statutory authority grants (`CfrUscEdgeKind::AuthorityGrant`) and operative `<DIV8>` CFR→U.S.C. citations (`CfrUscEdgeKind::RegulatoryCitation`) via `extract_usc_cites_from_prose`.
+  - `juris index --usc-dir <DIR> --ecfr-dir <DIR> --output <OUT> --sharded` writes `ecfr_backrefs.jidx.json` alongside `backrefs.jidx.json`.
+  - `juris lint --index <DIR> --bill <BILL>` now surfaces both direct regulatory `L010` silent redirections (with Ramseyer Before/After diffs) and `downstream_cfr_impacts` listing every live CFR Part/Section affected by the bill.
+  - `juris lint --ecfr-dir <DIR> --usc-dir <DIR>` (`lint_ecfr_against_usc_index`) audits live federal regulations against the 58-title U.S. Code, catching stale/repealed `<AUTH>` statutory grants (e.g., `29 CFR Parts 4 & 6` citing recodified Title 40/41 provisions and `16 CFR Parts 1145 & 1199` citing repealed Title 15 provisions).
+- **Automated Congressional & Regulatory CI (`juris watch`, `watch.rs`, `.github/workflows/congress-ci.yml`)**:
+  - New `juris watch --index <DIR> [--bills-dir <DIR> | --congress <N>] --output-dir <OUT>` subcommand with in-memory shard caching emits a standalone static HTML dashboard (`index.html`), machine-readable `feed.json`, and valid RSS 2.0 `feed.xml` (verified across 200 live Session 2 bills: `133` downstream CFR impacts across Title 16 & Title 29).
+  - Scheduled daily GitHub Actions workflow (`.github/workflows/congress-ci.yml`) runs live GovInfo bill linting with step summaries and artifact publication.
 - **Full-Code Cross-Title Reverse Citation Table (`backrefs.jidx.json`, `load_backrefs_from_index`, `lint_bill_against_corpus_with_backrefs`)**: `juris index --sharded` now indexes cross-title citations across all 58 U.S. Code titles (5.5 MB `backrefs.jidx.json`), enabling `juris lint --index ... --bill ...` to catch `L010` silent redirections even inside untouched foreign U.S. Code titles (uncovering `39 U.S.C. § 1003(b)` on H.R. 4465 and `50 U.S.C. § 3052(c)(2)` in the National Security Act on H.R. 9086).
 
 ### Fixed

@@ -5,8 +5,8 @@
 //! sub-second CLI bill linting without keeping 700 MB of raw XML on disk).
 
 use crate::xml_ingest::{
-    CrossRef, CrossRefKind, ProvisionNode, ProvisionStatus, StatutoryCorpus, SubdivisionKind,
-    XmlSchemaKind, parse_xml_file,
+    CfrUscEdgeKind, CrossRef, CrossRefKind, ProvisionNode, ProvisionStatus, StatutoryCorpus,
+    SubdivisionKind, XmlSchemaKind, parse_xml_file,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -95,6 +95,25 @@ pub struct CrossTitleBackref {
     pub sn: String,
 }
 
+/// Reverse statutory→regulatory dependency entry indexed in `ecfr_backrefs.jidx.json`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CfrBackref {
+    /// Affected eCFR Part or Section URI (e.g., `"/us/cfr/t29/pt541"` or `"/us/cfr/t29/s541.600"`).
+    pub cfr_node: String,
+    /// Human-readable Part or Section heading.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub cfr_heading: String,
+    /// Raw citation string in the eCFR `<AUTH>` header or section text.
+    pub raw_cite: String,
+    /// Authority delegation vs. operative regulatory citation.
+    pub kind: CfrUscEdgeKind,
+}
+
+#[allow(clippy::trivially_copy_pass_by_ref)]
+const fn is_zero_usize(v: &usize) -> bool {
+    *v == 0
+}
+
 /// Manifest file (`manifest.json`) describing a sharded per-title U.S. Code index directory.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ShardedIndexManifest {
@@ -111,6 +130,12 @@ pub struct ShardedIndexManifest {
     /// Optional relative filename for cross-title reverse citation map (`"backrefs.jidx.json"`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub backrefs_file: Option<String>,
+    /// Optional relative filename for U.S. Code → eCFR reverse regulatory impact map (`"ecfr_backrefs.jidx.json"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ecfr_backrefs_file: Option<String>,
+    /// Total U.S. Code → eCFR authority/citation edges indexed.
+    #[serde(default, skip_serializing_if = "is_zero_usize")]
+    pub ecfr_edges_count: usize,
 }
 
 /// Lightweight cross-title status registry used for full-Code cross-title citation checking.
@@ -313,6 +338,20 @@ pub fn build_usc_index(
     out_path: &Path,
     sharded: bool,
 ) -> Result<ShardedIndexManifest, String> {
+    build_usc_and_ecfr_index(usc_dir, None, out_path, sharded)
+}
+
+/// Build a compact U.S. Code index optionally enriched with an eCFR regulatory impact layer.
+///
+/// When `ecfr_dir` is provided alongside `sharded == true`, streams all `*.xml` files in `ecfr_dir`,
+/// extracts `<AUTH>` statutory authority grants and operative CFR→U.S.C. citations, and writes
+/// `ecfr_backrefs.jidx.json` alongside `manifest.json`.
+pub fn build_usc_and_ecfr_index(
+    usc_dir: &Path,
+    ecfr_dir: Option<&Path>,
+    out_path: &Path,
+    sharded: bool,
+) -> Result<ShardedIndexManifest, String> {
     let title_files = super::discover_usc_title_files(usc_dir).map_err(|e| {
         format!(
             "failed to discover U.S. Code XML files in `{}`: {e}",
@@ -374,6 +413,55 @@ pub fn build_usc_index(
         std::fs::write(&bpath, bjson)
             .map_err(|e| format!("failed to write `{}`: {e}", bpath.display()))?;
 
+        // Optional 3-layer eCFR statutory-authority & citation reverse index
+        let mut ecfr_backrefs_file = None;
+        let mut ecfr_edges_count = 0usize;
+        if let Some(edir) = ecfr_dir {
+            let mut ecfr_map: BTreeMap<String, Vec<CfrBackref>> = BTreeMap::new();
+            let mut ecfr_xmls = Vec::new();
+            let rd = std::fs::read_dir(edir)
+                .map_err(|e| format!("failed to read eCFR dir `{}`: {e}", edir.display()))?;
+            for entry in rd.flatten() {
+                let p = entry.path();
+                if p.is_file() && p.extension().is_some_and(|e| e.eq_ignore_ascii_case("xml")) {
+                    ecfr_xmls.push(p);
+                }
+            }
+            ecfr_xmls.sort();
+            for xml_path in &ecfr_xmls {
+                let corpus = parse_xml_file(xml_path, &[]).map_err(|e| e.to_string())?;
+                for edge in &corpus.cfr_usc_edges {
+                    ecfr_edges_count += 1;
+                    let entry = CfrBackref {
+                        cfr_node: edge.cfr_node.clone(),
+                        cfr_heading: edge.cfr_heading.clone(),
+                        raw_cite: edge.raw_cite.clone(),
+                        kind: edge.kind,
+                    };
+                    ecfr_map
+                        .entry(edge.usc_target.clone())
+                        .or_default()
+                        .push(entry.clone());
+                    let sec_uri = crate::xml_ingest::section_prefix(&edge.usc_target);
+                    if sec_uri != edge.usc_target {
+                        let list = ecfr_map.entry(sec_uri.to_string()).or_default();
+                        if !list
+                            .iter()
+                            .any(|x| x.cfr_node == entry.cfr_node && x.kind == entry.kind)
+                        {
+                            list.push(entry);
+                        }
+                    }
+                }
+            }
+            let ename = "ecfr_backrefs.jidx.json".to_string();
+            let epath = out_path.join(&ename);
+            let ejson = serde_json::to_string(&ecfr_map).map_err(|e| e.to_string())?;
+            std::fs::write(&epath, ejson)
+                .map_err(|e| format!("failed to write `{}`: {e}", epath.display()))?;
+            ecfr_backrefs_file = Some(ename);
+        }
+
         let manifest = ShardedIndexManifest {
             version: 1,
             title_count: shards.len(),
@@ -381,6 +469,8 @@ pub fn build_usc_index(
             total_refs,
             shards,
             backrefs_file: Some(backrefs_name),
+            ecfr_backrefs_file,
+            ecfr_edges_count,
         };
         let mpath = out_path.join("manifest.json");
         let mjson = serde_json::to_string_pretty(&manifest).map_err(|e| e.to_string())?;
@@ -401,6 +491,8 @@ pub fn build_usc_index(
             total_refs: idx.r.len(),
             shards: BTreeMap::new(),
             backrefs_file: None,
+            ecfr_backrefs_file: None,
+            ecfr_edges_count: 0,
         };
         let json = serde_json::to_string(&idx).map_err(|e| e.to_string())?;
         std::fs::write(out_path, json)
@@ -481,6 +573,32 @@ pub fn load_backrefs_from_index(
         .map_err(|e| format!("failed to read `{}`: {e}", bpath.display()))?;
     serde_json::from_str(&braw)
         .map_err(|e| format!("invalid backrefs JSON `{}`: {e}", bpath.display()))
+}
+
+/// Load the optional U.S. Code → eCFR reverse impact table (`ecfr_backrefs.jidx.json`) from a
+/// sharded index directory. Returns an empty map if not present.
+pub fn load_ecfr_backrefs_from_index(
+    index_path: &Path,
+) -> Result<BTreeMap<String, Vec<CfrBackref>>, String> {
+    if !index_path.is_dir() {
+        return Ok(BTreeMap::new());
+    }
+    let mpath = index_path.join("manifest.json");
+    let raw = std::fs::read_to_string(&mpath)
+        .map_err(|e| format!("failed to read `{}`: {e}", mpath.display()))?;
+    let manifest: ShardedIndexManifest = serde_json::from_str(&raw)
+        .map_err(|e| format!("invalid sharded index manifest `{}`: {e}", mpath.display()))?;
+    let Some(ef) = manifest.ecfr_backrefs_file else {
+        return Ok(BTreeMap::new());
+    };
+    let epath = index_path.join(ef);
+    if !epath.exists() {
+        return Ok(BTreeMap::new());
+    }
+    let eraw = std::fs::read_to_string(&epath)
+        .map_err(|e| format!("failed to read `{}`: {e}", epath.display()))?;
+    serde_json::from_str(&eraw)
+        .map_err(|e| format!("invalid eCFR backrefs JSON `{}`: {e}", epath.display()))
 }
 
 fn title_scope_of(uri: &str) -> &str {
