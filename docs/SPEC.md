@@ -259,9 +259,9 @@ Judicial decisions are first-class declarations with a three-tier hierarchy:
 | :--- | :--- | :--- |
 | `E0101`–`E0149` | Type, dimension, evidence, enum exhaustiveness | `E0105` (unit/currency mismatch), `E0107` (insufficient evidence), `E0109` (duplicate type, multi-span), `E0126` (non-exhaustive `match`), `E0142` (missing enum payload) |
 | `E0201`–`E0209` | Effect isolation | `E0201`/`E0202` (undeclared `Discretionary` effect in `pure` rule) |
-| `E0301`–`E0309` | Authority supremacy | `E0302` (`non_derogable` rule override/amend/repeal, multi-span), `E0303` (`non_derogable` deontic floor violation, multi-span) |
+| `E0301`–`E0309` | Authority supremacy, 3D preemption & delegation | `E0302` (`non_derogable` / non-orderable `floor` override/repeal, multi-span), `E0303` (`non_derogable` deontic floor violation, multi-span), `E0304` (`field` preemption violation, multi-span), `E0305` (`ceiling` preemption violation, multi-span), `E0306` (Hohfeldian `immunity` violation, multi-span), `E0307` (unknown `delegated_by` target), `E0308` (cyclic `delegated_by` chain) |
 | `E0501`–`E0509` | Verification & optimization blocks | `E0502` (non-`Bool` verify body) |
-| `E0701`–`E0705` | Judicial stare decisis | `E0701` (court hierarchy violation, multi-span), `E0702` (unknown holding), `E0703` (anachronistic overrule, multi-span), `E0704` (precedent cycle), `E0705` (duplicate holding, multi-span) |
+| `E0701`–`E0707` | Judicial stare decisis & statutory ambiguity | `E0701` (court hierarchy violation, multi-span), `E0702` (unknown holding), `E0703` (anachronistic overrule, multi-span), `E0704` (precedent cycle), `E0705` (duplicate holding, multi-span), `E0706` (duplicate `interpretation`, multi-span), `E0707` (`interpretation` signature mismatch, multi-span) |
 
 ### Structural Corpus & Bill Linter (`juris lint`)
 - `L001`: Dangling internal or cross-title cross-reference (`Error` for explicit/unresolved broken targets; `Warning` for explicit sibling context-carried shorthands and pre-1950 FDCA numeric-subparagraph conventions)

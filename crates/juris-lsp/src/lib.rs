@@ -445,6 +445,12 @@ impl LspServer {
                     11, // Interface / Judicial precedent
                     &h.span,
                 ),
+                Item::Interpretation(interp) => (
+                    interp.name.clone(),
+                    format!("interpretation of {}", interp.target),
+                    12, // Function
+                    &interp.span,
+                ),
                 Item::Deontic(d) => (
                     d.name.clone(),
                     format!("deontic ({} clauses)", d.clauses.len()),
@@ -582,6 +588,9 @@ impl LspServer {
             for item in &doc.program.items {
                 match item {
                     Item::Rule(r) => items.push(json!({"label": r.name, "kind": 3})),
+                    Item::Interpretation(interp) => {
+                        items.push(json!({"label": interp.name, "kind": 3}));
+                    }
                     Item::Holding(h) => items.push(json!({"label": h.name, "kind": 8})),
                     Item::Struct(s) => items.push(json!({"label": s.name, "kind": 22})),
                     Item::Enum(e) => items.push(json!({"label": e.name, "kind": 13})),
@@ -1104,6 +1113,12 @@ fn format_ast_hover(program: &Program, name: &str) -> Option<String> {
                     h.name, h.court
                 ));
             }
+            Item::Interpretation(interp) if interp.name == name => {
+                return Some(format!(
+                    "```juris\ninterpretation {} of {}\n```",
+                    interp.name, interp.target
+                ));
+            }
             Item::Struct(s) if s.name == name => {
                 return Some(format!("```juris\nstruct {}\n```", s.name));
             }
@@ -1123,6 +1138,9 @@ fn find_symbol_span_in_checked(program: &CheckedProgram, name: &str) -> Option<S
     if let Some(h) = program.find_holding(name) {
         return Some(h.decl.span.clone());
     }
+    if let Some(interp) = program.find_interpretation(name) {
+        return Some(interp.decl.span.clone());
+    }
     if let Some(s) = program.structs.get(name) {
         return Some(s.decl.span.clone());
     }
@@ -1139,6 +1157,9 @@ fn find_symbol_span_in_ast(program: &Program, name: &str) -> Option<Span> {
     for item in &program.items {
         match item {
             Item::Rule(r) if r.name == name => return Some(r.span.clone()),
+            Item::Interpretation(interp) if interp.name == name => {
+                return Some(interp.span.clone());
+            }
             Item::Holding(h) if h.name == name => return Some(h.span.clone()),
             Item::Struct(s) if s.name == name => return Some(s.span.clone()),
             Item::Enum(e) if e.name == name => return Some(e.span.clone()),

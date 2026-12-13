@@ -740,6 +740,10 @@ fn render_markdown(
                     || "Check appellate circuit uniformity across all interpreted targets".to_string(),
                     |t| format!("Check appellate circuit uniformity on `{t}`"),
                 ),
+                VerifyKind::PreemptionSound { target } => target.as_ref().map_or_else(
+                    || "Verify all lower-authority overrides respect higher-authority floor/ceiling preemption bounds".to_string(),
+                    |t| format!("Verify lower-authority overrides of `{t}` respect floor/ceiling preemption bounds"),
+                ),
             };
             let _ = writeln!(out, "- **Verify `{}`:** {desc}", v.name);
         }
@@ -786,6 +790,8 @@ fn render_deontic_clause_row(out: &mut String, c: &DeonticClause, prefix: &str) 
         NormKind::Obligation => "MUST (Obligation)",
         NormKind::Permission => "MAY (Permission)",
         NormKind::Prohibition => "MUST NOT (Prohibition)",
+        NormKind::Power => "POWER (Delegates/Enacts)",
+        NormKind::Immunity => "IMMUNITY (Immune From)",
     };
     let deadline = c.deadline.as_ref().map_or_else(
         || "—".to_string(),

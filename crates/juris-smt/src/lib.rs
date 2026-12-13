@@ -50,6 +50,8 @@ pub mod diff;
 pub mod emitter;
 /// Plain-language legal determination and Z3 counterfactual challenge report engine (`juris explain`).
 pub mod explain;
+/// Z3 + `MaxSMT` statutory ambiguity & worst-case dollar/liability exposure analyzer (`juris exposure`).
+pub mod exposure;
 /// Automated zero-config statutory loophole, cliff, arbitrage, and dead-law hunter (`juris hunt`).
 pub mod hunt;
 /// Z3 `MaxSMT` statutory optimization (`juris optimize`) for worst-case cliffs, penalties, and bounds.
@@ -70,6 +72,10 @@ pub use diff::{
     VerifyDelta, VerifyRegression, diff_programs,
 };
 pub use explain::{AdjudicationSummary, ChallengePath, ExplainReport, explain_rule};
+pub use exposure::{
+    DirectionalExposure, ExposureOptions, ExposureReport, ExposureStatus,
+    InterpretationPairExposure, InterpretationSummary, analyze_exposure,
+};
 pub use hunt::{HuntFinding, HuntFindingKind, HuntOptions, HuntReport, HuntSeverity, hunt_program};
 pub use juris_syntax::ast::OptimizeDirection;
 pub use optimize::{

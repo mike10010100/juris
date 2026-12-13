@@ -50,6 +50,8 @@ pub mod codegen;
 pub mod date;
 /// Exact 6-decimal fixed-point arithmetic for money, percentages, and units.
 pub mod decimal;
+/// Hohfeldian delegation graph and transitive vacatur cascade analyzer.
+pub mod delegation;
 /// Pure-safe Rust Microsoft Word (`.docx` / OOXML) legislative and contract draft ingester.
 pub mod docx_ingest;
 /// Multi-file statutory dependency and authority-supremacy graph extraction and rendering.
@@ -75,9 +77,12 @@ pub use audit::{AuditReport, audit_program};
 pub use checker::{CheckDiagnostic, ModuleCheckInput, check_program, check_program_units};
 pub use codegen::{CodegenArtifact, CodegenTarget, compile_program};
 pub use decimal::ExactDecimal;
+pub use delegation::{
+    CascadeImpact, DelegationCascadeReport, analyze_delegation_cascade, is_internal_delegation_ref,
+};
 pub use docx_ingest::{parse_docx_bytes, parse_docx_file};
 pub use graph::StatuteGraph;
-pub use ir::{CheckedHolding, CheckedProgram, PrecedentStatus};
+pub use ir::{CheckedHolding, CheckedInterpretation, CheckedProgram, PrecedentStatus};
 pub use lint::{
     ActCrosswalk, ActSectionRule, AmendmentOp, BaselineKey, BatchLintEntry, BatchLintReport,
     BillAmendmentPlan, CfrBackref, CfrImpact, CompactProvision, CompactRef, CorpusIndex,

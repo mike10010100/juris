@@ -66,6 +66,12 @@ pub struct AuditReport {
     /// Pairs of live appellate circuits interpreting the same statutory target.
     #[serde(default)]
     pub potential_circuit_splits: Vec<CircuitSplitCandidate>,
+    /// Total competing statutory interpretations declared.
+    #[serde(default)]
+    pub total_interpretations: usize,
+    /// Competing statutory interpretations grouped by target (`target -> [name (proponent)]`).
+    #[serde(default)]
+    pub competing_interpretations: BTreeMap<String, Vec<String>>,
 }
 
 /// Audit flag describing a retroactively enacted legal provision (`effective_start < enacted`).
@@ -177,6 +183,18 @@ pub fn audit_program(program: &CheckedProgram) -> AuditReport {
         .collect();
     let zombie_precedents = find_zombie_precedents(program);
     let potential_circuit_splits = find_appellate_split_candidates(program, None);
+    let total_interpretations = program.interpretations.len();
+    let mut competing_interpretations: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for interp in &program.interpretations {
+        let label = interp.proponent.as_ref().map_or_else(
+            || interp.name.clone(),
+            |p| format!("{} (by {p})", interp.name),
+        );
+        competing_interpretations
+            .entry(interp.target.clone())
+            .or_default()
+            .push(label);
+    }
 
     AuditReport {
         source_name: program.source_name.clone(),
@@ -201,6 +219,8 @@ pub fn audit_program(program: &CheckedProgram) -> AuditReport {
         abrogated_holdings,
         zombie_precedents,
         potential_circuit_splits,
+        total_interpretations,
+        competing_interpretations,
     }
 }
 
@@ -376,6 +396,18 @@ impl AuditReport {
                         cs.holding_a, cs.circuit_a, cs.holding_b, cs.circuit_b, cs.target
                     );
                 }
+            }
+        }
+
+        if self.total_interpretations > 0 {
+            let _ = writeln!(
+                out,
+                "\nCompeting Statutory Interpretations: {} across {} target(s)",
+                self.total_interpretations,
+                self.competing_interpretations.len()
+            );
+            for (target, list) in &self.competing_interpretations {
+                let _ = writeln!(out, "  - `{target}`: {}", list.join(" vs "));
             }
         }
 

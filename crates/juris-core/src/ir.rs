@@ -2,7 +2,8 @@ use crate::manifest::PackageSummary;
 use crate::types::Ty;
 use juris_syntax::ast::{
     AbrogationSpec, AuthorityTier, CourtTier, DateValue, DeonticDecl, EnumDecl, HoldingDecl,
-    OptimizeDecl, RepealDecl, RuleDecl, StructDecl, TemporalSpec, TestDecl, VerifyDecl,
+    InterpretationDecl, OptimizeDecl, PreemptionMode, RepealDecl, RuleDecl, StructDecl,
+    TemporalSpec, TestDecl, VerifyDecl,
 };
 use juris_syntax::span::Span;
 use serde::{Deserialize, Serialize};
@@ -55,6 +56,9 @@ pub struct CheckedProgram {
     pub parties: BTreeSet<String>,
     /// Checked statutory and fixpoint rules.
     pub rules: Vec<CheckedRule>,
+    /// Checked competing statutory interpretations.
+    #[serde(default)]
+    pub interpretations: Vec<CheckedInterpretation>,
     /// Checked judicial case-law holdings.
     #[serde(default)]
     pub holdings: Vec<CheckedHolding>,
@@ -159,6 +163,9 @@ pub struct CheckedRule {
     pub authority: AuthorityTier,
     /// Whether lower tiers are forbidden from overriding or amending this rule.
     pub non_derogable: bool,
+    /// 3D legal preemption mode (`None`, `NonDerogable`, `Floor`, `Ceiling`, or `Field`).
+    #[serde(default)]
+    pub preemption: PreemptionMode,
     /// Governing legal domain (e.g., `"Tax"`, `"Criminal"`, `"Zoning"`).
     pub domain: String,
     /// Bitemporal effective/enacted/sunset dates.
@@ -171,6 +178,39 @@ pub struct CheckedRule {
     pub discretionary_sites: Vec<DiscretionarySite>,
     /// Original syntax declaration.
     pub decl: RuleDecl,
+}
+
+/// Checked competing statutory interpretation in [`CheckedProgram`].
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CheckedInterpretation {
+    /// Interpretation identifier.
+    pub name: String,
+    /// Target statutory rule name or citation being interpreted.
+    pub target: String,
+    /// Proponent, agency, party, or interpretive school.
+    pub proponent: Option<String>,
+    /// Source file that declared this interpretation.
+    #[serde(default)]
+    pub source_file: String,
+    /// Governing authority tier.
+    pub authority: AuthorityTier,
+    /// 3D preemption mode.
+    #[serde(default)]
+    pub preemption: PreemptionMode,
+    /// Legal domain tag.
+    pub domain: String,
+    /// Judicial holdings relied upon (`follows`).
+    #[serde(default)]
+    pub follows: Vec<String>,
+    /// Statutory delegations relied upon (`delegated_by`).
+    #[serde(default)]
+    pub delegated_by: Vec<String>,
+    /// Resolved `(param_name, param_type)` pairs.
+    pub param_types: Vec<(String, Ty)>,
+    /// Resolved return type.
+    pub return_type: Ty,
+    /// Original syntax declaration.
+    pub decl: InterpretationDecl,
 }
 
 /// Effective doctrinal status of a judicial [`CheckedHolding`] in the current corpus.
@@ -261,6 +301,9 @@ pub struct CheckedRepeal {
     pub authority: AuthorityTier,
     /// Whether the repeal itself is marked `non_derogable`.
     pub non_derogable: bool,
+    /// 3D preemption mode on the repeal.
+    #[serde(default)]
+    pub preemption: PreemptionMode,
     /// Bitemporal effective/enacted dates of the repeal.
     pub temporal: TemporalSpec,
     /// `true` when `effective_start < enacted`.
@@ -283,6 +326,9 @@ pub struct CheckedDeontic {
     pub authority: AuthorityTier,
     /// Whether lower-authority contracts cannot derogate from these prohibitions.
     pub non_derogable: bool,
+    /// 3D legal preemption mode (`None`, `NonDerogable`, `Floor`, `Ceiling`, or `Field`).
+    #[serde(default)]
+    pub preemption: PreemptionMode,
     /// Legal domain tag.
     pub domain: String,
     /// Bitemporal effective/enacted dates.
@@ -307,6 +353,19 @@ impl CheckedProgram {
     /// Look up a judicial case-law holding by name.
     pub fn find_holding(&self, name: &str) -> Option<&CheckedHolding> {
         self.holdings.iter().find(|h| h.name == name)
+    }
+
+    /// Look up a competing statutory interpretation by name.
+    pub fn find_interpretation(&self, name: &str) -> Option<&CheckedInterpretation> {
+        self.interpretations.iter().find(|i| i.name == name)
+    }
+
+    /// Return all competing interpretations targeting `target`.
+    pub fn interpretations_for(&self, target: &str) -> Vec<&CheckedInterpretation> {
+        self.interpretations
+            .iter()
+            .filter(|i| i.target == target)
+            .collect()
     }
 
     /// Return a flat list of every `discretionary` site across all rules in the program.

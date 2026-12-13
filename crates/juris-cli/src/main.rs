@@ -21,10 +21,11 @@ use juris_core::decimal::ExactDecimal;
 use juris_core::{
     ActCrosswalk, BaselineKey, BatchLintReport, CheckedProgram, CodegenTarget, GlobalStatusIndex,
     IngestOptions, LintReport, ReportFormat, StatuteGraph, StatutoryCorpus, WatchReport,
-    XmlSchemaKind, audit_program, baseline_finding_keys, build_lawyer_report,
-    build_usc_and_ecfr_index, compile_program, corpus_to_law_md, discover_usc_title_files,
-    lint_bill_against_corpus_full, lint_bill_against_corpus_with_crosswalk, lint_checked_program,
-    lint_corpus, lint_corpus_with_global_index, lint_ecfr_against_usc_index, load_and_check_path,
+    XmlSchemaKind, analyze_delegation_cascade, audit_program, baseline_finding_keys,
+    build_lawyer_report, build_usc_and_ecfr_index, compile_program, corpus_to_law_md,
+    discover_usc_title_files, lint_bill_against_corpus_full,
+    lint_bill_against_corpus_with_crosswalk, lint_checked_program, lint_corpus,
+    lint_corpus_with_global_index, lint_ecfr_against_usc_index, load_and_check_path,
     load_backrefs_from_index, load_corpus_from_index, load_ecfr_backrefs_from_index,
     parse_docx_file, parse_xml_file, parse_xml_str, referenced_usc_titles_with_crosswalk,
     render_lawyer_report,
@@ -34,8 +35,9 @@ use juris_eval::{
 };
 use juris_lean::{export_lean4, verify_lean4};
 use juris_smt::{
-    DiffOptions, HuntOptions, OptimizeDirection, OptimizeOutcome, RuleOptimizeOptions, abduce_rule,
-    diff_programs, explain_rule, hunt_program, optimize_program, optimize_rule, verify_program,
+    DiffOptions, ExposureOptions, HuntOptions, OptimizeDirection, OptimizeOutcome,
+    RuleOptimizeOptions, abduce_rule, analyze_exposure, diff_programs, explain_rule, hunt_program,
+    optimize_program, optimize_rule, verify_program,
 };
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::{Path, PathBuf};
@@ -395,6 +397,31 @@ enum Commands {
         /// Print generated SMT-LIB2 scripts for each finding
         #[arg(long)]
         dump_smt: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Quantify statutory ambiguity across competing `interpretation` blocks via Z3 SAT & `MaxSMT`
+    Exposure {
+        /// `.law`/`.law.md` file, `juris.toml` manifest, or package directory
+        file: PathBuf,
+        /// Optional target rule name or statutory citation filter
+        #[arg(long)]
+        rule: Option<String>,
+        /// Optional explicit parameter domain bound `var=lo..=hi` (repeatable)
+        #[arg(long = "bound")]
+        bounds: Vec<String>,
+        /// Output structured JSON exposure report
+        #[arg(long)]
+        json: bool,
+    },
+    /// Trace transitive invalidation blast radius when statutory delegations, Hohfeldian powers, or holdings are vacated
+    Cascade {
+        /// `.law`/`.law.md` file, `juris.toml` manifest, or package directory
+        file: PathBuf,
+        /// Vacated statutory rule, deontic block, `Deontic::power`, or holding name (repeatable)
+        #[arg(long = "vacate", required = true)]
+        vacate: Vec<String>,
+        /// Output structured JSON cascade report
         #[arg(long)]
         json: bool,
     },
@@ -1551,6 +1578,44 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
                 } else {
                     print!("{rendered}");
                 }
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+
+        Commands::Exposure {
+            file,
+            rule,
+            bounds,
+            json,
+        } => {
+            let prog = load_program(&file)?;
+            let mut bound_map = BTreeMap::new();
+            for raw in bounds {
+                let (k, v) = raw
+                    .split_once('=')
+                    .ok_or_else(|| format!("--bound expects `var=lo..=hi`, got `{raw}`"))?;
+                bound_map.insert(k.trim().to_string(), v.trim().to_string());
+            }
+            let opts = ExposureOptions {
+                target_filter: rule,
+                bounds: bound_map,
+            };
+            let report = analyze_exposure(&prog, &opts);
+            if json {
+                println!("{}", to_pretty_json(&report)?);
+            } else {
+                print!("{}", report.render_pretty());
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+
+        Commands::Cascade { file, vacate, json } => {
+            let prog = load_program(&file)?;
+            let report = analyze_delegation_cascade(&prog, &vacate);
+            if json {
+                println!("{}", to_pretty_json(&report)?);
+            } else {
+                print!("{}", report.render_pretty());
             }
             Ok(ExitCode::SUCCESS)
         }

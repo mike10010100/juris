@@ -1,7 +1,7 @@
 use juris_core::bitemporal::resolve_rule_family;
 use juris_core::date::duration_to_hours;
 use juris_core::decimal::ExactDecimal;
-use juris_core::ir::{CheckedHolding, CheckedProgram, CheckedRule};
+use juris_core::ir::{CheckedHolding, CheckedInterpretation, CheckedProgram, CheckedRule};
 use juris_core::types::Ty;
 use juris_syntax::ast::{
     BinaryOp, Block, DateValue, Expr, ExprKind, MatchArm, Pattern, PhysicalUnit, Stmt, TypeExpr,
@@ -1073,8 +1073,12 @@ impl<'a> SmtEmitter<'a> {
                             .filter(|h| h.decl.body.is_some())
                         {
                             self.inline_holding(holding, args, env)
+                        } else if let Some(interp) = self.program.find_interpretation(name) {
+                            self.inline_interpretation(interp, args, env)
                         } else {
-                            Err(format!("undefined rule or holding `{name}` in SMT"))
+                            Err(format!(
+                                "undefined rule, holding, or interpretation `{name}` in SMT"
+                            ))
                         }
                     }
                 }
@@ -1260,6 +1264,70 @@ impl<'a> SmtEmitter<'a> {
         let stack_mark = self.let_stack.len();
         self.let_stack.extend(bindings.iter().cloned());
         let body = self.emit_block(body_block, &h_env);
+        self.let_stack.truncate(stack_mark);
+        for (pname, old) in prev_types {
+            if let Some(t) = old {
+                self.var_types.insert(pname, t);
+            } else {
+                self.var_types.remove(&pname);
+            }
+        }
+        Ok(wrap_val_with_lets(body?, &bindings))
+    }
+
+    /// Inline a competing statutory [`CheckedInterpretation`]'s body into the current SMT formula.
+    pub fn inline_interpretation(
+        &mut self,
+        interp: &CheckedInterpretation,
+        args: &[Expr],
+        caller_env: &BTreeMap<String, SmtVal>,
+    ) -> Result<SmtVal, String> {
+        let mut i_env = BTreeMap::new();
+        let mut bindings: Vec<(String, String)> = Vec::new();
+        let mut prev_types = Vec::new();
+        for ((pname, pty), arg) in interp.param_types.iter().zip(args.iter()) {
+            let val = self.emit_expr(arg, caller_env)?;
+            let bound = self.bind_val_ssa("iarg", val, &mut bindings);
+            i_env.insert(pname.clone(), bound);
+            let old = self
+                .var_types
+                .insert(pname.clone(), pty.base_type().clone());
+            prev_types.push((pname.clone(), old));
+        }
+        let stack_mark = self.let_stack.len();
+        self.let_stack.extend(bindings.iter().cloned());
+        self.inline_depth += 1;
+        let body = self.emit_block(&interp.decl.body, &i_env);
+        self.inline_depth = self.inline_depth.saturating_sub(1);
+        self.let_stack.truncate(stack_mark);
+        for (pname, old) in prev_types {
+            if let Some(t) = old {
+                self.var_types.insert(pname, t);
+            } else {
+                self.var_types.remove(&pname);
+            }
+        }
+        Ok(wrap_val_with_lets(body?, &bindings))
+    }
+
+    /// Inline a competing statutory [`CheckedInterpretation`]'s body with pre-bound symbolic arguments.
+    pub fn inline_interpretation_with_vals(
+        &mut self,
+        interp: &CheckedInterpretation,
+        vals: Vec<(String, SmtVal)>,
+    ) -> Result<SmtVal, String> {
+        let mut i_env = BTreeMap::new();
+        let mut bindings: Vec<(String, String)> = Vec::new();
+        let mut prev_types = Vec::new();
+        for ((k, v), (_, pty)) in vals.into_iter().zip(interp.param_types.iter()) {
+            let bound = self.bind_val_ssa("iarg", v, &mut bindings);
+            let old = self.var_types.insert(k.clone(), pty.base_type().clone());
+            prev_types.push((k.clone(), old));
+            i_env.insert(k, bound);
+        }
+        let stack_mark = self.let_stack.len();
+        self.let_stack.extend(bindings.iter().cloned());
+        let body = self.emit_block(&interp.decl.body, &i_env);
         self.let_stack.truncate(stack_mark);
         for (pname, old) in prev_types {
             if let Some(t) = old {

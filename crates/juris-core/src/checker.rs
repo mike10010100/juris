@@ -1,15 +1,17 @@
 use crate::bitemporal::is_retroactive;
+use crate::delegation::is_internal_delegation_ref;
 use crate::ir::{
-    CheckedDeontic, CheckedHolding, CheckedProgram, CheckedRepeal, CheckedRule, DiscretionarySite,
-    EffectSummary, EnumInfo, ModuleSummary, PrecedentStatus, StructInfo,
+    CheckedDeontic, CheckedHolding, CheckedInterpretation, CheckedProgram, CheckedRepeal,
+    CheckedRule, DiscretionarySite, EffectSummary, EnumInfo, ModuleSummary, PrecedentStatus,
+    StructInfo,
 };
 use crate::manifest::PackageSummary;
 use crate::precedent::compute_holding_statuses;
 use crate::types::Ty;
 use juris_syntax::ast::{
     AuthorityTier, BinaryOp, Block, EffectSpec, EnumDecl, EvidenceStandard, Expr, ExprKind, Item,
-    NormKind, OptimizeDecl, Pattern, PhysicalUnit, Program, Stmt, StructDecl, TemporalSpec,
-    TestDecl, TypeExpr, UnaryOp, VerifyDecl, VerifyKind,
+    NormKind, OptimizeDecl, Pattern, PhysicalUnit, PreemptionMode, Program, Stmt, StructDecl,
+    TemporalSpec, TestDecl, TypeExpr, UnaryOp, VerifyDecl, VerifyKind,
 };
 use juris_syntax::span::{RelatedSpan, Span};
 use serde::{Deserialize, Serialize};
@@ -132,6 +134,7 @@ struct Checker<'a> {
     adjudicators: BTreeSet<String>,
     parties: BTreeSet<String>,
     rules: Vec<CheckedRule>,
+    interpretations: Vec<CheckedInterpretation>,
     holdings: Vec<CheckedHolding>,
     repeals: Vec<CheckedRepeal>,
     deontics: Vec<CheckedDeontic>,
@@ -158,6 +161,7 @@ impl<'a> Checker<'a> {
             adjudicators: BTreeSet::new(),
             parties: BTreeSet::new(),
             rules: Vec::new(),
+            interpretations: Vec::new(),
             holdings: Vec::new(),
             repeals: Vec::new(),
             deontics: Vec::new(),
@@ -300,23 +304,30 @@ impl<'a> Checker<'a> {
         // Crucially, `authority` and `domain` directives are scoped to each module so one
         // imported file's authority tier can never leak into another file.
         for unit in self.units {
-            let mut active_authority = (AuthorityTier::StatuteFederal, false);
+            let mut active_authority = (AuthorityTier::StatuteFederal, false, PreemptionMode::None);
             let mut active_domain = "General".to_string();
 
             for item in &unit.program.items {
                 match item {
                     Item::Authority(a) => {
-                        active_authority = (a.tier.clone(), a.non_derogable);
+                        let mode = a.preemption.normalize(a.non_derogable);
+                        active_authority = (a.tier.clone(), mode.is_non_derogable_floor(), mode);
                     }
                     Item::Domain(d) => {
                         active_domain.clone_from(&d.domain);
                     }
                     Item::Rule(r) => {
                         let r = r.as_ref();
-                        let (authority, non_derogable) = r
-                            .authority
-                            .clone()
-                            .unwrap_or_else(|| active_authority.clone());
+                        let (authority, non_derogable, preemption) =
+                            if let Some((tier, non_derog)) = &r.authority {
+                                let mode = r
+                                    .preemption
+                                    .unwrap_or(PreemptionMode::None)
+                                    .normalize(*non_derog);
+                                (tier.clone(), mode.is_non_derogable_floor(), mode)
+                            } else {
+                                active_authority.clone()
+                            };
                         let domain = r.domain.clone().unwrap_or_else(|| active_domain.clone());
                         let param_types: Vec<(String, Ty)> = r
                             .params
@@ -349,12 +360,50 @@ impl<'a> Checker<'a> {
                             return_type,
                             authority,
                             non_derogable,
+                            preemption,
                             domain,
                             temporal: r.temporal.clone(),
                             is_retroactive: is_retroactive(&r.temporal),
                             inferred_effects: effects,
                             discretionary_sites: Vec::new(),
                             decl: r.clone(),
+                        });
+                    }
+                    Item::Interpretation(interp) => {
+                        let interp = interp.as_ref();
+                        let (authority, _, preemption) =
+                            if let Some((tier, non_derog)) = &interp.authority {
+                                let mode = interp
+                                    .preemption
+                                    .unwrap_or(PreemptionMode::None)
+                                    .normalize(*non_derog);
+                                (tier.clone(), mode.is_non_derogable_floor(), mode)
+                            } else {
+                                active_authority.clone()
+                            };
+                        let domain = interp
+                            .domain
+                            .clone()
+                            .unwrap_or_else(|| active_domain.clone());
+                        let param_types: Vec<(String, Ty)> = interp
+                            .params
+                            .iter()
+                            .map(|p| (p.name.clone(), self.resolve_type(&p.ty)))
+                            .collect();
+                        let return_type = self.resolve_type(&interp.return_type);
+                        self.interpretations.push(CheckedInterpretation {
+                            name: interp.name.clone(),
+                            target: interp.target.clone(),
+                            proponent: interp.proponent.clone(),
+                            source_file: unit.path.clone(),
+                            authority,
+                            preemption,
+                            domain,
+                            follows: interp.follows.clone(),
+                            delegated_by: interp.delegated_by.clone(),
+                            param_types,
+                            return_type,
+                            decl: interp.clone(),
                         });
                     }
                     Item::Holding(h) => {
@@ -381,26 +430,39 @@ impl<'a> Checker<'a> {
                         });
                     }
                     Item::Repeal(rep) => {
-                        let (authority, non_derogable) = rep
-                            .authority
-                            .clone()
-                            .unwrap_or_else(|| active_authority.clone());
+                        let (authority, non_derogable, preemption) =
+                            if let Some((tier, non_derog)) = &rep.authority {
+                                let mode = rep
+                                    .preemption
+                                    .unwrap_or(PreemptionMode::None)
+                                    .normalize(*non_derog);
+                                (tier.clone(), mode.is_non_derogable_floor(), mode)
+                            } else {
+                                active_authority.clone()
+                            };
                         self.validate_temporal(&rep.temporal, &rep.target, &rep.span);
                         self.repeals.push(CheckedRepeal {
                             target: rep.target.clone(),
                             source_file: unit.path.clone(),
                             authority,
                             non_derogable,
+                            preemption,
                             temporal: rep.temporal.clone(),
                             is_retroactive: is_retroactive(&rep.temporal),
                             decl: rep.clone(),
                         });
                     }
                     Item::Deontic(d) => {
-                        let (authority, non_derogable) = d
-                            .authority
-                            .clone()
-                            .unwrap_or_else(|| active_authority.clone());
+                        let (authority, non_derogable, preemption) =
+                            if let Some((tier, non_derog)) = &d.authority {
+                                let mode = d
+                                    .preemption
+                                    .unwrap_or(PreemptionMode::None)
+                                    .normalize(*non_derog);
+                                (tier.clone(), mode.is_non_derogable_floor(), mode)
+                            } else {
+                                active_authority.clone()
+                            };
                         let domain = d.domain.clone().unwrap_or_else(|| active_domain.clone());
                         let param_types: Vec<(String, Ty)> = d
                             .params
@@ -414,6 +476,7 @@ impl<'a> Checker<'a> {
                             param_types,
                             authority,
                             non_derogable,
+                            preemption,
                             domain,
                             temporal: d.temporal.clone(),
                             is_retroactive: is_retroactive(&d.temporal),
@@ -428,23 +491,29 @@ impl<'a> Checker<'a> {
             }
         }
 
-        // Pass 3: Check authority supremacy & non_derogable overrides/amends/repeals
+        // Pass 3: Check authority supremacy, 3D preemption (floor/ceiling/field), & overrides/amends/repeals
         self.check_authority_and_targets();
 
         // Pass 3b: Check case-law court hierarchy, holding references, dates, cycles, and statuses
         self.check_holdings_and_precedent();
+
+        // Pass 3c: Check competing statutory interpretations & Hohfeldian delegation chains
+        self.check_interpretations_and_delegations();
 
         // Pass 4: Type-check, evidence-check, and effect-check rule bodies
         for idx in 0..self.rules.len() {
             self.check_rule_body(idx);
         }
 
-        // Pass 4b: Type-check executable holding bodies
+        // Pass 4b: Type-check executable holding bodies & competing statutory interpretation bodies
         for idx in 0..self.holdings.len() {
             self.check_holding_body(idx);
         }
+        for idx in 0..self.interpretations.len() {
+            self.check_interpretation_body(idx);
+        }
 
-        // Pass 5: Check deontic bodies & statutory non-derogable floor violations
+        // Pass 5: Check deontic bodies, statutory floor violations (E0303), & Hohfeldian immunities (E0306)
         self.check_deontics();
 
         // Pass 6: Type-check verify and test blocks
@@ -462,6 +531,7 @@ impl<'a> Checker<'a> {
                 adjudicators: self.adjudicators.clone(),
                 parties: self.parties.clone(),
                 rules: self.rules.clone(),
+                interpretations: self.interpretations.clone(),
                 holdings: self.holdings.clone(),
                 repeals: self.repeals.clone(),
                 deontics: self.deontics.clone(),
@@ -599,7 +669,9 @@ impl<'a> Checker<'a> {
         struct RuleTargetSnap {
             name: String,
             auth: AuthorityTier,
-            non_derogable: bool,
+            preemption: PreemptionMode,
+            domain: String,
+            return_type: Ty,
             overrides: Option<String>,
             amends: Option<String>,
             span: Span,
@@ -611,13 +683,98 @@ impl<'a> Checker<'a> {
             .map(|r| RuleTargetSnap {
                 name: r.name.clone(),
                 auth: r.authority.clone(),
-                non_derogable: r.non_derogable,
+                preemption: r.preemption.normalize(r.non_derogable),
+                domain: r.domain.clone(),
+                return_type: r.return_type.clone(),
                 overrides: r.decl.overrides.clone(),
                 amends: r.decl.amends.clone(),
                 span: r.decl.span.clone(),
             })
             .collect();
 
+        // 1. Field Preemption (`E0304`): higher-authority `field` occupies an entire non-General `domain`
+        let mut occupied_fields: Vec<(String, AuthorityTier, String, String, Span)> = Vec::new();
+        for r in &rule_snapshot {
+            if r.preemption == PreemptionMode::Field && r.domain != "General" {
+                occupied_fields.push((
+                    r.domain.clone(),
+                    r.auth.clone(),
+                    "rule".to_string(),
+                    r.name.clone(),
+                    r.span.clone(),
+                ));
+            }
+        }
+        for d in &self.deontics {
+            if d.preemption.normalize(d.non_derogable) == PreemptionMode::Field
+                && d.domain != "General"
+            {
+                occupied_fields.push((
+                    d.domain.clone(),
+                    d.authority.clone(),
+                    "deontic".to_string(),
+                    d.name.clone(),
+                    d.decl.span.clone(),
+                ));
+            }
+        }
+
+        for r in &rule_snapshot {
+            if r.domain == "General" {
+                continue;
+            }
+            if let Some((_, f_auth, f_kind, f_name, f_span)) = occupied_fields
+                .iter()
+                .find(|(dom, f_auth, _, _, _)| dom == &r.domain && r.auth.rank() < f_auth.rank())
+            {
+                self.err_with_related(
+                    "E0304",
+                    format!(
+                        "field preemption violation: rule `{}` ({}) cannot legislate in domain `{}`, which is field-preempted by {f_kind} `{f_name}` ({f_auth})",
+                        r.name, r.auth, r.domain
+                    ),
+                    r.span.clone(),
+                    format!("field-preempting {f_kind} `{f_name}` ({f_auth}) occupying domain `{}` declared here", r.domain),
+                    f_span.clone(),
+                );
+            }
+        }
+
+        let deontic_field_snaps: Vec<(String, AuthorityTier, String, Span)> = self
+            .deontics
+            .iter()
+            .map(|d| {
+                (
+                    d.name.clone(),
+                    d.authority.clone(),
+                    d.domain.clone(),
+                    d.decl.span.clone(),
+                )
+            })
+            .collect();
+        for (d_name, d_auth, d_domain, d_span) in deontic_field_snaps {
+            if d_domain == "General" {
+                continue;
+            }
+            if let Some((_, f_auth, f_kind, f_name, f_span)) = occupied_fields
+                .iter()
+                .find(|(dom, f_auth, _, _, _)| dom == &d_domain && d_auth.rank() < f_auth.rank())
+            {
+                self.err_with_related(
+                    "E0304",
+                    format!(
+                        "field preemption violation: deontic `{d_name}` ({d_auth}) cannot regulate domain `{d_domain}`, which is field-preempted by {f_kind} `{f_name}` ({f_auth})"
+                    ),
+                    d_span,
+                    format!(
+                        "field-preempting {f_kind} `{f_name}` ({f_auth}) occupying domain `{d_domain}` declared here"
+                    ),
+                    f_span.clone(),
+                );
+            }
+        }
+
+        // 2. Overrides & amends supremacy + 3D preemption (`E0301`, `E0302`, `E0304`, `E0305`)
         for snap in &rule_snapshot {
             for (kind, target_opt) in [("overrides", &snap.overrides), ("amends", &snap.amends)] {
                 if let Some(target_name) = target_opt {
@@ -633,20 +790,74 @@ impl<'a> Checker<'a> {
                         );
                     } else {
                         for t in targets {
-                            if t.non_derogable && snap.auth.rank() < t.auth.rank() {
-                                self.err_with_related(
-                                    "E0302",
-                                    format!(
-                                        "non-derogable authority violation: `{}` ({}) cannot {kind} non-derogable rule `{target_name}` ({})",
-                                        snap.name, snap.auth, t.auth
-                                    ),
-                                    snap.span.clone(),
-                                    format!(
-                                        "locked non_derogable `{target_name}` ({}) declared here",
-                                        t.auth
-                                    ),
-                                    t.span.clone(),
-                                );
+                            if snap.auth.rank() < t.auth.rank() {
+                                match t.preemption {
+                                    PreemptionMode::None => {}
+                                    PreemptionMode::NonDerogable => {
+                                        self.err_with_related(
+                                            "E0302",
+                                            format!(
+                                                "non-derogable authority violation: `{}` ({}) cannot {kind} non-derogable rule `{target_name}` ({})",
+                                                snap.name, snap.auth, t.auth
+                                            ),
+                                            snap.span.clone(),
+                                            format!(
+                                                "locked non_derogable `{target_name}` ({}) declared here",
+                                                t.auth
+                                            ),
+                                            t.span.clone(),
+                                        );
+                                    }
+                                    PreemptionMode::Field => {
+                                        self.err_with_related(
+                                            "E0304",
+                                            format!(
+                                                "field preemption violation: `{}` ({}) cannot {kind} field-preempted rule `{target_name}` ({})",
+                                                snap.name, snap.auth, t.auth
+                                            ),
+                                            snap.span.clone(),
+                                            format!(
+                                                "field-preempted `{target_name}` ({}) declared here",
+                                                t.auth
+                                            ),
+                                            t.span.clone(),
+                                        );
+                                    }
+                                    PreemptionMode::Floor => {
+                                        if !is_preemption_orderable(&t.return_type) {
+                                            self.err_with_related(
+                                                "E0302",
+                                                format!(
+                                                    "floor preemption violation: `{}` ({}) cannot {kind} non-orderable floor rule `{target_name}` ({}; return type `{}` cannot be compared for `>=`)",
+                                                    snap.name, snap.auth, t.auth, t.return_type
+                                                ),
+                                                snap.span.clone(),
+                                                format!(
+                                                    "floor rule `{target_name}` ({}) declared here",
+                                                    t.auth
+                                                ),
+                                                t.span.clone(),
+                                            );
+                                        }
+                                    }
+                                    PreemptionMode::Ceiling => {
+                                        if !is_preemption_orderable(&t.return_type) {
+                                            self.err_with_related(
+                                                "E0305",
+                                                format!(
+                                                    "ceiling preemption violation: `{}` ({}) cannot {kind} non-orderable ceiling rule `{target_name}` ({}; return type `{}` cannot be compared for `<=`)",
+                                                    snap.name, snap.auth, t.auth, t.return_type
+                                                ),
+                                                snap.span.clone(),
+                                                format!(
+                                                    "ceiling rule `{target_name}` ({}) declared here",
+                                                    t.auth
+                                                ),
+                                                t.span.clone(),
+                                            );
+                                        }
+                                    }
+                                }
                             }
                         }
                     }
@@ -654,6 +865,7 @@ impl<'a> Checker<'a> {
             }
         }
 
+        // 3. Repeals supremacy + 3D preemption (`E0301`, `E0302`, `E0304`, `E0305`)
         let repeal_snapshot: Vec<(String, AuthorityTier, Span)> = self
             .repeals
             .iter()
@@ -673,20 +885,52 @@ impl<'a> Checker<'a> {
                 );
             } else {
                 for t in targets {
-                    if t.non_derogable && auth.rank() < t.auth.rank() {
-                        self.err_with_related(
-                            "E0302",
-                            format!(
-                                "non-derogable authority violation: {auth} cannot repeal non-derogable rule `{target_name}` ({})",
-                                t.auth
-                            ),
-                            span.clone(),
-                            format!(
-                                "locked non_derogable `{target_name}` ({}) declared here",
-                                t.auth
-                            ),
-                            t.span.clone(),
-                        );
+                    if auth.rank() < t.auth.rank() {
+                        match t.preemption {
+                            PreemptionMode::None => {}
+                            PreemptionMode::NonDerogable | PreemptionMode::Floor => {
+                                self.err_with_related(
+                                    "E0302",
+                                    format!(
+                                        "non-derogable authority violation: {auth} cannot repeal {} rule `{target_name}` ({})",
+                                        t.preemption, t.auth
+                                    ),
+                                    span.clone(),
+                                    format!(
+                                        "locked {} `{target_name}` ({}) declared here",
+                                        t.preemption, t.auth
+                                    ),
+                                    t.span.clone(),
+                                );
+                            }
+                            PreemptionMode::Ceiling => {
+                                self.err_with_related(
+                                    "E0305",
+                                    format!(
+                                        "ceiling preemption violation: {auth} cannot repeal ceiling rule `{target_name}` ({})",
+                                        t.auth
+                                    ),
+                                    span.clone(),
+                                    format!("ceiling rule `{target_name}` ({}) declared here", t.auth),
+                                    t.span.clone(),
+                                );
+                            }
+                            PreemptionMode::Field => {
+                                self.err_with_related(
+                                    "E0304",
+                                    format!(
+                                        "field preemption violation: {auth} cannot repeal field-preempted rule `{target_name}` ({})",
+                                        t.auth
+                                    ),
+                                    span.clone(),
+                                    format!(
+                                        "field-preempted rule `{target_name}` ({}) declared here",
+                                        t.auth
+                                    ),
+                                    t.span.clone(),
+                                );
+                            }
+                        }
                     }
                 }
             }
@@ -1857,6 +2101,38 @@ impl<'a> Checker<'a> {
             return target_holding.return_type.unwrap_or(Ty::Any);
         }
 
+        // User-defined competing statutory interpretation lookup
+        if let Some(target_interp) = self
+            .interpretations
+            .iter()
+            .find(|i| i.name == name)
+            .cloned()
+        {
+            if args.len() == target_interp.param_types.len() {
+                for (arg, (pname, expected_ty)) in args.iter().zip(&target_interp.param_types) {
+                    let actual_ty = self.check_expr(arg, env, rule_name, adjs, sites);
+                    if let Err(msg) = actual_ty.is_assignable_to(expected_ty) {
+                        self.err(
+                            "E0142",
+                            format!("argument `{pname}` in call to interpretation `{name}`: {msg}"),
+                            arg.span.clone(),
+                        );
+                    }
+                }
+            } else {
+                self.err(
+                    "E0141",
+                    format!(
+                        "interpretation `{name}` expects {} argument(s), found {}",
+                        target_interp.param_types.len(),
+                        args.len()
+                    ),
+                    span.clone(),
+                );
+            }
+            return target_interp.return_type;
+        }
+
         self.err(
             "E0143",
             format!("call to undefined rule or function `{name}`"),
@@ -1956,7 +2232,7 @@ impl<'a> Checker<'a> {
             }
         }
 
-        // Validate `rule ... follows <holding>` references
+        // Validate `rule ... follows <holding>` and `interpretation ... follows <holding>` references
         for r in self.rules.clone() {
             for target_name in &r.decl.follows {
                 if !by_name.contains_key(target_name) {
@@ -1964,6 +2240,20 @@ impl<'a> Checker<'a> {
                         "E0702",
                         format!("rule `{}` follows unknown holding `{target_name}`", r.name),
                         r.decl.span.clone(),
+                    );
+                }
+            }
+        }
+        for interp in self.interpretations.clone() {
+            for target_name in &interp.follows {
+                if !by_name.contains_key(target_name) {
+                    self.err(
+                        "E0702",
+                        format!(
+                            "interpretation `{}` follows unknown holding `{target_name}`",
+                            interp.name
+                        ),
+                        interp.decl.span.clone(),
                     );
                 }
             }
@@ -2069,11 +2359,235 @@ impl<'a> Checker<'a> {
         }
     }
 
-    fn check_deontics(&mut self) {
-        // Collect all non-derogable prohibitions from higher-authority deontics
-        let mut banned_actions: Vec<(String, AuthorityTier, String, Span)> = Vec::new();
+    fn check_interpretations_and_delegations(&mut self) {
+        // 1. Duplicate interpretation names (`E0706`) & signature compatibility (`E0707`)
+        let mut seen_interps: BTreeMap<String, CheckedInterpretation> = BTreeMap::new();
+        let mut first_by_target: BTreeMap<String, CheckedInterpretation> = BTreeMap::new();
+        let interps = self.interpretations.clone();
+        let rules = self.rules.clone();
+
+        for interp in &interps {
+            if let Some(prev) = seen_interps.insert(interp.name.clone(), interp.clone()) {
+                self.err_with_related(
+                    "E0706",
+                    format!(
+                        "duplicate interpretation `{}` (already declared in `{}`)",
+                        interp.name, prev.source_file
+                    ),
+                    interp.decl.span.clone(),
+                    format!(
+                        "previous declaration of interpretation `{}` here",
+                        interp.name
+                    ),
+                    prev.decl.span,
+                );
+            }
+            if let Some(base_rule) = rules.iter().find(|r| r.name == interp.target) {
+                let params_match = base_rule.param_types.len() == interp.param_types.len()
+                    && base_rule
+                        .param_types
+                        .iter()
+                        .zip(&interp.param_types)
+                        .all(|((_, ta), (_, tb))| ta.base_type() == tb.base_type());
+                let ret_match = base_rule.return_type.base_type() == interp.return_type.base_type();
+                if !params_match || !ret_match {
+                    self.err_with_related(
+                        "E0707",
+                        format!(
+                            "interpretation `{}` signature does not match target rule `{}`",
+                            interp.name, base_rule.name
+                        ),
+                        interp.decl.span.clone(),
+                        format!("target rule `{}` declared here", base_rule.name),
+                        base_rule.decl.span.clone(),
+                    );
+                }
+            } else if let Some(sibling) = first_by_target.get(&interp.target) {
+                let params_match = sibling.param_types.len() == interp.param_types.len()
+                    && sibling
+                        .param_types
+                        .iter()
+                        .zip(&interp.param_types)
+                        .all(|((_, ta), (_, tb))| ta.base_type() == tb.base_type());
+                let ret_match = sibling.return_type.base_type() == interp.return_type.base_type();
+                if !params_match || !ret_match {
+                    self.err_with_related(
+                        "E0707",
+                        format!(
+                            "interpretation `{}` signature does not match sibling interpretation `{}` of `{}`",
+                            interp.name, sibling.name, interp.target
+                        ),
+                        interp.decl.span.clone(),
+                        format!("sibling interpretation `{}` declared here", sibling.name),
+                        sibling.decl.span.clone(),
+                    );
+                }
+            } else {
+                first_by_target.insert(interp.target.clone(), interp.clone());
+            }
+        }
+
+        // 2. Validate internal `delegated_by` references (`E0307`) & cycles (`E0308`)
+        let mut valid_delegators: BTreeSet<String> = BTreeSet::new();
+        for r in &self.rules {
+            valid_delegators.insert(r.name.clone());
+        }
+        for h in &self.holdings {
+            valid_delegators.insert(h.name.clone());
+        }
         for d in &self.deontics {
-            if d.non_derogable {
+            valid_delegators.insert(d.name.clone());
+            for c in &d.decl.clauses {
+                if c.kind == NormKind::Power {
+                    valid_delegators.insert(format!("{}::{}", d.name, c.id));
+                }
+            }
+        }
+
+        let mut deleg_edges: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        let mut spans_by_node: BTreeMap<String, Span> = BTreeMap::new();
+
+        for r in self.rules.clone() {
+            spans_by_node.insert(r.name.clone(), r.decl.span.clone());
+            for dep in &r.decl.delegated_by {
+                if is_internal_delegation_ref(dep) && !valid_delegators.contains(dep) {
+                    self.err(
+                        "E0307",
+                        format!(
+                            "rule `{}` references unknown delegating authority or power `{dep}`",
+                            r.name
+                        ),
+                        r.decl.span.clone(),
+                    );
+                } else {
+                    let parent = dep.split("::").next().unwrap_or(dep).to_string();
+                    deleg_edges.entry(r.name.clone()).or_default().push(parent);
+                }
+            }
+        }
+        for d in self.deontics.clone() {
+            spans_by_node.insert(d.name.clone(), d.decl.span.clone());
+            for dep in &d.decl.delegated_by {
+                if is_internal_delegation_ref(dep) && !valid_delegators.contains(dep) {
+                    self.err(
+                        "E0307",
+                        format!(
+                            "deontic `{}` references unknown delegating authority or power `{dep}`",
+                            d.name
+                        ),
+                        d.decl.span.clone(),
+                    );
+                } else {
+                    let parent = dep.split("::").next().unwrap_or(dep).to_string();
+                    deleg_edges.entry(d.name.clone()).or_default().push(parent);
+                }
+            }
+        }
+        for interp in &interps {
+            for dep in &interp.delegated_by {
+                if is_internal_delegation_ref(dep) && !valid_delegators.contains(dep) {
+                    self.err(
+                        "E0307",
+                        format!(
+                            "interpretation `{}` references unknown delegating authority or power `{dep}`",
+                            interp.name
+                        ),
+                        interp.decl.span.clone(),
+                    );
+                }
+            }
+        }
+
+        let mut visited: BTreeSet<String> = BTreeSet::new();
+        let mut stack: BTreeSet<String> = BTreeSet::new();
+        let nodes: Vec<String> = deleg_edges.keys().cloned().collect();
+        for node in nodes {
+            if !visited.contains(&node)
+                && Self::detect_delegation_cycle(&node, &deleg_edges, &mut visited, &mut stack)
+            {
+                let span = spans_by_node.get(&node).cloned().unwrap_or_default();
+                self.err(
+                    "E0308",
+                    format!("cyclic `delegated_by` chain involving `{node}`"),
+                    span,
+                );
+            }
+        }
+    }
+
+    fn detect_delegation_cycle(
+        node: &str,
+        edges: &BTreeMap<String, Vec<String>>,
+        visited: &mut BTreeSet<String>,
+        stack: &mut BTreeSet<String>,
+    ) -> bool {
+        visited.insert(node.to_string());
+        stack.insert(node.to_string());
+        if let Some(parents) = edges.get(node) {
+            for parent in parents {
+                if stack.contains(parent) {
+                    return true;
+                }
+                if !visited.contains(parent)
+                    && Self::detect_delegation_cycle(parent, edges, visited, stack)
+                {
+                    return true;
+                }
+            }
+        }
+        stack.remove(node);
+        false
+    }
+
+    fn check_interpretation_body(&mut self, interp_idx: usize) {
+        let interp = self.interpretations[interp_idx].clone();
+        let mut env: BTreeMap<String, Ty> = BTreeMap::new();
+        for (pname, pty) in &interp.param_types {
+            env.insert(pname.clone(), pty.clone());
+        }
+        for party in &self.parties {
+            env.insert(party.clone(), Ty::Party);
+        }
+        let mut inferred_adjs: BTreeSet<String> = BTreeSet::new();
+        let mut sites: Vec<DiscretionarySite> = Vec::new();
+        let body_ty = self.check_block(
+            &interp.decl.body,
+            &env,
+            &interp.return_type,
+            &interp.name,
+            &mut inferred_adjs,
+            &mut sites,
+        );
+        if let Err(msg) = body_ty.is_assignable_to(&interp.return_type) {
+            self.err(
+                "E0102",
+                format!(
+                    "interpretation `{}` return type mismatch: {msg}",
+                    interp.name
+                ),
+                interp.decl.body.span.clone(),
+            );
+        }
+        if !inferred_adjs.is_empty() {
+            self.err(
+                "E0201",
+                format!(
+                    "statutory interpretation `{}` must be deterministic (cannot contain nested discretionary blocks for {:?})",
+                    interp.name, inferred_adjs
+                ),
+                interp.decl.span.clone(),
+            );
+        }
+    }
+
+    fn check_deontics(&mut self) {
+        // Collect all non-derogable prohibitions & Hohfeldian immunities from higher-authority deontics
+        let mut banned_actions: Vec<(String, AuthorityTier, String, Span)> = Vec::new();
+        let mut protected_immunities: Vec<(String, AuthorityTier, String, String, Span)> =
+            Vec::new();
+        for d in &self.deontics {
+            let mode = d.preemption.normalize(d.non_derogable);
+            if mode.is_non_derogable_floor() {
                 for c in &d.decl.clauses {
                     if c.kind == NormKind::Prohibition {
                         banned_actions.push((
@@ -2082,22 +2596,33 @@ impl<'a> Checker<'a> {
                             d.name.clone(),
                             c.span.clone(),
                         ));
+                    } else if c.kind == NormKind::Immunity {
+                        protected_immunities.push((
+                            c.action.name.clone(),
+                            d.authority.clone(),
+                            d.name.clone(),
+                            c.id.clone(),
+                            c.span.clone(),
+                        ));
                     }
                 }
             }
         }
 
-        // Check every deontic block for lower-authority clauses violating a higher-authority non-derogable prohibition
+        // Check every deontic block for lower-authority floor (E0303) & Hohfeldian immunity (E0306) violations
         let deontics_copy = self.deontics.clone();
         for d in &deontics_copy {
             for c in &d.decl.clauses {
-                if matches!(c.kind, NormKind::Permission | NormKind::Obligation) {
+                if matches!(
+                    c.kind,
+                    NormKind::Permission | NormKind::Obligation | NormKind::Power
+                ) {
                     for (banned, ban_auth, ban_src, ban_span) in &banned_actions {
                         if &c.action.name == banned && d.authority.rank() < ban_auth.rank() {
                             self.err_with_related(
                                 "E0303",
                                 format!(
-                                    "non-derogable statutory floor violation: clause `{}` in `{}` ({}) attempts to permit/require `{banned}`, which is prohibited by non-derogable `{ban_src}` ({ban_auth})",
+                                    "non-derogable statutory floor violation: clause `{}` in `{}` ({}) attempts to permit/require/empower `{banned}`, which is prohibited by non-derogable `{ban_src}` ({ban_auth})",
                                     c.id, d.name, d.authority
                                 ),
                                 c.span.clone(),
@@ -2105,6 +2630,22 @@ impl<'a> Checker<'a> {
                                     "non_derogable prohibition of `{banned}` in `{ban_src}` ({ban_auth}) declared here"
                                 ),
                                 ban_span.clone(),
+                            );
+                        }
+                    }
+                    for (shielded, imm_auth, imm_src, imm_id, imm_span) in &protected_immunities {
+                        if &c.action.name == shielded && d.authority.rank() < imm_auth.rank() {
+                            self.err_with_related(
+                                "E0306",
+                                format!(
+                                    "Hohfeldian immunity violation: clause `{}` in `{}` ({}) attempts to exercise `{shielded}`, against which `{imm_src}.{imm_id}` ({imm_auth}) confers immunity",
+                                    c.id, d.name, d.authority
+                                ),
+                                c.span.clone(),
+                                format!(
+                                    "protected immunity `{imm_src}.{imm_id}` (`immune_from {shielded}`, {imm_auth}) declared here"
+                                ),
+                                imm_span.clone(),
                             );
                         }
                     }
@@ -2149,6 +2690,19 @@ impl<'a> Checker<'a> {
                     "E0503",
                     format!(
                         "verify `{}` references unknown deontic contract `{target}`",
+                        v.name
+                    ),
+                    v.span.clone(),
+                );
+            } else if let VerifyKind::PreemptionSound {
+                target: Some(target),
+            } = &v.kind
+                && !self.rules.iter().any(|r| &r.name == target)
+            {
+                self.err(
+                    "E0503",
+                    format!(
+                        "verify `{}` references unknown rule `{target}` in `preemption_sound`",
                         v.name
                     ),
                     v.span.clone(),
@@ -2198,6 +2752,20 @@ impl<'a> Checker<'a> {
             }
         }
     }
+}
+
+fn is_preemption_orderable(ty: &Ty) -> bool {
+    matches!(
+        ty.base_type(),
+        Ty::Bool
+            | Ty::Int
+            | Ty::Decimal
+            | Ty::Money(_)
+            | Ty::Percent
+            | Ty::Physical(_)
+            | Ty::Duration
+            | Ty::Any
+    )
 }
 
 fn format_bound_expr(e: &Expr) -> String {

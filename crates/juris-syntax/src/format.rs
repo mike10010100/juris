@@ -10,6 +10,8 @@ const HEADER_CONTINUATION_KEYWORDS: &[&str] = &[
     "overrides",
     "amends",
     "follows",
+    "delegated_by",
+    "by",
     "grandfather_if",
     "priority",
     "max_iters",
@@ -33,6 +35,9 @@ const DEONTIC_CONTINUATION_KEYWORDS: &[&str] = &[
     "must",
     "must_not",
     "may",
+    "delegates",
+    "may_enact",
+    "immune_from",
     "when",
     "on_breach",
 ];
@@ -221,7 +226,10 @@ fn format_juris_block(code: &str) -> String {
         paren_depth = apply_delta(paren_depth, delta.paren_open, delta.paren_close);
         bracket_depth = apply_delta(bracket_depth, delta.bracket_open, delta.bracket_close);
 
-        if matches!(first_word, "obligation" | "prohibition" | "permission") {
+        if matches!(
+            first_word,
+            "obligation" | "prohibition" | "permission" | "power" | "immunity"
+        ) {
             in_deontic_clause = true;
         } else if normalized_code.ends_with(';') || normalized_code.ends_with('}') {
             in_deontic_clause = false;

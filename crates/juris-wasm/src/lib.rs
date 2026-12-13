@@ -48,9 +48,10 @@
 use juris_core::date::{default_today, parse_iso_date};
 use juris_core::decimal::ExactDecimal;
 use juris_core::{
-    AuditReport, CheckedProgram, CodegenArtifact, CodegenTarget, CorpusIndex, LawyerReport,
-    LintReport, StatuteGraph, audit_program, build_lawyer_report, check_program, compile_program,
-    lint_bill_against_corpus, lint_checked_program, lint_corpus, parse_docx_bytes, parse_xml_str,
+    AuditReport, CheckedProgram, CodegenArtifact, CodegenTarget, CorpusIndex,
+    DelegationCascadeReport, LawyerReport, LintReport, StatuteGraph, analyze_delegation_cascade,
+    audit_program, build_lawyer_report, check_program, compile_program, lint_bill_against_corpus,
+    lint_checked_program, lint_corpus, parse_docx_bytes, parse_xml_str,
 };
 use juris_eval::{
     DeonticSimulationResult, EvalOptions, EvalOutput, TestReport, TimelineEvent, Value,
@@ -298,6 +299,48 @@ pub fn format_source(source: &str, filename: &str) -> String {
             ok: false,
             formatted: None,
             error: Some(err.to_string()),
+        }),
+    }
+}
+
+#[derive(Debug, Serialize)]
+struct CascadeResponse {
+    ok: bool,
+    report: Option<DelegationCascadeReport>,
+    text: Option<String>,
+    error: Option<String>,
+}
+
+/// Trace transitive Hohfeldian delegation invalidation cascades in the browser.
+#[wasm_bindgen]
+pub fn cascade_source(source: &str, filename: &str, vacated_json: &str) -> String {
+    let vacated: Vec<String> = match serde_json::from_str(vacated_json) {
+        Ok(v) => v,
+        Err(err) => {
+            return to_json(&CascadeResponse {
+                ok: false,
+                report: None,
+                text: None,
+                error: Some(format!("invalid vacated JSON array: {err}")),
+            });
+        }
+    };
+    match check_single_source(source, filename) {
+        Ok(checked) => {
+            let report = analyze_delegation_cascade(&checked, &vacated);
+            let text = report.render_pretty();
+            to_json(&CascadeResponse {
+                ok: true,
+                report: Some(report),
+                text: Some(text),
+                error: None,
+            })
+        }
+        Err(err) => to_json(&CascadeResponse {
+            ok: false,
+            report: None,
+            text: None,
+            error: Some(err),
         }),
     }
 }

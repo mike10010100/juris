@@ -4,7 +4,7 @@ use crate::value::{AdjudicationRequest, EvalVal, Value};
 use juris_core::bitemporal::resolve_rule_family;
 use juris_core::date::{add_duration, days_between, default_today, duration_to_hours};
 use juris_core::decimal::ExactDecimal;
-use juris_core::ir::{CheckedHolding, CheckedProgram, CheckedRule};
+use juris_core::ir::{CheckedHolding, CheckedInterpretation, CheckedProgram, CheckedRule};
 use juris_core::precedent::resolve_binding_holding_for_court;
 use juris_core::types::Ty;
 use juris_syntax::ast::{
@@ -128,6 +128,8 @@ pub fn eval_rule_from_json(
         .filter(|h| h.decl.body.is_some())
     {
         &h.param_types
+    } else if let Some(interp) = program.find_interpretation(rule_name) {
+        &interp.param_types
     } else {
         return Err(EvalError::NoActiveRule {
             rule: rule_name.to_string(),
@@ -349,6 +351,11 @@ impl<'a> Evaluator<'a> {
                                 .and_then(|h| h.return_type.as_ref())
                                 .map(|t| t.base_type().clone())
                         })
+                        .or_else(|| {
+                            self.program
+                                .find_interpretation(n)
+                                .map(|i| i.return_type.base_type().clone())
+                        })
                         .unwrap_or(Ty::Any),
                 },
                 _ => Ty::Any,
@@ -439,6 +446,9 @@ impl<'a> Evaluator<'a> {
             {
                 return self.eval_holding(holding, &args);
             }
+            if let Some(interp) = self.program.find_interpretation(rule_name) {
+                return self.eval_interpretation(interp, &args);
+            }
             return Err(EvalError::NoActiveRule {
                 rule: rule_name.to_string(),
                 event_date: self.options.event_date,
@@ -498,6 +508,33 @@ impl<'a> Evaluator<'a> {
         self.type_scopes.push(tscope);
         self.depth += 1;
         let flow = self.eval_block(body, &env);
+        self.depth = self.depth.saturating_sub(1);
+        self.type_scopes.pop();
+        let result = match flow? {
+            ControlFlow::Value(v) | ControlFlow::Return(v) => v,
+        };
+        Ok(result)
+    }
+
+    fn eval_interpretation(
+        &mut self,
+        interp: &CheckedInterpretation,
+        args: &[EvalVal],
+    ) -> Result<EvalVal, EvalError> {
+        let mut env = BTreeMap::new();
+        for p in &self.program.parties {
+            env.insert(p.clone(), EvalVal::known(Value::Party(p.clone())));
+        }
+        for ((pname, _), arg) in interp.param_types.iter().zip(args.iter()) {
+            env.insert(pname.clone(), arg.clone());
+        }
+        let mut tscope = BTreeMap::new();
+        for (pname, pty) in &interp.param_types {
+            tscope.insert(pname.clone(), pty.base_type().clone());
+        }
+        self.type_scopes.push(tscope);
+        self.depth += 1;
+        let flow = self.eval_block(&interp.decl.body, &env);
         self.depth = self.depth.saturating_sub(1);
         self.type_scopes.pop();
         let result = match flow? {
