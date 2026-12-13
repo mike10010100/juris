@@ -289,4 +289,105 @@ rule apa_deference_required(statute_ambiguous: Bool, agency_reasonable: Bool) ->
 </pLaw>
 `,
   },
+  {
+    id: "hr9086_ramseyer",
+    label: "6. Live Bill vs. U.S. Code Ramseyer Redline (H.R. 9086 → 22 U.S.C.) (.xml)",
+    filename: "BILLS-119hr9086eh-excerpt.xml",
+    rule: "",
+    asOf: "2026-01-01",
+    court: "",
+    facts: "{}",
+    events: "[]",
+    defaultTab: "tab-check",
+    baseXml: `<?xml version="1.0" encoding="UTF-8"?>
+<uscDoc xmlns="http://xml.house.gov/schemas/uslm/1.0">
+  <main>
+    <title identifier="/us/usc/t22">
+      <section identifier="/us/usc/t22/s3902">
+        <num value="3902">§ 3902.</num><heading>Definitions</heading>
+        <paragraph identifier="/us/usc/t22/s3902/3">
+          <num value="3">(3)</num>
+          <content>"chief of mission" means the principal officer in charge of a diplomatic mission of the United States;</content>
+        </paragraph>
+        <paragraph identifier="/us/usc/t22/s3902/4">
+          <num value="4">(4)</num>
+          <content>"Department" means the Department of State;</content>
+        </paragraph>
+      </section>
+      <section identifier="/us/usc/t22/s4024">
+        <num value="4024">§ 4024.</num><heading>Functions of Secretary</heading>
+        <subsection identifier="/us/usc/t22/s4024/d">
+          <num value="d">(d)</num><heading>Training and certification for employees performing consular functions</heading>
+          <content>The Secretary shall establish training and certification standards for consular officers.</content>
+        </subsection>
+      </section>
+      <section identifier="/us/usc/t22/s4341">
+        <num value="4341">§ 4341.</num><heading>Definitions (Foreign Missions Act)</heading>
+        <paragraph identifier="/us/usc/t22/s4341/4">
+          <num value="4">(4)</num>
+          <content>The term "chief of mission" has the meaning given such term by <ref href="/us/usc/t22/s3902/3">section 3902(3) of this title</ref>.</content>
+        </paragraph>
+      </section>
+    </title>
+  </main>
+</uscDoc>`,
+    source: `<?xml version="1.0" encoding="UTF-8"?>
+<!-- Verbatim structural excerpt of H.R. 9086 (Foreign Service Modernization Act, Passed House Sept. 16, 2026) -->
+<!-- Notice: amends the Foreign Service Act of 1980 by Act name (resolved via Act crosswalk) and triggers L010 + L004 with Ramseyer Before/After diffs! -->
+<bill>
+  <form><legis-num>H.R. 9086</legis-num></form>
+  <legis-body>
+    <section>
+      <enum>101.</enum>
+      <header>Definitions</header>
+      <text>Section 102 of the Foreign Service Act of 1980 is amended by redesignating paragraphs (3) and (4) as paragraphs (4) and (5), respectively, and by inserting after paragraph (2) the following:
+        <quoted-block>
+          <paragraph><enum>(3)</enum><text>"appropriate congressional committees" means the Committee on Foreign Affairs of the House and the Committee on Foreign Relations of the Senate;</text></paragraph>
+        </quoted-block>
+      </text>
+    </section>
+    <section>
+      <enum>606.</enum>
+      <header>Contracting officer training</header>
+      <text>Section 704 of the Foreign Service Act of 1980 is amended by adding at the end the following:
+        <quoted-block>
+          <subsection><enum>(d)</enum><header>Contracting officer's representative training</header><text>The Secretary shall provide training for contracting officer's representatives.</text></subsection>
+        </quoted-block>
+      </text>
+    </section>
+  </legis-body>
+</bill>
+`,
+  },
+  {
+    id: "akoma_ntoso_demo",
+    label: "7. Akoma Ntoso International / State Bill XML (.xml)",
+    filename: "akoma_ntoso_act.xml",
+    rule: "",
+    asOf: "2026-01-01",
+    court: "",
+    facts: "{}",
+    events: "[]",
+    defaultTab: "tab-check",
+    source: `<?xml version="1.0" encoding="UTF-8"?>
+<!-- OASIS LegalDocML Akoma Ntoso 3.0 example (EU / UK / State Legislature XML) -->
+<akomaNtoso xmlns="http://docs.oasis-open.org/legaldocml/ns/akn/3.0">
+  <act name="DigitalTransparencyAct">
+    <meta><identification source="#legislature"/></meta>
+    <body>
+      <article eId="art_1">
+        <num>Article 1</num>
+        <heading>Scope and Applicability</heading>
+        <p>Providers shall maintain compliance records pursuant to <ref href="#art_2">Article 2</ref> and subject to the exemptions in <ref href="#art_99">Article 99</ref>.</p>
+      </article>
+      <article eId="art_2">
+        <num>Article 2</num>
+        <heading>Recordkeeping Obligations</heading>
+        <p>Automated decisions affecting natural persons shall log exact statutory citations.</p>
+      </article>
+    </body>
+  </act>
+</akomaNtoso>
+`,
+  },
 ];

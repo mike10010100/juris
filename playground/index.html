@@ -20,6 +20,8 @@
         <select id="preset-select" aria-label="Load legal preset"></select>
         <button type="button" id="btn-run" class="btn-primary">Run All</button>
         <button type="button" id="btn-format">Format</button>
+        <button type="button" id="btn-upload" title="Open local .xml, .docx, .law, or .law.md file">Open File…</button>
+        <input id="file-upload" type="file" accept=".xml,.docx,.law,.md" hidden>
         <a class="repo-link" href="https://github.com/mike10010100/juris" target="_blank" rel="noopener noreferrer">GitHub</a>
       </div>
     </header>
@@ -78,6 +80,8 @@
         <div class="tabs-container">
           <div class="tablist" role="tablist" aria-label="Output views">
             <button type="button" role="tab" id="tab-check" aria-selected="true">Check &amp; Lint</button>
+            <button type="button" role="tab" id="tab-report" aria-selected="false" tabindex="-1">Lawyer Brief</button>
+            <button type="button" role="tab" id="tab-compile" aria-selected="false" tabindex="-1">Compile</button>
             <button type="button" role="tab" id="tab-eval" aria-selected="false" tabindex="-1">Eval (Kleene)</button>
             <button type="button" role="tab" id="tab-tests" aria-selected="false" tabindex="-1">Tests</button>
             <button type="button" role="tab" id="tab-simulate" aria-selected="false" tabindex="-1">Deontic Sim</button>
@@ -91,6 +95,27 @@
               <div class="panel-body">
                 <div id="check-cards" class="diag-list"></div>
                 <pre role="region" aria-label="Check and lint output" tabindex="0"><code id="out-check"></code></pre>
+              </div>
+            </div>
+
+            <div role="tabpanel" id="panel-report" aria-labelledby="tab-report" hidden="until-found">
+              <div class="panel-body">
+                <pre role="region" aria-label="Plain-English lawyer review packet and decision tables" tabindex="0"><code id="out-report"></code></pre>
+              </div>
+            </div>
+
+            <div role="tabpanel" id="panel-compile" aria-labelledby="tab-compile" hidden="until-found">
+              <div class="panel-body">
+                <div class="panel-actions">
+                  <label for="compile-target">Target</label>
+                  <select id="compile-target">
+                    <option value="python">Python (decimal.Decimal)</option>
+                    <option value="typescript">TypeScript (bigint fixed-point)</option>
+                    <option value="rust">Rust (JurisDec i128)</option>
+                  </select>
+                  <button type="button" id="btn-copy-compile">Copy Code</button>
+                </div>
+                <pre role="region" aria-label="Compiled production code" tabindex="0"><code id="out-compile"></code></pre>
               </div>
             </div>
 

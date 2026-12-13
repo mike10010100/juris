@@ -28,7 +28,11 @@
 //! - Event-driven deontic contract timeline simulation (`simulate_deontic_source`)
 //! - Statute and case-law precedent graph rendering (`graph_source`)
 //! - Zero-`sorry` Lean 4.36 formalization export (`export_lean4_source`)
-//! - Streaming federal XML (USLM, Congress Bill DTD, eCFR) structural linting (`lint_xml_source`)
+//! - Exact-decimal Python / TypeScript / Rust production code generation (`compile_source`)
+//! - Plain-English attorney review packets & decision tables (`report_source`)
+//! - Streaming federal/international XML (USLM, Congress Bill DTD, eCFR, Akoma Ntoso) linting (`lint_xml_source`)
+//! - Pending Bill vs. base U.S. Code XML / `CorpusIndex` Ramseyer simulation (`lint_bill_against_xml_source`)
+//! - Pure-Rust browser `.docx` (Word OOXML) structural linting (`lint_docx_bytes`)
 //!
 //! ## Example
 //!
@@ -44,8 +48,9 @@
 use juris_core::date::{default_today, parse_iso_date};
 use juris_core::decimal::ExactDecimal;
 use juris_core::{
-    AuditReport, CheckedProgram, LintReport, StatuteGraph, audit_program, check_program,
-    lint_checked_program, lint_corpus, parse_xml_str,
+    AuditReport, CheckedProgram, CodegenArtifact, CodegenTarget, CorpusIndex, LawyerReport,
+    LintReport, StatuteGraph, audit_program, build_lawyer_report, check_program, compile_program,
+    lint_bill_against_corpus, lint_checked_program, lint_corpus, parse_docx_bytes, parse_xml_str,
 };
 use juris_eval::{
     DeonticSimulationResult, EvalOptions, EvalOutput, TestReport, TimelineEvent, Value,
@@ -182,6 +187,20 @@ struct XmlLintResponse {
     report: Option<LintReport>,
     text: Option<String>,
     lean4_certificate: Option<String>,
+    error: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+struct CompileResponse {
+    ok: bool,
+    artifact: Option<CodegenArtifact>,
+    error: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+struct ReportResponse {
+    ok: bool,
+    report: Option<LawyerReport>,
     error: Option<String>,
 }
 
@@ -713,7 +732,7 @@ pub fn export_lean4_source(source: &str, filename: &str) -> String {
     }
 }
 
-/// Ingest and structurally lint official legislative XML (USLM, Congress Bill DTD, or eCFR)
+/// Ingest and structurally lint official legislative XML (USLM, Congress Bill DTD, eCFR, or Akoma Ntoso)
 /// directly in the browser, returning JSON findings, human-readable text, and a Lean 4 certificate.
 #[wasm_bindgen]
 pub fn lint_xml_source(xml: &str, filename: &str) -> String {
@@ -740,6 +759,151 @@ pub fn lint_xml_source(xml: &str, filename: &str) -> String {
             text: None,
             lean4_certificate: None,
             error: Some(err.to_string()),
+        }),
+    }
+}
+
+/// Simulate a pending Congress.gov Bill XML against a base USLM/eCFR XML string or compact
+/// [`CorpusIndex`] JSON shard directly in the browser, returning Ramseyer Before/After findings.
+#[wasm_bindgen]
+pub fn lint_bill_against_xml_source(
+    base_xml_or_index: &str,
+    bill_xml: &str,
+    bill_filename: &str,
+) -> String {
+    let base = if base_xml_or_index.trim_start().starts_with('{') {
+        match serde_json::from_str::<CorpusIndex>(base_xml_or_index) {
+            Ok(idx) => idx.to_corpus(),
+            Err(err) => {
+                return to_json(&XmlLintResponse {
+                    ok: false,
+                    schema: None,
+                    report: None,
+                    text: None,
+                    lean4_certificate: None,
+                    error: Some(format!("invalid CorpusIndex JSON: {err}")),
+                });
+            }
+        }
+    } else {
+        match parse_xml_str(base_xml_or_index, "base_code.xml", &[]) {
+            Ok(c) => c,
+            Err(err) => {
+                return to_json(&XmlLintResponse {
+                    ok: false,
+                    schema: None,
+                    report: None,
+                    text: None,
+                    lean4_certificate: None,
+                    error: Some(err.to_string()),
+                });
+            }
+        }
+    };
+
+    let bname = normalize_filename(bill_filename, "bill.xml");
+    match parse_xml_str(bill_xml, bname, &[]) {
+        Ok(bill) => {
+            let schema = format!("{} vs {}", bill.schema, base.schema);
+            let report = lint_bill_against_corpus(&base, &bill);
+            let text = report.render_text();
+            let cert = report.to_lean4_certificate("PlaygroundBillLint");
+            to_json(&XmlLintResponse {
+                ok: true,
+                schema: Some(schema),
+                report: Some(report),
+                text: Some(text),
+                lean4_certificate: Some(cert),
+                error: None,
+            })
+        }
+        Err(err) => to_json(&XmlLintResponse {
+            ok: false,
+            schema: None,
+            report: None,
+            text: None,
+            lean4_certificate: None,
+            error: Some(err.to_string()),
+        }),
+    }
+}
+
+/// Ingest and structurally lint a Microsoft Word `.docx` archive directly from raw bytes in the browser.
+#[wasm_bindgen]
+pub fn lint_docx_bytes(bytes: &[u8], filename: &str) -> String {
+    let fname = normalize_filename(filename, "draft.docx");
+    match parse_docx_bytes(bytes, fname) {
+        Ok(corpus) => {
+            let schema = corpus.schema.to_string();
+            let report = lint_corpus(&corpus);
+            let text = report.render_text();
+            let cert = report.to_lean4_certificate("PlaygroundDocxLint");
+            to_json(&XmlLintResponse {
+                ok: true,
+                schema: Some(schema),
+                report: Some(report),
+                text: Some(text),
+                lean4_certificate: Some(cert),
+                error: None,
+            })
+        }
+        Err(err) => to_json(&XmlLintResponse {
+            ok: false,
+            schema: None,
+            report: None,
+            text: None,
+            lean4_certificate: None,
+            error: Some(err.to_string()),
+        }),
+    }
+}
+
+/// Compile a checked `.law` or `.law.md` source string into production exact-decimal
+/// `"python"`, `"typescript"`, or `"rust"` source code.
+#[wasm_bindgen]
+pub fn compile_source(source: &str, filename: &str, target: &str) -> String {
+    let Some(cg_target) = CodegenTarget::parse(target) else {
+        return to_json(&CompileResponse {
+            ok: false,
+            artifact: None,
+            error: Some(format!(
+                "unsupported compile target `{target}` (expected python, typescript, or rust)"
+            )),
+        });
+    };
+    match check_single_source(source, filename) {
+        Ok(checked) => {
+            let artifact = compile_program(&checked, cg_target);
+            to_json(&CompileResponse {
+                ok: true,
+                artifact: Some(artifact),
+                error: None,
+            })
+        }
+        Err(err) => to_json(&CompileResponse {
+            ok: false,
+            artifact: None,
+            error: Some(err),
+        }),
+    }
+}
+
+/// Generate a plain-English attorney review packet and branch-by-branch decision tables.
+#[wasm_bindgen]
+pub fn report_source(source: &str, filename: &str) -> String {
+    match check_single_source(source, filename) {
+        Ok(checked) => {
+            let report = build_lawyer_report(&checked, &[]);
+            to_json(&ReportResponse {
+                ok: true,
+                report: Some(report),
+                error: None,
+            })
+        }
+        Err(err) => to_json(&ReportResponse {
+            ok: false,
+            report: None,
+            error: Some(err),
         }),
     }
 }
@@ -915,5 +1079,191 @@ deontic lease(tenant: Party, landlord: Party, rent: Money<USD>)
             "expected LateFee breach remedy, got: {}",
             sim["text"]
         );
+    }
+
+    #[test]
+    fn wasm_api_compiles_reports_simulates_bills_and_lints_docx() {
+        let src = r#"
+authority Statute(Federal);
+domain Tax;
+
+pure rule credit(income: Money<USD>, qualified: Bool) -> Money<USD> {
+    if !qualified {
+        $0.00
+    } else if income <= $50_000.00 {
+        $1_000.00
+    } else {
+        $0.00
+    }
+}
+"#;
+        for (target, needle) in [
+            ("python", "def credit("),
+            ("typescript", "export function credit("),
+            ("rust", "pub fn credit("),
+        ] {
+            let compiled: serde_json::Value =
+                serde_json::from_str(&compile_source(src, "tax.law", target)).unwrap();
+            assert_eq!(compiled["ok"], true, "target={target}: {compiled}");
+            assert!(
+                compiled["artifact"]["source"]
+                    .as_str()
+                    .unwrap()
+                    .contains(needle),
+                "missing {needle} for {target}"
+            );
+        }
+        let bad_target: serde_json::Value =
+            serde_json::from_str(&compile_source(src, "tax.law", "cobol")).unwrap();
+        assert_eq!(bad_target["ok"], false);
+
+        let report: serde_json::Value =
+            serde_json::from_str(&report_source(src, "tax.law")).unwrap();
+        assert_eq!(report["ok"], true, "{report}");
+        assert!(
+            report["report"]["markdown"]
+                .as_str()
+                .unwrap()
+                .contains("credit")
+        );
+        assert_eq!(report["report"]["rule_count"], 1);
+        assert_ne!(
+            report["report"]["rules"][0]["rows"]
+                .as_array()
+                .unwrap()
+                .len(),
+            0
+        );
+
+        let base_xml = r#"<uscDoc xmlns="http://xml.house.gov/schemas/uslm/1.0"><main>
+          <section identifier="/us/usc/t22/s3902"><num value="3902">§ 3902.</num><heading>Definitions</heading>
+            <paragraph identifier="/us/usc/t22/s3902/3"><num value="3">(3)</num><content>“chief of mission” means the principal officer in charge of a diplomatic mission.</content></paragraph>
+          </section>
+          <section identifier="/us/usc/t22/s4341"><num value="4341">§ 4341.</num><heading>Definitions</heading>
+            <paragraph identifier="/us/usc/t22/s4341/4"><num value="4">(4)</num><content>The term “chief of mission” has the meaning given by <ref href="/us/usc/t22/s3902/3">section 3902(3) of this title</ref>.</content></paragraph>
+          </section>
+        </main></uscDoc>"#;
+
+        let bill_xml = r#"<bill><legis-body>
+          <section id="S1"><enum>101.</enum>
+            <text>Section 102 of the Foreign Service Act of 1980 (22 U.S.C. 3902) is amended—</text>
+            <paragraph id="S1p1"><enum>(1)</enum><text>by redesignating paragraph (3) as paragraph (4); and</text></paragraph>
+            <paragraph id="S1p2"><enum>(2)</enum><text>by inserting after paragraph (2) the following:
+              <quoted-block><paragraph id="Q1"><enum>(3)</enum><text>“appropriate congressional committees” means Foreign Affairs.</text></paragraph></quoted-block>
+            </text></paragraph>
+          </section>
+        </legis-body></bill>"#;
+
+        // 1) Raw XML base
+        let bill_res: serde_json::Value = serde_json::from_str(&lint_bill_against_xml_source(
+            base_xml,
+            bill_xml,
+            "hr9086.xml",
+        ))
+        .unwrap();
+        assert_eq!(bill_res["ok"], true, "{bill_res}");
+        let findings = bill_res["report"]["findings"].as_array().unwrap();
+        assert!(
+            findings.iter().any(|f| f["code"] == "L010"
+                && f["ramseyer"]["before"]
+                    .as_str()
+                    .unwrap_or("")
+                    .contains("chief of mission")),
+            "expected L010 with Ramseyer context, got: {bill_res}"
+        );
+
+        // 2) CorpusIndex JSON shard base
+        let base_corpus = parse_xml_str(base_xml, "usc22.xml", &[]).unwrap();
+        let idx_json = serde_json::to_string(&CorpusIndex::from_corpus(&base_corpus)).unwrap();
+        let idx_res: serde_json::Value = serde_json::from_str(&lint_bill_against_xml_source(
+            &idx_json,
+            bill_xml,
+            "hr9086.xml",
+        ))
+        .unwrap();
+        assert_eq!(idx_res["ok"], true, "{idx_res}");
+        assert!(
+            idx_res["report"]["findings"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|f| f["code"] == "L010"),
+            "expected L010 from CorpusIndex shard, got: {idx_res}"
+        );
+
+        // 3) Pure-Rust browser .docx bytes linting
+        let doc_xml = br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>
+  <w:p><w:r><w:t>SEC. 201. Example.</w:t></w:r></w:p>
+  <w:p><w:r><w:t>(a) Scope.</w:t></w:r></w:p>
+  <w:p><w:r><w:t>(1) Subject to subparagraph (A), benefits apply.</w:t></w:r></w:p>
+</w:body></w:document>"#;
+        let docx_bytes = build_minimal_stored_zip("word/document.xml", doc_xml);
+        let docx_res: serde_json::Value =
+            serde_json::from_str(&lint_docx_bytes(&docx_bytes, "draft.docx")).unwrap();
+        assert_eq!(docx_res["ok"], true, "{docx_res}");
+        assert_eq!(docx_res["schema"], "DOCX");
+        assert!(
+            docx_res["report"]["findings"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|f| f["code"] == "L001"),
+            "expected L001 from .docx bytes, got: {docx_res}"
+        );
+    }
+
+    fn build_minimal_stored_zip(entry_name: &str, payload: &[u8]) -> Vec<u8> {
+        let name_bytes = entry_name.as_bytes();
+        let name_len = u16::try_from(name_bytes.len()).unwrap();
+        let data_len = u32::try_from(payload.len()).unwrap();
+        let mut out = Vec::new();
+        // Local file header
+        out.extend_from_slice(&0x0403_4b50_u32.to_le_bytes());
+        out.extend_from_slice(&20_u16.to_le_bytes()); // version needed
+        out.extend_from_slice(&0_u16.to_le_bytes()); // flags
+        out.extend_from_slice(&0_u16.to_le_bytes()); // compression = stored
+        out.extend_from_slice(&0_u16.to_le_bytes()); // mod time
+        out.extend_from_slice(&0_u16.to_le_bytes()); // mod date
+        out.extend_from_slice(&0_u32.to_le_bytes()); // crc32 (unchecked by reader)
+        out.extend_from_slice(&data_len.to_le_bytes());
+        out.extend_from_slice(&data_len.to_le_bytes());
+        out.extend_from_slice(&name_len.to_le_bytes());
+        out.extend_from_slice(&0_u16.to_le_bytes()); // extra len
+        out.extend_from_slice(name_bytes);
+        out.extend_from_slice(payload);
+
+        let cd_offset = u32::try_from(out.len()).unwrap();
+        // Central directory header
+        out.extend_from_slice(&0x0201_4b50_u32.to_le_bytes());
+        out.extend_from_slice(&20_u16.to_le_bytes()); // version made by
+        out.extend_from_slice(&20_u16.to_le_bytes()); // version needed
+        out.extend_from_slice(&0_u16.to_le_bytes()); // flags
+        out.extend_from_slice(&0_u16.to_le_bytes()); // compression = stored
+        out.extend_from_slice(&0_u16.to_le_bytes()); // time
+        out.extend_from_slice(&0_u16.to_le_bytes()); // date
+        out.extend_from_slice(&0_u32.to_le_bytes()); // crc32
+        out.extend_from_slice(&data_len.to_le_bytes());
+        out.extend_from_slice(&data_len.to_le_bytes());
+        out.extend_from_slice(&name_len.to_le_bytes());
+        out.extend_from_slice(&0_u16.to_le_bytes()); // extra
+        out.extend_from_slice(&0_u16.to_le_bytes()); // comment
+        out.extend_from_slice(&0_u16.to_le_bytes()); // disk start
+        out.extend_from_slice(&0_u16.to_le_bytes()); // internal attrs
+        out.extend_from_slice(&0_u32.to_le_bytes()); // external attrs
+        out.extend_from_slice(&0_u32.to_le_bytes()); // local header offset
+        out.extend_from_slice(name_bytes);
+
+        let cd_size = u32::try_from(out.len()).unwrap() - cd_offset;
+        // End of central directory record
+        out.extend_from_slice(&0x0605_4b50_u32.to_le_bytes());
+        out.extend_from_slice(&0_u16.to_le_bytes());
+        out.extend_from_slice(&0_u16.to_le_bytes());
+        out.extend_from_slice(&1_u16.to_le_bytes());
+        out.extend_from_slice(&1_u16.to_le_bytes());
+        out.extend_from_slice(&cd_size.to_le_bytes());
+        out.extend_from_slice(&cd_offset.to_le_bytes());
+        out.extend_from_slice(&0_u16.to_le_bytes());
+        out
     }
 }
