@@ -244,6 +244,23 @@ pub struct Attribute {
     pub span: Span,
 }
 
+/// Clause-level cryptographic linkage binding a `.law` / `.law.md` declaration to an official
+/// OLRC USLM U.S. Code, eCFR, or Akoma Ntoso XML provision (`#[usc(...)]`, `#[cfr(...)]`, `#[provision_hash(...)]`).
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct SourceBinding {
+    /// Canonical provision URI (e.g., `"/us/usc/t42/s423/a"` or `"/us/cfr/t16/s436.1"`).
+    pub uri: Option<String>,
+    /// Pinned 64-bit FNV-1a hex digest of the normalized verbatim statutory text.
+    pub provision_hash: Option<String>,
+}
+
+impl SourceBinding {
+    /// Return `true` when this declaration is bound to an official statutory/regulatory URI.
+    pub const fn is_bound(&self) -> bool {
+        self.uri.is_some()
+    }
+}
+
 /// Judicial court hierarchy tier governing stare decisis, binding scope, and overruling authority.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub enum CourtTier {
@@ -560,6 +577,9 @@ pub struct RuleDecl {
     pub body: Block,
     /// Statutory citation.
     pub cite: Option<String>,
+    /// Optional clause-level XML URI & text-hash linkage (`#[usc(...)]`, `#[cfr(...)]`, `#[provision_hash(...)]`).
+    #[serde(default)]
+    pub source_binding: SourceBinding,
     /// Verbatim statutory prose.
     pub prose: Option<String>,
     /// Source span.
@@ -605,6 +625,9 @@ pub struct InterpretationDecl {
     pub body: Block,
     /// Statutory or regulatory citation.
     pub cite: Option<String>,
+    /// Optional clause-level XML URI & text-hash linkage.
+    #[serde(default)]
+    pub source_binding: SourceBinding,
     /// Verbatim prose captured from literate `.law.md`.
     pub prose: Option<String>,
     /// Source span.
@@ -654,6 +677,9 @@ pub struct DeonticDecl {
     pub clauses: Vec<DeonticClause>,
     /// Statutory citation.
     pub cite: Option<String>,
+    /// Optional clause-level XML URI & text-hash linkage.
+    #[serde(default)]
+    pub source_binding: SourceBinding,
     /// Verbatim prose.
     pub prose: Option<String>,
     /// Source span.

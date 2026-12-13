@@ -42,6 +42,8 @@
 
 /// Abductive what-if solver synthesizing missing facts to achieve target legal outcomes.
 pub mod abduce;
+/// Z3 minimal boundary attestation worksheet & regression-test synthesizer (`juris attest`).
+pub mod attest;
 /// Bounded symbolic SMT model checker for event-driven deontic state machines.
 pub mod deontic_smt;
 /// Z3-backed legislative bill impact analysis (`juris diff`) across codebases or bitemporal snapshots.
@@ -62,6 +64,9 @@ pub mod solver;
 pub mod verify;
 
 pub use abduce::{AbductionResult, abduce_rule};
+pub use attest::{
+    AttestFormat, AttestOptions, AttestReport, AttestScenario, RuleAttestSummary, attest_program,
+};
 pub use deontic_smt::{
     DeonticModelCheckReport, DeonticViolationKind, SymbolicDeonticFinding, SymbolicTraceStep,
     verify_deontic_smt,

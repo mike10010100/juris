@@ -2431,7 +2431,19 @@ fn render_provision_md(
         format!(" [{}]", node.status)
     };
     let _ = writeln!(out, "{hashes} {label}{status_tag}\n");
+    let prov_hash = crate::sync::provision_node_hash(node);
     let _ = writeln!(out, "<!-- juris-uslm-id: {} -->", node.id);
+    let _ = writeln!(out, "<!-- juris-provision-hash: {prov_hash} -->");
+    let attr_name = if node.id.starts_with("/us/cfr/") {
+        "cfr"
+    } else {
+        "usc"
+    };
+    let _ = writeln!(
+        out,
+        "<!-- bind rules with: #[{attr_name}(\"{}\")] #[provision_hash(\"{prov_hash}\")] -->",
+        node.id
+    );
     if !node.text.is_empty() {
         let _ = writeln!(out, "{}\n", node.text);
     }

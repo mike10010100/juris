@@ -4,6 +4,20 @@ All notable changes to `juris` are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and `juris` adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html) starting at `1.0.0`.
 
+## [1.6.0] - 2026-12-13
+
+### Added
+- **Clause-Bound `.law.md` ↔ Official XML Linkage & Statutory Drift Detection (`juris sync`, `juris_sync` MCP, `sync_source` WASM)**:
+  - Captures `#[usc("/us/usc/...")]`, `#[cfr("/us/cfr/...")]`, and `#[provision_hash("<fnv1a-64-hex>")]` attributes into typed `SourceBinding` metadata on rules, deontics, and competing interpretations.
+  - `juris ingest` (`corpus_to_law_md`) now automatically stamps deterministic 64-bit FNV-1a provision hashes and copy-paste `#[usc(...)] #[provision_hash(...)]` binding comments on every ingested section/subdivision.
+  - New `juris sync <FILE> (--corpus <XML> | --usc-dir <DIR> | --index <PATH>) [--bill <BILL.xml>] [--json]` CLI subcommand, `juris_sync` MCP tool, and `sync_source` WASM binding audit bound `.law`/`.law.md` rules against live U.S. Code / eCFR XML and pending Congress.gov bills, classifying each binding as `InSync`, `Unpinned`, `TextDrifted`, `StatusChanged` (`Repealed`/`Reserved`/`Transferred`/`Omitted`), `BillImpacted`, or `MissingUri` (exiting with status 2 on drift/impact for CI gating).
+- **Z3 Minimal Boundary Attestation Engine (`juris attest`, `juris_attest` MCP)**:
+  - New `crates/juris-smt/src/attest.rs` extracts every reachable branch, guard, `match` arm, `safe_harbor`, `discretionary` escalation, and **both sides of every numeric statutory threshold cliff (`x == C` and `x == C ± ε`)**, solves them in one batched Z3 SAT pass, deduplicates into a minimal covering witness set, and evaluates every concrete input through `juris-eval` for authoritative exact-decimal outputs and controlling statutory citations.
+  - Renders plain-English **Markdown checklists** (`[ ] PASS / [ ] DISPUTED`), standalone interactive printable **HTML worksheets** (`--format html`), structured **JSON** (`--json`), and immediately compilable **`.law` regression tests** (`--format tests`).
+
+### Changed
+- **MCP Server Expansion**: grew from 18 to 20 tools with `juris_sync` and `juris_attest`.
+
 ## [1.5.0] - 2026-12-13
 
 ### Added

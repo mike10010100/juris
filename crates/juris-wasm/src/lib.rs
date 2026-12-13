@@ -49,9 +49,10 @@ use juris_core::date::{default_today, parse_iso_date};
 use juris_core::decimal::ExactDecimal;
 use juris_core::{
     AuditReport, CheckedProgram, CodegenArtifact, CodegenTarget, CorpusIndex,
-    DelegationCascadeReport, LawyerReport, LintReport, StatuteGraph, analyze_delegation_cascade,
-    audit_program, build_lawyer_report, check_program, compile_program, lint_bill_against_corpus,
-    lint_checked_program, lint_corpus, parse_docx_bytes, parse_xml_str,
+    DelegationCascadeReport, LawyerReport, LintReport, StatuteGraph, SyncReport,
+    analyze_delegation_cascade, audit_program, build_lawyer_report, check_program, compile_program,
+    lint_bill_against_corpus, lint_checked_program, lint_corpus, parse_docx_bytes, parse_xml_str,
+    sync_program_with_corpus,
 };
 use juris_eval::{
     DeonticSimulationResult, EvalOptions, EvalOutput, TestReport, TimelineEvent, Value,
@@ -343,6 +344,55 @@ pub fn cascade_source(source: &str, filename: &str, vacated_json: &str) -> Strin
             error: Some(err),
         }),
     }
+}
+
+#[derive(Debug, Serialize)]
+struct SyncResponse {
+    ok: bool,
+    report: Option<SyncReport>,
+    text: Option<String>,
+    error: Option<String>,
+}
+
+/// Check clause-bound `.law`/`.law.md` rules (`#[usc(...)]`/`#[cfr(...)]`) against an XML corpus in the browser.
+#[wasm_bindgen]
+pub fn sync_source(
+    source: &str,
+    filename: &str,
+    corpus_xml: &str,
+    corpus_filename: &str,
+) -> String {
+    let checked = match check_single_source(source, filename) {
+        Ok(c) => c,
+        Err(err) => {
+            return to_json(&SyncResponse {
+                ok: false,
+                report: None,
+                text: None,
+                error: Some(err),
+            });
+        }
+    };
+    let cname = normalize_filename(corpus_filename, "corpus.xml");
+    let corpus = match parse_xml_str(corpus_xml, cname, &[]) {
+        Ok(c) => c,
+        Err(err) => {
+            return to_json(&SyncResponse {
+                ok: false,
+                report: None,
+                text: None,
+                error: Some(err.to_string()),
+            });
+        }
+    };
+    let report = sync_program_with_corpus(&checked, &corpus);
+    let text = report.render_pretty();
+    to_json(&SyncResponse {
+        ok: true,
+        report: Some(report),
+        text: Some(text),
+        error: None,
+    })
 }
 
 /// Run the `cargo-geiger`-style Legal Soundness Audit on a `.law` or `.law.md` source string.

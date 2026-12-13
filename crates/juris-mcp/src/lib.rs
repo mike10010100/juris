@@ -36,19 +36,20 @@
 use juris_core::date::{default_today, parse_iso_date};
 use juris_core::decimal::ExactDecimal;
 use juris_core::{
-    CheckedProgram, CodegenTarget, IngestOptions, ReportFormat, StatuteGraph, StatutoryCorpus,
-    XmlSchemaKind, analyze_delegation_cascade, audit_program, build_lawyer_report, check_program,
-    compile_program, corpus_to_law_md, lint_bill_against_corpus, lint_checked_program, lint_corpus,
-    load_and_check_path, parse_xml_file, parse_xml_str, render_lawyer_report,
+    ActCrosswalk, CheckedProgram, CodegenTarget, IngestOptions, ReportFormat, StatuteGraph,
+    StatutoryCorpus, XmlSchemaKind, analyze_delegation_cascade, audit_program, build_lawyer_report,
+    check_program, compile_program, corpus_to_law_md, lint_bill_against_corpus,
+    lint_checked_program, lint_corpus, load_and_check_path, parse_xml_file, parse_xml_str,
+    render_lawyer_report, sync_program_with_bill, sync_program_with_corpus,
 };
 use juris_eval::{
     EvalOptions, EvalVal, OracleMap, TimelineEvent, Value, eval_rule_from_json, simulate_deontic,
 };
 use juris_lean::{export_lean4, verify_lean4};
 use juris_smt::{
-    DiffOptions, ExposureOptions, HuntOptions, OptimizeDirection, RuleOptimizeOptions, abduce_rule,
-    analyze_exposure, diff_programs, explain_rule, hunt_program, optimize_program, optimize_rule,
-    verify_program,
+    AttestFormat, AttestOptions, DiffOptions, ExposureOptions, HuntOptions, OptimizeDirection,
+    RuleOptimizeOptions, abduce_rule, analyze_exposure, attest_program, diff_programs,
+    explain_rule, hunt_program, optimize_program, optimize_rule, verify_program,
 };
 use juris_syntax::parse_source;
 use serde_json::{Value as JsonValue, json};
@@ -424,6 +425,38 @@ fn tool_schemas() -> JsonValue {
                     }
                 },
                 "required": ["vacate"]
+            }
+        },
+        {
+            "name": "juris_sync",
+            "description": "Audit clause-bound `.law`/`.law.md` rules (`#[usc(...)]`/`#[cfr(...)]` + `#[provision_hash(...)]`) against official legislative XML and optional pending bills to detect statutory text drift, repeals, or bill impacts.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string" },
+                    "source": { "type": "string" },
+                    "filename": { "type": "string" },
+                    "corpus_path": { "type": "string", "description": "Path to official USLM/eCFR/Akoma Ntoso XML file" },
+                    "corpus_xml": { "type": "string", "description": "Inline official XML corpus text" },
+                    "bill_path": { "type": "string", "description": "Optional pending bill XML file path" },
+                    "bill_xml": { "type": "string", "description": "Optional inline pending bill XML text" }
+                }
+            }
+        },
+        {
+            "name": "juris_attest",
+            "description": "Synthesize a minimal Z3 covering set of concrete boundary scenarios (branches, safe harbors, discretionary triggers, and both sides of every numeric threshold cliff) evaluated with `juris-eval`, returning structured JSON plus an attorney Markdown/HTML worksheet or `.law` tests.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string" },
+                    "source": { "type": "string" },
+                    "filename": { "type": "string" },
+                    "rule": { "type": "string", "description": "Optional single rule name filter" },
+                    "format": { "type": "string", "enum": ["markdown", "html", "tests"], "description": "Rendered worksheet format (default markdown)" },
+                    "max_domain": { "type": "string", "description": "Upper numeric bound for unbounded parameters (default 1000000)" },
+                    "max_scenarios": { "type": "integer", "description": "Maximum minimal scenarios per rule (default 24)" }
+                }
             }
         }
     ])
@@ -1019,6 +1052,65 @@ fn handle_tool_call(params: &JsonValue) -> Result<JsonValue, (i32, String)> {
             let report = analyze_delegation_cascade(&checked, &vacated);
             serde_json::to_value(&report).map_err(|e| format!("serialization error: {e}"))
         })(),
+        "juris_sync" => (|| {
+            let checked = load_checked(&args)?;
+            let corpus = if let Some(cp) = args.get("corpus_path").and_then(JsonValue::as_str) {
+                parse_xml_file(Path::new(cp), &[]).map_err(|e| e.to_string())?
+            } else if let Some(xml) = args.get("corpus_xml").and_then(JsonValue::as_str) {
+                parse_xml_str(xml, "corpus.xml", &[]).map_err(|e| e.to_string())?
+            } else {
+                return Err("either `corpus_path` or `corpus_xml` must be provided".to_string());
+            };
+            let bill_opt = if let Some(bp) = args.get("bill_path").and_then(JsonValue::as_str) {
+                Some(parse_xml_file(Path::new(bp), &[]).map_err(|e| e.to_string())?)
+            } else if let Some(bxml) = args.get("bill_xml").and_then(JsonValue::as_str) {
+                Some(parse_xml_str(bxml, "bill.xml", &[]).map_err(|e| e.to_string())?)
+            } else {
+                None
+            };
+            let report = bill_opt.as_ref().map_or_else(
+                || sync_program_with_corpus(&checked, &corpus),
+                |bill| {
+                    sync_program_with_bill(
+                        &checked,
+                        &corpus,
+                        bill,
+                        &ActCrosswalk::builtin_federal(),
+                    )
+                },
+            );
+            serde_json::to_value(&report).map_err(|e| format!("serialization error: {e}"))
+        })(),
+        "juris_attest" => (|| {
+            let checked = load_checked(&args)?;
+            let fmt_str = args
+                .get("format")
+                .and_then(JsonValue::as_str)
+                .unwrap_or("markdown");
+            let fmt = AttestFormat::parse(fmt_str).ok_or_else(|| {
+                format!("unsupported attest format `{fmt_str}` (expected markdown, html, or tests)")
+            })?;
+            let mut opts = AttestOptions::default();
+            if let Some(r) = args.get("rule").and_then(JsonValue::as_str) {
+                opts.rule_filter = Some(r.to_string());
+            }
+            if let Some(md) = args.get("max_domain").and_then(JsonValue::as_str) {
+                opts.max_domain = ExactDecimal::parse(
+                    &md.trim().trim_start_matches('$').replace([',', '_'], ""),
+                )?;
+            }
+            if let Some(ms) = args.get("max_scenarios").and_then(JsonValue::as_u64) {
+                opts.max_scenarios_per_rule = usize::try_from(ms).unwrap_or(24);
+            }
+            let report = attest_program(&checked, &opts);
+            let rendered = report.render(fmt);
+            let mut payload =
+                serde_json::to_value(&report).map_err(|e| format!("serialization error: {e}"))?;
+            if let Some(obj) = payload.as_object_mut() {
+                obj.insert("rendered".to_string(), json!(rendered));
+            }
+            Ok(payload)
+        })(),
         other => return Err((-32602, format!("Unknown tool: {other}"))),
     };
 
@@ -1114,7 +1206,7 @@ mod tests {
         assert_eq!(init["result"]["serverInfo"]["name"], "juris-mcp");
 
         let list = handle_request(&json!({"jsonrpc":"2.0","id":2,"method":"tools/list"})).unwrap();
-        assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 18);
+        assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 20);
 
         let compile_resp = handle_request(&json!({
             "jsonrpc": "2.0",

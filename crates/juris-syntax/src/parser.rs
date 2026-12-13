@@ -5,7 +5,8 @@ use crate::ast::{
     EvidenceStandard, Expr, ExprKind, FieldDef, FixpointSpec, HoldingDecl, ImportDecl,
     InterpretationDecl, Item, MatchArm, NormKind, OptimizeDecl, OptimizeDirection, Param,
     PartyDecl, Pattern, PhysicalUnit, PreemptionMode, QuantVar, RepealDecl, RuleDecl, SafeHarbor,
-    Stmt, StructDecl, TemporalSpec, TestDecl, TypeExpr, UnaryOp, VerifyDecl, VerifyKind,
+    SourceBinding, Stmt, StructDecl, TemporalSpec, TestDecl, TypeExpr, UnaryOp, VerifyDecl,
+    VerifyKind,
 };
 use crate::span::Span;
 use crate::token::{Token, TokenKind};
@@ -331,6 +332,26 @@ impl Parser {
             }
         }
         self.default_cite.clone()
+    }
+
+    fn resolve_source_binding(attrs: &[Attribute]) -> SourceBinding {
+        let mut binding = SourceBinding::default();
+        for a in attrs {
+            match a.name.as_str() {
+                "usc" | "cfr" | "uri" | "uslm" => {
+                    if let Some(u) = a.args.first() {
+                        binding.uri = Some(u.trim().to_string());
+                    }
+                }
+                "provision_hash" | "hash" => {
+                    if let Some(h) = a.args.first() {
+                        binding.provision_hash = Some(h.trim().to_ascii_lowercase());
+                    }
+                }
+                _ => {}
+            }
+        }
+        binding
     }
 
     fn parse_item(&mut self, attrs: &[Attribute]) -> Result<Item, ParseError> {
@@ -867,6 +888,7 @@ impl Parser {
             priority,
             body,
             cite: self.resolve_cite(attrs),
+            source_binding: Self::resolve_source_binding(attrs),
             prose: self.default_prose.clone(),
             span: start.merge(&end),
         })
@@ -1158,6 +1180,7 @@ impl Parser {
             return_type,
             body,
             cite,
+            source_binding: Self::resolve_source_binding(attrs),
             prose: self.default_prose.clone(),
             span: start.merge(&end),
         })
@@ -1276,6 +1299,7 @@ impl Parser {
             temporal,
             clauses,
             cite: self.resolve_cite(attrs),
+            source_binding: Self::resolve_source_binding(attrs),
             prose: self.default_prose.clone(),
             span: start.merge(&end),
         })
