@@ -199,7 +199,7 @@ cargo build --release
 
 ## Specification, Stability & Licensing
 
-- **Language & Soundness Specification**: [docs/SPEC.md](docs/SPEC.md) — full EBNF grammar, static/dynamic semantics, diagnostic/lint/hunt code catalog (`E0101`–`E0707`, `L001`–`L012`, `H001`–`H007`), three-backend soundness & boundedness matrix (`juris-eval` vs. Z3 vs. Lean 4.36), and `2.x` compatibility guarantees.
+- **Language & Soundness Specification**: [docs/SPEC.md](docs/SPEC.md) — full EBNF grammar, static/dynamic semantics, diagnostic/lint/hunt code catalog (`E0101`–`E0707`, `L001`–`L017`, `H001`–`H007`), three-backend soundness & boundedness matrix (`juris-eval` vs. Z3 vs. Lean 4.36), and `2.x` compatibility guarantees.
 - **Real-World Federal XML Audit**: [docs/REAL_CORPORA_AUDIT.md](docs/REAL_CORPORA_AUDIT.md) — benchmarks and verbatim-verified defects across the complete 58-title OLRC U.S. Code (including cross-title sweeps & sharded `< 0.5 s` bill linting), 200 active 119th Congress bills (including H.R. 4465, H.R. 9086, H.R. 7726, H.R. 2406), USLM 2.0 Public Laws, and eCFR Titles 16 & 29.
 - **Editor & Browser Tooling**: [VS Code Extension](editors/vscode/README.md) (`.law` & `.law.md` TextMate + `juris lsp`) and [Live WebAssembly Browser Playground](https://mike10010100.github.io/juris/) ([build docs](playground/README.md), `crates/juris-wasm`).
 - **Changelog**: [CHANGELOG.md](CHANGELOG.md)

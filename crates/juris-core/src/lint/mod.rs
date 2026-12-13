@@ -15,6 +15,8 @@ pub mod crosswalk;
 /// Compact structural U.S. Code index (`juris index`) and cross-title status registry.
 pub mod index;
 mod patch_engine;
+/// Zero-hand-encoding semantic & drafting lints (`L013`–`L017`) over raw XML and `.docx` corpora.
+mod semantic;
 /// Automated Congress CI dashboard and RSS feed builder (`juris watch`).
 pub mod watch;
 
@@ -23,7 +25,8 @@ pub use amendment_ir::{
     parse_bill_amendments_with_crosswalk,
 };
 pub use corpus::{
-    lint_checked_program, lint_corpus, lint_corpus_with_global_index, lint_ecfr_against_usc_index,
+    lint_checked_program, lint_corpus, lint_corpus_structural_only, lint_corpus_with_global_index,
+    lint_ecfr_against_usc_index,
 };
 pub use crosswalk::{ActCrosswalk, ActSectionRule};
 pub use index::{
@@ -107,10 +110,21 @@ pub enum LintKind {
     TemporalOverlapConflict,
     /// `L012`: Live holding or rule directly or transitively follows an overruled or abrogated precedent.
     ZombiePrecedent,
+    /// `L013`: Provision incorporates a defined term by reference (`"has the meaning given in ..."`)
+    /// from an in-force target provision that does not define or mention that term.
+    BrokenDefinedTermRef,
+    /// `L014`: Duplicate conflicting definitions of the same term within the same scope, or circular definition cycle.
+    ConflictingOrCircularDefinition,
+    /// `L015`: Locally scoped defined term (`"In this section..."` or `.docx` draft) never used outside its definition.
+    OrphanDefinedTerm,
+    /// `L016`: Sibling list subdivisions mix `; and` and `; or` connectors at the same nesting level without grouping.
+    MixedConjunctiveDisjunctiveList,
+    /// `L017`: Effective date falls after sunset/termination date, or sibling numeric thresholds leave an unhandled boundary hole or double-inclusive overlap.
+    NumericBoundaryGapOrDateInversion,
 }
 
 impl LintKind {
-    /// Stable diagnostic code (`L001`..`L012`).
+    /// Stable diagnostic code (`L001`..`L017`).
     pub const fn code(self) -> &'static str {
         match self {
             Self::DanglingReference => "L001",
@@ -125,6 +139,11 @@ impl LintKind {
             Self::SilentCrossReferenceRedirect => "L010",
             Self::TemporalOverlapConflict => "L011",
             Self::ZombiePrecedent => "L012",
+            Self::BrokenDefinedTermRef => "L013",
+            Self::ConflictingOrCircularDefinition => "L014",
+            Self::OrphanDefinedTerm => "L015",
+            Self::MixedConjunctiveDisjunctiveList => "L016",
+            Self::NumericBoundaryGapOrDateInversion => "L017",
         }
     }
 
@@ -143,6 +162,11 @@ impl LintKind {
             Self::SilentCrossReferenceRedirect => "silentCrossRefRedirect",
             Self::TemporalOverlapConflict => "temporalOverlapConflict",
             Self::ZombiePrecedent => "zombiePrecedent",
+            Self::BrokenDefinedTermRef => "brokenDefinedTermRef",
+            Self::ConflictingOrCircularDefinition => "conflictingOrCircularDefinition",
+            Self::OrphanDefinedTerm => "orphanDefinedTerm",
+            Self::MixedConjunctiveDisjunctiveList => "mixedConjunctiveDisjunctiveList",
+            Self::NumericBoundaryGapOrDateInversion => "numericBoundaryGapOrDateInversion",
         }
     }
 }
@@ -459,6 +483,11 @@ impl LintReport {
   | silentCrossRefRedirect
   | temporalOverlapConflict
   | zombiePrecedent
+  | brokenDefinedTermRef
+  | conflictingOrCircularDefinition
+  | orphanDefinedTerm
+  | mixedConjunctiveDisjunctiveList
+  | numericBoundaryGapOrDateInversion
   deriving DecidableEq, Repr
 
 inductive FaultBasis where

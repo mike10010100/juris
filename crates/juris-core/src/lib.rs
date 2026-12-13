@@ -96,9 +96,9 @@ pub use lint::{
     discover_usc_title_files, lint_bill_against_corpus, lint_bill_against_corpus_full,
     lint_bill_against_corpus_with_backrefs, lint_bill_against_corpus_with_baseline,
     lint_bill_against_corpus_with_crosswalk, lint_checked_program, lint_corpus,
-    lint_corpus_with_global_index, lint_ecfr_against_usc_index, load_backrefs_from_index,
-    load_corpus_from_index, load_ecfr_backrefs_from_index, parse_bill_amendments,
-    parse_bill_amendments_with_crosswalk, referenced_usc_titles,
+    lint_corpus_structural_only, lint_corpus_with_global_index, lint_ecfr_against_usc_index,
+    load_backrefs_from_index, load_corpus_from_index, load_ecfr_backrefs_from_index,
+    parse_bill_amendments, parse_bill_amendments_with_crosswalk, referenced_usc_titles,
     referenced_usc_titles_with_crosswalk,
 };
 pub use loader::{LoadError, LoadedWorkspace, load_and_check_path};

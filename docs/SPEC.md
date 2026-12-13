@@ -1,6 +1,6 @@
 # The `juris` Language & Verification Specification (v2.0)
 
-This specification defines the syntax, static semantics, runtime evaluation rules, adaptive intake semantics, contestable HTTP decision engine, production SDK code generation, formal verification encodings, diagnostic codes, and backend soundness boundaries for **`juris` 2.x** (current release: **`2.0.0`**).
+This specification defines the syntax, static semantics, runtime evaluation rules, adaptive intake semantics, contestable HTTP decision engine, production SDK code generation, formal verification encodings, diagnostic codes, and backend soundness boundaries for **`juris` 2.x** (current release: **`2.1.0`**).
 
 ---
 
@@ -285,6 +285,11 @@ Judicial decisions are first-class declarations with a three-tier hierarchy:
 - `L010`: Silent cross-reference redirection after redesignation (with Ramseyer Before/After context showing what the un-updated citation meant before vs. after enactment)
 - `L011`: Phase-down / effective-date overlap contradiction
 - `L012`: Transitive zombie precedent citation (rule or holding relying on overruled/abrogated precedent)
+- `L013`: Broken defined-term cross-reference (`"the term 'X' has the meaning given in <ref>"` where `<ref>` is in-force but never defines or mentions `'X'`, respecting explicit aliased incorporations)
+- `L014`: Conflicting duplicate definitions of the same term inside the same scope, or circular definition dependency cycle (`A -> B -> A`)
+- `L015`: Locally scoped defined term (`"In this section..."`, `"For purposes of this subsection..."`, or `.docx` draft) never used outside its own definition
+- `L016`: Sibling subdivisions at the same list level mixing `; and` and `; or` connectors without explicit grouping (*Pulsifer* / *Duguid* boolean precedence ambiguity)
+- `L017`: Effective date strictly after sunset/termination date (`Error`), or sibling numeric thresholds leaving an unhandled exact-equality boundary hole (`< V` vs `> V`) or double-inclusive conditional tier overlap (`<= V` vs `>= V`)
 
 Supported corpus inputs for `juris lint` / `juris index`: OLRC USLM U.S. Code XML, GovInfo USLM 2.0 Public Laws, Congress.gov Bill DTD XML (local file, `--congress`, or HTTPS-only `--bill-url`), eCFR XML, OASIS LegalDocML Akoma Ntoso (`<akomaNtoso>`), pure-safe Rust Microsoft Word `.docx` archives, and compact pre-built structural index files/sharded directories (`juris index` / `juris lint --index`).
 

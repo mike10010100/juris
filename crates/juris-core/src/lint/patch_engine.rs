@@ -782,8 +782,8 @@ pub fn lint_bill_against_corpus_full(
         }
     }
 
-    // Run full structural corpus lint over the patched post-bill corpus and baseline-diff!
-    let post_report = lint_corpus(&patched);
+    // Run structural corpus lint over the patched post-bill corpus and baseline-diff!
+    let post_report = super::corpus::lint_corpus_structural_only(&patched);
     let mut combined = bill_findings;
     for f in post_report.findings {
         if baseline_keys.contains(&(f.kind, f.site.clone(), f.target.clone())) {
@@ -797,6 +797,60 @@ pub fn lint_bill_against_corpus_full(
             push_finding(&mut combined, f);
         }
     }
+
+    // Incrementally run raw-corpus semantic checks (`L013`–`L017`) ONLY on the U.S. Code sections
+    // actually touched by this bill (diffed by `(kind, section_prefix, target)` so redesignations
+    // rekeying an existing pre-bill finding never surface as false new defects), plus on
+    // freestanding sections of the bill itself.
+    if !amended_usc_targets.is_empty() {
+        let touched_sections: BTreeSet<String> = amended_usc_targets
+            .iter()
+            .map(|u| crate::xml_ingest::section_prefix(u).to_string())
+            .collect();
+        let mut sem_base = Vec::new();
+        super::semantic::lint_corpus_semantic_sections(
+            base,
+            Some(&touched_sections),
+            &mut sem_base,
+        );
+        let sem_base_sec_keys: BTreeSet<(LintKind, String, Option<String>)> = sem_base
+            .into_iter()
+            .map(|f| {
+                (
+                    f.kind,
+                    crate::xml_ingest::section_prefix(&f.site).to_string(),
+                    f.target,
+                )
+            })
+            .collect();
+        let mut sem_post = Vec::new();
+        super::semantic::lint_corpus_semantic_sections(
+            &patched,
+            Some(&touched_sections),
+            &mut sem_post,
+        );
+        for f in sem_post {
+            // Skip synthetic post-patch `L016` on sections that underwent redesignation/strike,
+            // because the structural patch engine intentionally preserves verbatim prose and does
+            // not execute word-level `"striking 'or' at the end"` connector cleanup.
+            if f.kind == LintKind::MixedConjunctiveDisjunctiveList
+                && (!redesignated_away.is_empty() || !struck_ids.is_empty())
+            {
+                continue;
+            }
+            let exact_key = (f.kind, f.site.clone(), f.target.clone());
+            let sec_key = (
+                f.kind,
+                crate::xml_ingest::section_prefix(&f.site).to_string(),
+                f.target.clone(),
+            );
+            if baseline_keys.contains(&exact_key) || sem_base_sec_keys.contains(&sec_key) {
+                continue;
+            }
+            push_finding(&mut combined, f);
+        }
+    }
+    super::semantic::lint_corpus_semantic(bill, &mut combined);
 
     // Check 3-layer U.S. Code -> eCFR regulatory impact (`ecfr_backrefs.jidx.json`):
     // 1) Any eCFR section directly citing a silently redirected `rebound_id` triggers an `L010` error!

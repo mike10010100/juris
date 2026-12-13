@@ -654,3 +654,158 @@ fn links_three_layer_bills_to_usc_to_ecfr_and_renders_watch_feeds() {
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn detects_semantic_xml_and_docx_lints_l013_through_l017_without_false_positives() {
+    let xml = r#"<uscDoc xmlns="http://xml.house.gov/schemas/uslm/1.0"><main>
+      <section identifier="/us/usc/t10/s4863"><num value="4863">§ 4863.</num>
+        <subsection identifier="/us/usc/t10/s4863/m"><num value="m">(m)</num><heading>Specialty Metal Defined</heading>
+          <content>In this section, the term “specialty metal” means steel with alloy content exceeding limits.</content>
+        </subsection>
+        <subsection identifier="/us/usc/t10/s4863/n"><num value="n">(n)</num><heading>Security Vulnerability</heading>
+          <content>The term “security vulnerability” means any attribute of hardware or software that could be exploited.</content>
+        </subsection>
+      </section>
+      <section identifier="/us/usc/t10/s4872"><num value="4872">§ 4872.</num>
+        <subsection identifier="/us/usc/t10/s4872/f"><num value="f">(f)</num><heading>Definitions</heading>
+          <paragraph identifier="/us/usc/t10/s4872/f/1"><num value="1">(1)</num>
+            <content>The term “end item” has the meaning given in <ref href="/us/usc/t10/s4863/m">section 4863(m) of this title</ref>.</content>
+          </paragraph>
+          <paragraph identifier="/us/usc/t10/s4872/f/2"><num value="2">(2)</num>
+            <content>The term “cybersecurity vulnerability” has the meaning given the term “security vulnerability” in <ref href="/us/usc/t10/s4863/n">section 4863(n) of this title</ref>.</content>
+          </paragraph>
+        </subsection>
+      </section>
+      <section identifier="/us/usc/t15/s100"><num value="100">§ 100.</num><heading>Definitions and Eligibility</heading>
+        <subsection identifier="/us/usc/t15/s100/a"><num value="a">(a)</num><heading>Definitions</heading>
+          <content>In this section:</content>
+          <paragraph identifier="/us/usc/t15/s100/a/1"><num value="1">(1)</num>
+            <content>The term “covered widget” means any mechanical device sold in interstate commerce.</content>
+          </paragraph>
+          <paragraph identifier="/us/usc/t15/s100/a/2"><num value="2">(2)</num>
+            <content>The term “covered widget” means exclusively software distributed electronically.</content>
+          </paragraph>
+          <paragraph identifier="/us/usc/t15/s100/a/3"><num value="3">(3)</num>
+            <content>The term “alpha token” means any instrument issued by a beta custodian.</content>
+          </paragraph>
+          <paragraph identifier="/us/usc/t15/s100/a/4"><num value="4">(4)</num>
+            <content>The term “beta custodian” means any firm holding an alpha token.</content>
+          </paragraph>
+          <paragraph identifier="/us/usc/t15/s100/a/5"><num value="5">(5)</num>
+            <content>The term “unused phantom phrase” means an entity never referenced in this section.</content>
+          </paragraph>
+        </subsection>
+        <subsection identifier="/us/usc/t15/s100/b"><num value="b">(b)</num><heading>Ambiguous List</heading>
+          <content>A covered widget qualifies if—</content>
+          <paragraph identifier="/us/usc/t15/s100/b/1"><num value="1">(1)</num><content>it uses an alpha token; and</content></paragraph>
+          <paragraph identifier="/us/usc/t15/s100/b/2"><num value="2">(2)</num><content>it is registered with a beta custodian; or</content></paragraph>
+          <paragraph identifier="/us/usc/t15/s100/b/3"><num value="3">(3)</num><content>it is exempt by regulation.</content></paragraph>
+        </subsection>
+        <subsection identifier="/us/usc/t15/s100/c"><num value="c">(c)</num><heading>Effective and Sunset Dates</heading>
+          <content>This section shall take effect on January 1, 2030, and shall terminate on December 31, 2027.</content>
+        </subsection>
+        <subsection identifier="/us/usc/t15/s100/d"><num value="d">(d)</num><heading>Threshold Gap</heading>
+          <paragraph identifier="/us/usc/t15/s100/d/1"><num value="1">(1)</num><content>If revenue is less than $50,000, the fee is $100.</content></paragraph>
+          <paragraph identifier="/us/usc/t15/s100/d/2"><num value="2">(2)</num><content>If revenue is more than $50,000, the fee is $500.</content></paragraph>
+        </subsection>
+        <subsection identifier="/us/usc/t15/s100/e"><num value="e">(e)</num><heading>Clean JOBS-Style Threshold</heading>
+          <paragraph identifier="/us/usc/t15/s100/e/1"><num value="1">(1)</num><content>If income is less than $100,000, cap at 5 percent.</content></paragraph>
+          <paragraph identifier="/us/usc/t15/s100/e/2"><num value="2">(2)</num><content>If income is equal to or more than $100,000, cap at 10 percent.</content></paragraph>
+        </subsection>
+      </section>
+    </main></uscDoc>"#;
+
+    let corpus = parse_xml_str(xml, "semantic_test.xml", &[]).expect("parse semantic test xml");
+    let rep = lint_corpus(&corpus);
+
+    // L013 catches broken "end item" -> s4863/m, but does NOT flag aliased "cybersecurity vulnerability" -> s4863/n
+    assert!(
+        rep.findings
+            .iter()
+            .any(|f| f.kind == LintKind::BrokenDefinedTermRef && f.site == "/us/usc/t10/s4872/f/1"),
+        "expected L013 on /us/usc/t10/s4872/f/1: {:?}",
+        rep.findings
+    );
+    assert!(
+        !rep.findings
+            .iter()
+            .any(|f| f.kind == LintKind::BrokenDefinedTermRef && f.site == "/us/usc/t10/s4872/f/2"),
+        "aliased incorporation should not false-positive L013: {:?}",
+        rep.findings
+    );
+
+    // L014 catches BOTH conflicting duplicate "covered widget" AND circular "alpha token" <-> "beta custodian"
+    assert!(
+        rep.findings.iter().any(|f| {
+            f.kind == LintKind::ConflictingOrCircularDefinition
+                && f.message.contains("conflicting duplicate")
+                && f.message.contains("covered widget")
+        }),
+        "expected L014 conflicting duplicate: {:?}",
+        rep.findings
+    );
+    assert!(
+        rep.findings.iter().any(|f| {
+            f.kind == LintKind::ConflictingOrCircularDefinition
+                && f.message.contains("circular definition cycle")
+                && f.message.contains("alpha token")
+        }),
+        "expected L014 circular cycle: {:?}",
+        rep.findings
+    );
+
+    // L015 catches locally scoped orphan "unused phantom phrase"
+    assert!(
+        rep.findings.iter().any(|f| {
+            f.kind == LintKind::OrphanDefinedTerm
+                && f.target.as_deref() == Some("unused phantom phrase")
+        }),
+        "expected L015 orphan term: {:?}",
+        rep.findings
+    );
+
+    // L016 catches mixed "; and" + "; or" under s100/b
+    assert!(
+        rep.findings.iter().any(|f| {
+            f.kind == LintKind::MixedConjunctiveDisjunctiveList && f.site == "/us/usc/t15/s100/b"
+        }),
+        "expected L016 mixed list on s100/b: {:?}",
+        rep.findings
+    );
+
+    // L017 catches date inversion on s100/c AND boundary hole at $50,000 on s100/d,
+    // while NOT flagging clean JOBS-style s100/e ("less than $100,000" vs "equal to or more than $100,000")
+    assert!(
+        rep.findings.iter().any(|f| {
+            f.kind == LintKind::NumericBoundaryGapOrDateInversion
+                && f.site == "/us/usc/t15/s100/c"
+                && f.severity == LintSeverity::Error
+        }),
+        "expected L017 date inversion Error on s100/c: {:?}",
+        rep.findings
+    );
+    assert!(
+        rep.findings.iter().any(|f| {
+            f.kind == LintKind::NumericBoundaryGapOrDateInversion
+                && f.site == "/us/usc/t15/s100/d"
+                && f.message.contains("$50,000")
+        }),
+        "expected L017 boundary gap on s100/d: {:?}",
+        rep.findings
+    );
+    assert!(
+        !rep.findings.iter().any(|f| {
+            f.kind == LintKind::NumericBoundaryGapOrDateInversion && f.site == "/us/usc/t15/s100/e"
+        }),
+        "clean JOBS-style threshold should not false-positive L017: {:?}",
+        rep.findings
+    );
+
+    // Lean 4 structural certificate includes all 5 new FaultKind constructors
+    let lean_cert = rep.to_lean4_certificate("SemanticLintCert");
+    assert!(lean_cert.contains("FaultKind.brokenDefinedTermRef"));
+    assert!(lean_cert.contains("FaultKind.conflictingOrCircularDefinition"));
+    assert!(lean_cert.contains("FaultKind.orphanDefinedTerm"));
+    assert!(lean_cert.contains("FaultKind.mixedConjunctiveDisjunctiveList"));
+    assert!(lean_cert.contains("FaultKind.numericBoundaryGapOrDateInversion"));
+}

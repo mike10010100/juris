@@ -26,6 +26,20 @@ pub fn lint_corpus_with_global_index(
     corpus: &StatutoryCorpus,
     global_index: Option<&GlobalStatusIndex>,
 ) -> LintReport {
+    lint_corpus_inner(corpus, global_index, true)
+}
+
+/// Fast structural-only corpus lint (`L001`–`L008`), skipping `L013`–`L017` semantic scans so
+/// bill-patch diffing can run semantic checks incrementally on only touched sections.
+pub fn lint_corpus_structural_only(corpus: &StatutoryCorpus) -> LintReport {
+    lint_corpus_inner(corpus, None, false)
+}
+
+fn lint_corpus_inner(
+    corpus: &StatutoryCorpus,
+    global_index: Option<&GlobalStatusIndex>,
+    run_semantic: bool,
+) -> LintReport {
     let mut findings = Vec::new();
     let mut references_checked = 0usize;
     let mut external_refs_skipped = 0usize;
@@ -323,6 +337,12 @@ pub fn lint_corpus_with_global_index(
 
         // Mechanical drafting typo check (e.g., `"Section 226 the Social Security Act"`)
         check_drafting_typos(&node.id, &node.text, &mut findings);
+    }
+
+    // 3. Raw-corpus semantic & drafting checks (`L013`–`L017`): defined-term integrity,
+    // mixed conjunctive/disjunctive lists, date inversions, and numeric threshold boundary holes.
+    if run_semantic {
+        super::semantic::lint_corpus_semantic(corpus, &mut findings);
     }
 
     LintReport {
