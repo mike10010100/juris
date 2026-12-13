@@ -23,15 +23,15 @@ use juris_core::decimal::ExactDecimal;
 use juris_core::{
     ActCrosswalk, BaselineKey, BatchLintReport, CheckedProgram, CodegenTarget, CodegenTestCase,
     GlobalStatusIndex, IngestOptions, LintReport, ReportFormat, StatuteGraph, StatutoryCorpus,
-    WatchReport, XmlSchemaKind, analyze_delegation_cascade, audit_program, baseline_finding_keys,
-    bound_usc_title_keys, build_lawyer_report, build_usc_and_ecfr_index, compile_package,
-    compile_program, corpus_to_law_md, discover_usc_title_files, lint_bill_against_corpus_full,
-    lint_bill_against_corpus_with_crosswalk, lint_checked_program, lint_corpus,
-    lint_corpus_structural_only, lint_corpus_with_global_index, lint_ecfr_against_usc_index,
-    load_and_check_path, load_backrefs_from_index, load_corpus_from_index,
-    load_ecfr_backrefs_from_index, parse_docx_file, parse_xml_file, parse_xml_str,
-    referenced_usc_titles_with_crosswalk, render_lawyer_report, sync_program_with_bill,
-    sync_program_with_corpus,
+    WatchReport, XmlSchemaKind, analyze_delegation_cascade, annotate_docx_file, audit_program,
+    baseline_finding_keys, bound_usc_title_keys, build_lawyer_report, build_usc_and_ecfr_index,
+    compile_package, compile_program, corpus_to_law_md, discover_usc_title_files,
+    lint_bill_against_corpus_full, lint_bill_against_corpus_with_crosswalk, lint_checked_program,
+    lint_corpus, lint_corpus_structural_only, lint_corpus_with_global_index,
+    lint_ecfr_against_usc_index, load_and_check_path, load_backrefs_from_index,
+    load_corpus_from_index, load_ecfr_backrefs_from_index, parse_docx_file, parse_xml_file,
+    parse_xml_str, referenced_usc_titles_with_crosswalk, render_lawyer_report,
+    sync_program_with_bill, sync_program_with_corpus,
 };
 use juris_eval::{
     EvalOptions, OracleMap, TimelineEvent, Value, eval_rule_from_json, run_tests, simulate_deontic,
@@ -328,6 +328,9 @@ enum Commands {
         /// Optional path to write a Markdown structural lint audit summary
         #[arg(long)]
         report_md: Option<PathBuf>,
+        /// Optional output path to write a copy of an input `.docx` with native Word margin comments for every finding
+        #[arg(long)]
+        annotate_docx: Option<PathBuf>,
         /// Optional path to export a zero-`sorry` Lean 4.36 structural lint certificate
         #[arg(long)]
         export_lean: Option<PathBuf>,
@@ -1222,6 +1225,7 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
             cross_title,
             sections,
             report_md,
+            annotate_docx,
             export_lean,
             verify_lean,
             json,
@@ -1376,6 +1380,37 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
                         md_path.display()
                     )
                 })?;
+            }
+
+            if let Some(docx_out) = &annotate_docx {
+                let docx_src = bill
+                    .as_deref()
+                    .filter(|p| {
+                        p.extension()
+                            .is_some_and(|e| e.eq_ignore_ascii_case("docx"))
+                    })
+                    .or_else(|| {
+                        files
+                            .iter()
+                            .find(|p| {
+                                p.extension()
+                                    .is_some_and(|e| e.eq_ignore_ascii_case("docx"))
+                            })
+                            .map(PathBuf::as_path)
+                    })
+                    .ok_or_else(|| {
+                        "--annotate-docx requires an input `.docx` file (positional or via --bill)"
+                            .to_string()
+                    })?;
+                annotate_docx_file(docx_src, docx_out, &report.findings)
+                    .map_err(|e| format!("failed to annotate `{}`: {e}", docx_src.display()))?;
+                if !json {
+                    println!(
+                        "Wrote Word margin-comment annotated draft ({} comment(s)) to {}",
+                        report.findings.len(),
+                        docx_out.display()
+                    );
+                }
             }
 
             let mut lean_verified_ok = true;

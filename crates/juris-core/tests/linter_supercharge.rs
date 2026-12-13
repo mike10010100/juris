@@ -809,3 +809,165 @@ fn detects_semantic_xml_and_docx_lints_l013_through_l017_without_false_positives
     assert!(lean_cert.contains("FaultKind.mixedConjunctiveDisjunctiveList"));
     assert!(lean_cert.contains("FaultKind.numericBoundaryGapOrDateInversion"));
 }
+
+#[test]
+fn annotates_docx_archive_with_valid_word_margin_comments_preserving_styles_and_existing_comments()
+{
+    use juris_core::annotate_docx_bytes;
+
+    // Build a realistic multi-file .docx archive with styles.xml, <w:pPr>, [Content_Types].xml,
+    // word/_rels/document.xml.rels, and a pre-existing human comment w:id="7".
+    let doc_xml = br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>
+  <w:p><w:pPr><w:pStyle w:val="Heading1"/></w:pPr><w:r><w:t>SEC. 101. Service Agreement.</w:t></w:r></w:p>
+  <w:p><w:pPr><w:pStyle w:val="Normal"/></w:pPr><w:r><w:t>(a) Definitions. In this section:</w:t></w:r></w:p>
+  <w:p><w:r><w:t>(1) "Ghost Clause" means an unused definition.</w:t></w:r></w:p>
+  <w:p><w:pPr><w:ind w:left="720"/></w:pPr><w:r><w:t>(2) Pursuant to subparagraph (Z), fees apply.</w:t></w:r></w:p>
+  <w:p><w:r><w:t>(b) Effective and Sunset. This section shall take effect on January 1, 2031, and shall terminate on December 31, 2028.</w:t></w:r></w:p>
+</w:body></w:document>"#;
+    let existing_comments = br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<w:comments xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+  <w:comment w:id="7" w:author="Partner" w:date="2026-12-01T00:00:00Z" w:initials="P">
+    <w:p><w:r><w:t>Existing human review note.</w:t></w:r></w:p>
+  </w:comment>
+</w:comments>"#;
+    let styles_xml = br#"<?xml version="1.0" encoding="UTF-8"?><w:styles xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"/>"#;
+    let content_types = br#"<?xml version="1.0" encoding="UTF-8"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/></Types>"#;
+    let rels_xml = br#"<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/></Relationships>"#;
+
+    let input_docx = build_multi_entry_stored_zip(&[
+        ("[Content_Types].xml", content_types.as_slice()),
+        ("word/_rels/document.xml.rels", rels_xml.as_slice()),
+        ("word/styles.xml", styles_xml.as_slice()),
+        ("word/comments.xml", existing_comments.as_slice()),
+        ("word/document.xml", doc_xml.as_slice()),
+    ]);
+
+    let corpus = parse_docx_bytes(&input_docx, "agreement.docx").expect("parse input docx");
+    let rep = lint_corpus(&corpus);
+    assert!(
+        rep.findings.iter().any(|f| f.code == "L001"),
+        "expected L001: {:?}",
+        rep.findings
+    );
+    assert!(
+        rep.findings.iter().any(|f| f.code == "L015"),
+        "expected L015: {:?}",
+        rep.findings
+    );
+    assert!(
+        rep.findings.iter().any(|f| f.code == "L017"),
+        "expected L017: {:?}",
+        rep.findings
+    );
+
+    let annotated =
+        annotate_docx_bytes(&input_docx, "agreement.docx", &rep.findings).expect("annotate docx");
+
+    // Roundtrip: re-parsing the annotated .docx must work and yield identical findings!
+    let reparsed = parse_docx_bytes(&annotated, "agreement.docx").expect("reparse annotated docx");
+    let rep2 = lint_corpus(&reparsed);
+    assert_eq!(rep.findings.len(), rep2.findings.len());
+
+    // Validate the ZIP with Python's zipfile.testzip() and XML well-formedness via ElementTree!
+    let tmp_path =
+        std::env::temp_dir().join(format!("juris_annot_docx_{}.docx", std::process::id()));
+    std::fs::write(&tmp_path, &annotated).expect("write temp annotated docx");
+    let py_check = std::process::Command::new("python3")
+        .arg("-c")
+        .arg(
+            r#"
+import sys, zipfile, xml.etree.ElementTree as ET
+zf = zipfile.ZipFile(sys.argv[1], 'r')
+assert zf.testzip() is None, "CRC/ZIP corruption detected"
+names = set(zf.namelist())
+for req in ['[Content_Types].xml', 'word/_rels/document.xml.rels', 'word/styles.xml', 'word/comments.xml', 'word/document.xml']:
+    assert req in names, f"missing {req}"
+    ET.fromstring(zf.read(req))
+ct = zf.read('[Content_Types].xml').decode()
+assert '/word/comments.xml' in ct
+rels = zf.read('word/_rels/document.xml.rels').decode()
+assert 'relationships/comments' in rels
+comments = zf.read('word/comments.xml').decode()
+assert 'Existing human review note.' in comments
+assert 'w:id="7"' in comments
+assert 'w:id="8"' in comments
+assert '[L001 | Error]' in comments
+assert '[L015 | Warning]' in comments
+assert '[L017 | Error]' in comments
+doc = zf.read('word/document.xml').decode()
+# Verify <w:pPr> remains strictly before <w:commentRangeStart> inside styled paragraph
+p_idx = doc.index('<w:ind w:left="720"/>')
+ppr_end = doc.index('</w:pPr>', p_idx)
+crs_pos = doc.index('<w:commentRangeStart', p_idx)
+assert ppr_end < crs_pos, "commentRangeStart must come AFTER </w:pPr>!"
+print("OOXML_VALID_OK")
+"#,
+        )
+        .arg(&tmp_path)
+        .output()
+        .expect("run python3 zipfile/ElementTree check");
+    let _ = std::fs::remove_file(&tmp_path);
+    assert!(
+        py_check.status.success(),
+        "Python OOXML verification failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&py_check.stdout),
+        String::from_utf8_lossy(&py_check.stderr)
+    );
+}
+
+fn build_multi_entry_stored_zip(entries: &[(&str, &[u8])]) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut cd = Vec::new();
+    for &(name, payload) in entries {
+        let nb = name.as_bytes();
+        let nlen = u16::try_from(nb.len()).unwrap();
+        let dlen = u32::try_from(payload.len()).unwrap();
+        let offset = u32::try_from(out.len()).unwrap();
+        out.extend_from_slice(&0x0403_4b50_u32.to_le_bytes());
+        out.extend_from_slice(&20_u16.to_le_bytes());
+        out.extend_from_slice(&0_u16.to_le_bytes());
+        out.extend_from_slice(&0_u16.to_le_bytes());
+        out.extend_from_slice(&0_u16.to_le_bytes());
+        out.extend_from_slice(&0_u16.to_le_bytes());
+        out.extend_from_slice(&0_u32.to_le_bytes());
+        out.extend_from_slice(&dlen.to_le_bytes());
+        out.extend_from_slice(&dlen.to_le_bytes());
+        out.extend_from_slice(&nlen.to_le_bytes());
+        out.extend_from_slice(&0_u16.to_le_bytes());
+        out.extend_from_slice(nb);
+        out.extend_from_slice(payload);
+
+        cd.extend_from_slice(&0x0201_4b50_u32.to_le_bytes());
+        cd.extend_from_slice(&20_u16.to_le_bytes());
+        cd.extend_from_slice(&20_u16.to_le_bytes());
+        cd.extend_from_slice(&0_u16.to_le_bytes());
+        cd.extend_from_slice(&0_u16.to_le_bytes());
+        cd.extend_from_slice(&0_u16.to_le_bytes());
+        cd.extend_from_slice(&0_u16.to_le_bytes());
+        cd.extend_from_slice(&0_u32.to_le_bytes());
+        cd.extend_from_slice(&dlen.to_le_bytes());
+        cd.extend_from_slice(&dlen.to_le_bytes());
+        cd.extend_from_slice(&nlen.to_le_bytes());
+        cd.extend_from_slice(&0_u16.to_le_bytes());
+        cd.extend_from_slice(&0_u16.to_le_bytes());
+        cd.extend_from_slice(&0_u16.to_le_bytes());
+        cd.extend_from_slice(&0_u16.to_le_bytes());
+        cd.extend_from_slice(&0_u32.to_le_bytes());
+        cd.extend_from_slice(&offset.to_le_bytes());
+        cd.extend_from_slice(nb);
+    }
+    let cd_offset = u32::try_from(out.len()).unwrap();
+    let cd_size = u32::try_from(cd.len()).unwrap();
+    let count = u16::try_from(entries.len()).unwrap();
+    out.extend_from_slice(&cd);
+    out.extend_from_slice(&0x0605_4b50_u32.to_le_bytes());
+    out.extend_from_slice(&0_u16.to_le_bytes());
+    out.extend_from_slice(&0_u16.to_le_bytes());
+    out.extend_from_slice(&count.to_le_bytes());
+    out.extend_from_slice(&count.to_le_bytes());
+    out.extend_from_slice(&cd_size.to_le_bytes());
+    out.extend_from_slice(&cd_offset.to_le_bytes());
+    out.extend_from_slice(&0_u16.to_le_bytes());
+    out
+}

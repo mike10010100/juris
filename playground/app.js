@@ -6,6 +6,7 @@ const el = {
   btnRun: document.getElementById("btn-run"),
   btnFormat: document.getElementById("btn-format"),
   btnUpload: document.getElementById("btn-upload"),
+  btnDownloadDocx: document.getElementById("btn-download-docx"),
   fileUpload: document.getElementById("file-upload"),
   btnEval: document.getElementById("btn-eval"),
   btnTests: document.getElementById("btn-tests"),
@@ -586,6 +587,7 @@ function loadPreset(presetId) {
   const preset = PRESETS.find((p) => p.id === presetId) || PRESETS[0];
   activeBaseXml = preset.baseXml || null;
   activeDocxBytes = null;
+  if (el.btnDownloadDocx) el.btnDownloadDocx.hidden = true;
   el.filename.value = preset.filename;
   el.source.value = preset.source;
   el.rule.value = preset.rule;
@@ -649,16 +651,38 @@ el.btnCopyCompile.addEventListener("click", async () => {
   }
 });
 el.btnUpload.addEventListener("click", () => el.fileUpload.click());
+if (el.btnDownloadDocx) {
+  el.btnDownloadDocx.addEventListener("click", () => {
+    if (!wasm || !activeDocxBytes) return;
+    const origName = el.filename.value.trim() || "draft.docx";
+    const annotated = wasm.annotate_docx_bytes_wasm(activeDocxBytes, origName);
+    if (!annotated || annotated.length === 0) return;
+    const blob = new Blob([annotated], {
+      type: "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+    });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    const stem = origName.replace(/\.docx$/i, "");
+    a.href = url;
+    a.download = `${stem}_juris_comments.docx`;
+    document.body.append(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+  });
+}
 el.fileUpload.addEventListener("change", async () => {
   const file = el.fileUpload.files?.[0];
   if (!file || !wasm) return;
   activeBaseXml = null;
   activeDocxBytes = null;
+  if (el.btnDownloadDocx) el.btnDownloadDocx.hidden = true;
   el.filename.value = file.name;
   if (file.name.toLowerCase().endsWith(".docx")) {
     const bytes = new Uint8Array(await file.arrayBuffer());
     activeDocxBytes = bytes;
-    el.source.value = `[Binary Word .docx loaded: ${file.name} (${bytes.length} bytes) — linted locally in WebAssembly]`;
+    if (el.btnDownloadDocx) el.btnDownloadDocx.hidden = false;
+    el.source.value = `[Binary Word .docx loaded: ${file.name} (${bytes.length} bytes) — linted locally in WebAssembly; click "Download Commented .docx" for native Word margin comments]`;
     runCheckAndDerived();
     selectTab(document.getElementById("tab-check"));
   } else {

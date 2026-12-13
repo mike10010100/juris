@@ -17,7 +17,7 @@ Zero-install, 100% client-side interactive browser playground powered by `crates
 - Legal Soundness Audit (`juris audit`), Hohfeldian delegation cascade analysis (`cascade_source`), and clause-bound XML drift sync (`sync_source`)
 - Statutory & case-law precedent graphs (Text / Mermaid / DOT)
 - Zero-`sorry` Lean 4.36 formalization export (`juris export --target lean4`)
-- Live official legislative XML & Word linting: USLM 2.0 Public Laws, **H.R. 9086 vs. 22 U.S.C. live Ramseyer bill simulation**, **OASIS LegalDocML Akoma Ntoso**, eCFR, and client-side **`Open File…`** upload for **`.docx`**, `.xml`, `.law`, and `.law.md`
+- Live official legislative XML & Word linting (`L001`–`L017`): USLM 2.0 Public Laws, **H.R. 9086 vs. 22 U.S.C. live Ramseyer bill simulation**, **OASIS LegalDocML Akoma Ntoso**, eCFR, and client-side **`Open File…`** upload for **`.docx`** (with one-click **`Download Commented .docx`** injecting native Microsoft Word margin comments!), `.xml`, `.law`, and `.law.md`
 
 ## Local Build & Run
 
