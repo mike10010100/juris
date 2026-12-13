@@ -2,7 +2,7 @@
 
 Zero-install, 100% client-side interactive browser playground powered by `crates/juris-wasm`.
 
-**Live deployment:** https://mike10010100.github.io/juris/
+**Live deployment:** https://mike10010100.github.io/juris/ · **Live Congress Radar:** https://mike10010100.github.io/juris/watch/
 
 ## Features
 

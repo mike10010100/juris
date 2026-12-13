@@ -2,6 +2,9 @@ name: Playground (GitHub Pages)
 
 on:
   workflow_dispatch:
+  workflow_run:
+    workflows: ["Congressional & Regulatory CI (juris watch)"]
+    types: [completed]
   push:
     branches: [main]
     paths:
@@ -25,7 +28,8 @@ concurrency:
 
 jobs:
   build-playground:
-    name: Build juris-wasm & Static Playground
+    name: Build juris-wasm, Congress Radar & Static Site
+    if: ${{ github.event_name != 'workflow_run' || github.event.workflow_run.conclusion == 'success' }}
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
@@ -62,13 +66,37 @@ jobs:
       - name: Build WASM Playground Bundle
         run: ./playground/build.sh
 
+      - name: Stage Unified Static Site (Playground + Congress Radar + U.S.C. Shards)
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          rm -rf _site
+          mkdir -p _site _site/watch _site/shards
+          cp -r playground/. _site/
+          rm -f _site/build.sh _site/README.md
+
+          if gh release download usc-radar-latest \
+            -p congress-radar-watch.tar.gz \
+            -p usc-shards-gz.tar.gz \
+            -D /tmp/radar_dl 2>/dev/null; then
+            tar -xzf /tmp/radar_dl/congress-radar-watch.tar.gz -C _site/watch
+            tar -xzf /tmp/radar_dl/usc-shards-gz.tar.gz -C _site/shards
+            echo "Hydrated live Congress Radar (/watch/) and 58-title U.S.C. shards (/shards/)!"
+          else
+            printf '<!doctype html><html lang="en"><head><meta charset="utf-8"><title>Juris Congress Radar</title></head><body style="font-family:system-ui;background:#0f141c;color:#e6edf3;padding:2rem"><h1>Juris Congressional Drafting Radar</h1><p>Trigger <code>Congressional &amp; Regulatory CI (juris watch)</code> in GitHub Actions to populate live data.</p><p><a href="../" style="color:#58a6ff">Return to Browser Playground</a></p></body></html>\n' > _site/watch/index.html
+            echo "usc-radar-latest release not present yet; staged fallback /watch/index.html."
+          fi
+          du -sh _site _site/watch _site/shards
+
       - name: Setup Pages
         uses: actions/configure-pages@v5
 
       - name: Upload Pages Artifact
         uses: actions/upload-pages-artifact@v3
         with:
-          path: playground
+          path: _site
 
   deploy-playground:
     name: Deploy to GitHub Pages

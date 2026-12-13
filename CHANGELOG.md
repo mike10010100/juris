@@ -4,6 +4,16 @@ All notable changes to `juris` are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and `juris` adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html) starting at `1.0.0`.
 
+## [2.3.0] - 2026-12-13
+
+### Added
+- **Live Public Congressional Drafting Radar (`/watch/`, `crates/juris-core/src/lint/watch.rs`, `.github/workflows/congress-ci.yml`, `.github/workflows/pages.yml`)**:
+  - Upgraded `WatchReport::render_html()` into a searchable, keyboard-accessible **Juris Congressional Drafting Radar** with live search, clickable `L001`–`L017` code breakdown pills, Ramseyer Before/After diffs, **Suggested Conforming Fix** panels, RSS 2.0 (`feed.xml`), JSON (`feed.json`), and seamless links to/from the Browser Playground.
+  - Automated daily `congress-ci.yml` builds the complete 58-title OLRC U.S. Code sharded index, lints active 119th Congress GovInfo bills, publishes gzipped shards + Radar output to a zero-git-bloat rolling release (`usc-radar-latest`), and automatically chains into `pages.yml` to deploy `/` (Playground), `/watch/` (Live Radar), and `/shards/` (58-title gzipped U.S.C. shards) atomically on GitHub Pages.
+- **Zero-Install Full 58-Title U.S. Code Shards in the Browser Playground (`crates/juris-wasm`, `playground/`)**:
+  - Added `detect_bill_usc_titles_source`, `detect_docx_usc_titles_bytes`, `lint_bill_against_shards_source`, `lint_docx_bill_against_shards_bytes`, and `annotate_docx_with_findings_bytes_wasm` to `juris-wasm`.
+  - Uploading *any* real Congress Bill `.xml` or Word `.docx` draft in the Browser Playground now automatically detects referenced U.S. Code titles, fetches only the needed 50 KB–2.5 MB gzipped `.jidx.json.gz` title shards + `backrefs.jidx.json.gz` via native `DecompressionStream("gzip")`, renders live Ramseyer Before/After diffs client-side, and injects those U.S.C. findings directly into **Download Commented .docx**.
+
 ## [2.2.0] - 2026-12-13
 
 ### Added
