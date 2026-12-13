@@ -23,12 +23,12 @@ pub use amendment_ir::{
 pub use corpus::{lint_checked_program, lint_corpus, lint_corpus_with_global_index};
 pub use crosswalk::{ActCrosswalk, ActSectionRule};
 pub use index::{
-    CompactProvision, CompactRef, CorpusIndex, GlobalStatusIndex, ShardedIndexManifest,
-    build_usc_index, load_corpus_from_index,
+    CompactProvision, CompactRef, CorpusIndex, CrossTitleBackref, GlobalStatusIndex,
+    ShardedIndexManifest, build_usc_index, load_backrefs_from_index, load_corpus_from_index,
 };
 pub use patch_engine::{
-    lint_bill_against_corpus, lint_bill_against_corpus_with_baseline,
-    lint_bill_against_corpus_with_crosswalk,
+    lint_bill_against_corpus, lint_bill_against_corpus_with_backrefs,
+    lint_bill_against_corpus_with_baseline, lint_bill_against_corpus_with_crosswalk,
 };
 
 use crate::xml_ingest::StatutoryCorpus;

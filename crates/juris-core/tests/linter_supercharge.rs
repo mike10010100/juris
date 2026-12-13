@@ -1,8 +1,9 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use juris_core::{
-    ActCrosswalk, GlobalStatusIndex, LintKind, LintSeverity, XmlSchemaKind, build_usc_index,
-    lint_bill_against_corpus, lint_corpus, lint_corpus_with_global_index, load_corpus_from_index,
+    ActCrosswalk, GlobalStatusIndex, LintKind, LintSeverity, XmlSchemaKind, baseline_finding_keys,
+    build_usc_index, lint_bill_against_corpus, lint_bill_against_corpus_with_backrefs, lint_corpus,
+    lint_corpus_with_global_index, load_backrefs_from_index, load_corpus_from_index,
     parse_docx_bytes, parse_xml_str, referenced_usc_titles,
 };
 use std::collections::BTreeSet;
@@ -345,4 +346,171 @@ fn ingests_and_lints_akoma_ntoso_xml_and_word_docx_drafts() {
         "expected L008 typo in docx: {:?}",
         docx_rep.findings
     );
+}
+
+#[test]
+fn precision_fixes_handle_olrc_ref_artifacts_deep_redesignations_deferred_l005_and_cross_title_backrefs()
+ {
+    // 1. OLRC split italic suffix (`78</ref><i>o</i>`), trailing `note`, D.C. Code, and truncated dash range
+    let t7_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<uscDoc xmlns="http://xml.house.gov/schemas/uslm/1.0"><main><title identifier="/us/usc/t7">
+  <section identifier="/us/usc/t7/s1">
+    <num value="1">§ 1.</num>
+    <content>
+      Broker under <ref href="/us/usc/t15/s78">15 U.S.C. 78</ref><i>o</i>(b);
+      range <ref href="/us/usc/t42/s12112–121">42 U.S.C. 12112–121</ref>14;
+      note <ref href="/us/usc/t10/s2304">10 U.S.C. 2304</ref> note;
+      local <ref href="/us/usc/t47/s1551c/z">section 1551c(z) of title 47</ref>, District of Columbia Code;
+      historical <ref href="/us/usc/t10/s2304">10 U.S.C. 2304</ref>, as it existed before enactment.
+    </content>
+  </section>
+</title></main></uscDoc>"#;
+    let t15_xml = r#"<uscDoc xmlns="http://xml.house.gov/schemas/uslm/1.0"><main><title identifier="/us/usc/t15">
+      <section identifier="/us/usc/t15/s78o"><num value="78o">§ 78o.</num><content>Brokers.</content></section>
+    </title></main></uscDoc>"#;
+    let t42_xml = r#"<uscDoc xmlns="http://xml.house.gov/schemas/uslm/1.0"><main><title identifier="/us/usc/t42">
+      <section identifier="/us/usc/t42/s12112"><num value="12112">§ 12112.</num><content>ADA.</content></section>
+    </title></main></uscDoc>"#;
+    let t10_xml = r#"<uscDoc xmlns="http://xml.house.gov/schemas/uslm/1.0"><main><title identifier="/us/usc/t10">
+      <section identifier="/us/usc/t10/s2304" status="repealed"><num value="2304">§ 2304.</num><heading>Repealed.</heading></section>
+    </title></main></uscDoc>"#;
+    let t47_xml = r#"<uscDoc xmlns="http://xml.house.gov/schemas/uslm/1.0"><main><title identifier="/us/usc/t47">
+      <section identifier="/us/usc/t47/s151"><num value="151">§ 151.</num><content>FCC.</content></section>
+    </title></main></uscDoc>"#;
+
+    let t7 = parse_xml_str(t7_xml, "usc07.xml", &[]).unwrap();
+    let mut gidx = GlobalStatusIndex::default();
+    for (xml, name) in [
+        (t7_xml, "usc07.xml"),
+        (t15_xml, "usc15.xml"),
+        (t42_xml, "usc42.xml"),
+        (t10_xml, "usc10.xml"),
+        (t47_xml, "usc47.xml"),
+    ] {
+        gidx.add_corpus(&parse_xml_str(xml, name, &[]).unwrap());
+    }
+    let rep = lint_corpus_with_global_index(&t7, Some(&gidx));
+    assert!(
+        rep.findings.is_empty(),
+        "expected 0 false positives on OLRC ref artifacts, got: {:?}",
+        rep.findings
+    );
+
+    // 2. Combined `"by striking subsection (e) and redesignating subsections (f) and (g) as subsections (e) and (f)"`
+    //    + deferred L005 (adding (9) before (8) in same bill) + recursive grandchild rekey before child strike
+    let base_xml = r#"<uscDoc xmlns="http://xml.house.gov/schemas/uslm/1.0"><main><title identifier="/us/usc/t10">
+      <section identifier="/us/usc/t10/s4701"><num value="4701">§ 4701.</num>
+        <subsection identifier="/us/usc/t10/s4701/e"><num value="e">(e)</num><content>Old e.</content></subsection>
+        <subsection identifier="/us/usc/t10/s4701/f"><num value="f">(f)</num><content>Old f.</content></subsection>
+        <subsection identifier="/us/usc/t10/s4701/g"><num value="g">(g)</num>
+          <paragraph identifier="/us/usc/t10/s4701/g/1"><num value="1">(1)</num><content>P1.</content></paragraph>
+          <paragraph identifier="/us/usc/t10/s4701/g/2"><num value="2">(2)</num><content>P2.</content></paragraph>
+        </subsection>
+      </section>
+      <section identifier="/us/usc/t10/s902"><num value="902">§ 902.</num>
+        <subsection identifier="/us/usc/t10/s902/a"><num value="a">(a)</num>
+          <paragraph identifier="/us/usc/t10/s902/a/5"><num value="5">(5)</num>
+            <subparagraph identifier="/us/usc/t10/s902/a/5/A"><num value="A">(A)</num>
+              <clause identifier="/us/usc/t10/s902/a/5/A/i"><num value="i">(i)</num>
+                <content>See <ref href="/us/usc/t10/s3512/a/3">section 3512(a)(3) of this title</ref>.</content>
+              </clause>
+            </subparagraph>
+          </paragraph>
+        </subsection>
+      </section>
+      <section identifier="/us/usc/t10/s3512"><num value="3512">§ 3512.</num>
+        <subsection identifier="/us/usc/t10/s3512/a"><num value="a">(a)</num>
+          <paragraph identifier="/us/usc/t10/s3512/a/2"><num value="2">(2)</num><content>Old 2.</content></paragraph>
+          <paragraph identifier="/us/usc/t10/s3512/a/3"><num value="3">(3)</num><content>Old 3.</content></paragraph>
+        </subsection>
+      </section>
+    </title></main></uscDoc>"#;
+    let bill_xml = r#"<bill><form><legis-num>S. 9999</legis-num></form><legis-body>
+      <section><enum>1.</enum><text>Section 4701 of title 10, United States Code, is amended—</text>
+        <paragraph><enum>(1)</enum><text>by striking subsection (e) and redesignating subsections (f) and (g) as subsections (e) and (f), respectively;</text></paragraph>
+        <paragraph><enum>(2)</enum><text>in subsection (f), as so redesignated, by adding at the end the following:
+          <quoted-block><paragraph><enum>(4)</enum><text>P4.</text></paragraph></quoted-block></text></paragraph>
+        <paragraph><enum>(3)</enum><text>in subsection (f), as so redesignated, by inserting after paragraph (2) the following:
+          <quoted-block><paragraph><enum>(3)</enum><text>P3.</text></paragraph></quoted-block></text></paragraph>
+      </section>
+      <section><enum>2.</enum><text>Section 902(a) of title 10, United States Code, is amended—</text>
+        <paragraph><enum>(1)</enum><text>by redesignating paragraph (5) as paragraph (7);</text></paragraph>
+        <paragraph><enum>(2)</enum><text>in paragraph (7), as so redesignated, by striking subparagraph (A);</text></paragraph>
+      </section>
+      <section><enum>3.</enum><text>Section 3512(a) of title 10, United States Code, is amended—</text>
+        <paragraph><enum>(1)</enum><text>by striking paragraph (2);</text></paragraph>
+        <paragraph><enum>(2)</enum><text>by redesignating paragraph (3) as paragraph (2); and</text></paragraph>
+        <paragraph><enum>(3)</enum><text>by inserting after paragraph (2) the following:
+          <quoted-block><paragraph><enum>(3)</enum><text>New status report.</text></paragraph></quoted-block></text></paragraph>
+      </section>
+    </legis-body></bill>"#;
+    let base = parse_xml_str(base_xml, "usc10.xml", &[]).unwrap();
+    let bill = parse_xml_str(bill_xml, "s9999.xml", &[]).unwrap();
+    let bill_rep = lint_bill_against_corpus(&base, &bill);
+    assert!(
+        bill_rep.findings.is_empty(),
+        "expected 0 findings after combined strike+redesignate, deferred L005, and deep recursive rekey, got: {:?}",
+        bill_rep.findings
+    );
+
+    // 3. Cross-title reverse backrefs (`backrefs.jidx.json`) catch L010 in an UNTOUCHED foreign title!
+    let t5_xml = r#"<uscDoc xmlns="http://xml.house.gov/schemas/uslm/1.0"><main><title identifier="/us/usc/t5">
+      <section identifier="/us/usc/t5/s401"><num value="401">§ 401.</num>
+        <paragraph identifier="/us/usc/t5/s401/1"><num value="1">(1)</num><heading>Establishment.—</heading><content>Executive agencies.</content></paragraph>
+      </section>
+    </title></main></uscDoc>"#;
+    let t39_xml = r#"<uscDoc xmlns="http://xml.house.gov/schemas/uslm/1.0"><main><title identifier="/us/usc/t39">
+      <section identifier="/us/usc/t39/s1003"><num value="1003">§ 1003.</num>
+        <subsection identifier="/us/usc/t39/s1003/b"><num value="b">(b)</num>
+          <content>Inspector General of establishments named in <ref href="/us/usc/t5/s401/1">section 401(1) of title 5</ref>.</content>
+        </subsection>
+      </section>
+    </title></main></uscDoc>"#;
+    let hr4465_mini = r#"<bill><form><legis-num>H.R. 4465</legis-num></form><legis-body>
+      <section><enum>3.</enum><text>Section 401 of title 5, United States Code, is amended—</text>
+        <paragraph><enum>(1)</enum><text>by redesignating paragraph (1) as paragraph (2); and</text></paragraph>
+        <paragraph><enum>(2)</enum><text>by inserting before paragraph (2), as redesignated, the following:
+          <quoted-block><paragraph><enum>(1)</enum><header>Appropriate congressional committees</header><text>Senate HSGAC and House Oversight.</text></paragraph></quoted-block>
+        </text></paragraph>
+      </section>
+    </legis-body></bill>"#;
+    let tmp = make_temp_dir("backrefs_idx");
+    let usc_dir = tmp.join("usc");
+    let idx_dir = tmp.join("idx");
+    std::fs::create_dir_all(&usc_dir).unwrap();
+    std::fs::write(usc_dir.join("usc05.xml"), t5_xml).unwrap();
+    std::fs::write(usc_dir.join("usc39.xml"), t39_xml).unwrap();
+    let manifest = build_usc_index(&usc_dir, &idx_dir, true).unwrap();
+    assert_eq!(
+        manifest.backrefs_file.as_deref(),
+        Some("backrefs.jidx.json")
+    );
+
+    let only_t5: BTreeSet<String> = ["5".to_string()].into_iter().collect();
+    let (_loaded, t5_only) = load_corpus_from_index(&idx_dir, Some(&only_t5)).unwrap();
+    let backrefs = load_backrefs_from_index(&idx_dir).unwrap();
+    let bill_4465 = parse_xml_str(hr4465_mini, "hr4465.xml", &[]).unwrap();
+    let cw = ActCrosswalk::builtin_federal();
+    let base_keys = baseline_finding_keys(&lint_corpus(&t5_only));
+    let rep_backrefs = lint_bill_against_corpus_with_backrefs(
+        &t5_only,
+        &bill_4465,
+        &base_keys,
+        &cw,
+        Some(&backrefs),
+    );
+    assert!(
+        rep_backrefs.findings.iter().any(|f| {
+            f.kind == LintKind::SilentCrossReferenceRedirect
+                && f.site == "/us/usc/t39/s1003/b"
+                && f.target.as_deref() == Some("/us/usc/t5/s401/1")
+                && f.ramseyer.as_ref().is_some_and(|r| {
+                    r.before.contains("Establishment")
+                        && r.after.contains("Appropriate congressional committees")
+                })
+        }),
+        "expected cross-title backref L010 on untouched Title 39 § 1003(b), got: {:?}",
+        rep_backrefs.findings
+    );
+    let _ = std::fs::remove_dir_all(&tmp);
 }
