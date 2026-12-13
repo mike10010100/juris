@@ -1,11 +1,26 @@
-# `juris` — A Formally Verified Legal Programming Language
+# `juris` — Legislative Drafting Linter & Formally Verified Statutory Compiler
 
-`juris` is a standalone, Rust-implemented legal programming language designed as a unified home for statutory math, contracts, permitting, judicial boundaries, and AI-agent compliance—bringing together the pillars that prior computational-law tools split into silos:
+`juris` is a standalone, pure-Rust (`#![forbid(unsafe_code)]`) toolchain built around two concrete legal-engineering jobs:
 
-> **Try it in your browser (zero install):** [Juris WebAssembly Playground](https://mike10010100.github.io/juris/) — live type/authority/precedent checking, Kleene 3-valued evaluation, deontic simulation, federal XML linting, and Lean 4.36 export running 100% client-side.
+1. **Zero-Setup Legislative & Regulatory Drafting Linter (`juris lint` / `juris index`):** Stream official OLRC U.S. Code XML (all 58 titles, 698 MB in ~12 s), Congress.gov Bill DTD XML, eCFR XML, Akoma Ntoso (EU/UK/state XML), and Microsoft Word `.docx` drafts—catching broken citations, cross-title repealed references, designation collisions, and silent cross-reference redirections (`L010`) with **Ramseyer Before/After redline diffs** in **< 0.5 s** via compact sharded indexes (`juris index`).
+2. **Formally Verified Quantitative Statutory Compiler (`juris verify` / `juris hunt` / `juris report` / `juris compile`):** Express arithmetic-heavy rules (tax brackets, benefit cliffs, wage/hour formulas, zoning envelopes, fee schedules) in Literate Legal Markdown (`.law.md`), audit them with Z3 SMT + zero-`sorry` Lean 4.36 proofs, generate **plain-English lawyer review packets (`juris report`)**, and compile them into **zero-dependency exact-decimal Python, TypeScript, and Rust (`juris compile`)**.
+
+> **Try it in your browser (zero install):** [Juris WebAssembly Playground](https://mike10010100.github.io/juris/) — live H.R. 9086 vs. 22 U.S.C. Ramseyer redlines, Akoma Ntoso XML & drag-and-drop Word `.docx` linting, plain-English Lawyer Briefs, exact-decimal Python/TypeScript/Rust compilation, Kleene 3-valued evaluation, and Lean 4.36 export running 100% client-side.
+
+### Scope & Honest Boundaries
+
+- **Where `juris` is strongest:** Structural linting of legislative/regulatory XML & `.docx` drafts (zero hand-encoding required); quantitative rules with exact currency/unit arithmetic, thresholds, cliffs, and safe harbors; isolating subjective legal standards behind explicit typed `discretionary` boundaries; producing human-auditable decision tables and exact-decimal production code.
+- **What `juris` does *not* claim to do:**
+  - `holding` tracks *already-encoded* precedential rules, court hierarchy (`E0701`–`E0705`), citation hygiene (`L012` zombie precedents), and Z3 circuit-split witnesses over shared signatures—it does **not** parse judicial opinions or perform open-ended analogical common-law reasoning.
+  - `deontic` verifies *mechanical* obligation, deadline, and remedy state machines (e.g., SLA clocks, lease/escrow payment schedules, non-derogable statutory floors)—not open-ended equitable contract interpretation (good faith, impracticability, material breach).
+  - Formal proofs verify the *encoded* model, not its legal fidelity to English prose; `juris report` generates plain-English decision tables so attorneys can audit every branch directly.
+
+## Core Capabilities
 
 - **Dual-Mode Syntax:** Clean Rust-inspired `.law` files plus first-class **Literate Markdown** (`.law.md`) that binds verbatim statutory/contract headings directly to citations and proof traces.
-- **Defeasible Rules & Authority Supremacy:** Explicit `overrides` / `amends` / `repeals` plus a formal `authority` hierarchy (`Constitution > Statute(Federal) > Statute(State) > Regulation > Local > Contract`) with `non_derogable` floors.
+- **Defeasible Rules & Supremacy Clause Hierarchy:** Explicit `overrides` / `amends` / `repeals` plus a formal `authority` hierarchy (`Constitution > Statute(Federal) > Regulation(Federal) > Statute(State) > Regulation(State) > Local > Contract`) with `non_derogable` floors.
+- **Exact-Decimal Production Codegen (`juris compile`):** Compiles checked `.law` / `.law.md` rules into zero-dependency, exact-decimal **Python** (`decimal.Decimal`), **TypeScript** (6-decimal `bigint`), and **Rust** (`#![forbid(unsafe_code)]`, `JurisDec(i128)`) with bit-for-bit micro-dollar runtime parity against `juris-eval`.
+- **Plain-English Lawyer Review Packets (`juris report`):** Renders checked statutes into attorney-auditable Markdown or standalone printable HTML briefs with branch-by-branch decision tables, statutory citations, safe harbors, discretionary escalation points, and optional Z3 verification results (`--with-z3`).
 - **Rust-`unsafe`-Style `discretionary` Boundaries:** Effect-tracked blocks (`! Discretionary<Adjudicator>`) with bounded return types, deterministic `safe_harbor` fast paths, structured `NeedsAdjudication` runtime escalation, `cargo-geiger`-style `juris audit` reporting, and worst-case symbolic verification in SMT.
 - **Kleene 3-Valued Partial Info & Abduction:** Native `Unknown` propagation with lazy relevance pruning, minimal missing-fact reporting, and SMT-backed `juris abduce` ("what-if") solving.
 - **Lattice-Indexed Evidentiary Types:** Statically checked burdens of proof (`Preponderance < ClearAndConvincing < BeyondReasonableDoubt < Stipulated`) and rebuttable presumptions (`presumed(...)`).
@@ -16,11 +31,11 @@
 - **Z3 Legislative Bill & Precedent Impact Analysis (`juris diff`):** Compare current law against proposed bills (or diff two bitemporal snapshots on one codebase) to get transparency/discretion deltas, formal `verify` regression checks (`--fail-on-regression`), Z3 equivalence proofs, concrete winner/loser witnesses, path-sensitive discretionary exposure shifts, and judicial `PrecedentDelta` tracking (newly overruled/abrogated holdings, new/resolved zombie citations, and Z3-verified new/resolved appellate circuit splits).
 - **Z3 Worst-Case Statutory Optimization (`juris optimize`):** Declarative `optimize "..." { maximize|minimize forall ... [where ...] { ... } }` blocks and ad-hoc single-rule optimization (`--rule`, `--objective`, `--bound`) backed by Z3 `Optimize` + certified `nlsat` bisection—finding exact global worst benefit cliffs, peak smooth-zone EMTRs, maximum marriage penalties/bonuses, and liquidation wipeout thresholds.
 - **Symbolic Collections & Automatic Bilinear Monotonicity:** Bounded symbolic `List<T>` (`sum`, `filter`, `len`, `any`, `all`, `fold`, indexing, membership) in Z3 with transparent bounded-length reporting, unbounded `List` induction proofs in Lean 4.36+, and sound automatic bilinear product-monotonicity tactics (`a₁ ≥ a₂ ≥ 0 ∧ b₁ ≥ b₂ ≥ 0 ⇒ a₁·b₁ ≥ a₂·b₂`) in both `juris-smt` and `juris-lean`.
-- **Official Legislative XML Ingestion & Structural Bill Linting (`juris ingest`, `juris lint`):** Streaming `quick-xml` parser for official OLRC USLM U.S. Code XML, Congress.gov Bill DTD XML, and eCFR XML scaffolding verbatim Literate Markdown (`.law.md`); structural cross-reference/designation/amendment-patch linter catching dangling references (`L001`), repealed/reserved citations (`L002`), duplicate/skipped designations (`L004`/`L005`), wrong level words (`L006`), orphaned `"matter following"` edits (`L007`), drafting typos (`L008`), non-`fixpoint` circular definitions (`L009`), silent cross-reference redirections after redesignation (`L010`), and phase-down/effective-date overlaps (`L011`), with zero-`sorry` Lean 4.36 structural certificate export (`--verify-lean`).
+- **Official Legislative XML, Akoma Ntoso & `.docx` Structural Linting (`juris ingest`, `juris lint`, `juris index`):** Streaming `quick-xml` parser for official OLRC USLM U.S. Code XML, Congress.gov Bill DTD XML, eCFR XML, OASIS LegalDocML **Akoma Ntoso** (`<akomaNtoso>`), and pure-safe Rust **Microsoft Word `.docx`** archives; built-in **popular-Act → U.S. Code crosswalk** (`--crosswalk`), **two-pass cross-title validation (`--cross-title`)**, **Ramseyer Before/After context diffs** on `L010`/`L004` findings, **compact sharded structural indexes (`juris index` + `juris lint --index`)** for sub-second bill linting (`0.43 s` on H.R. 9086 vs. Title 22), HTTPS-only **`--congress` / `--bill-url`** fetching, surgical `L001` Error/Warning confidence triage, and zero-`sorry` Lean 4.36 structural certificate export (`--verify-lean`).
 - **Plain-Language Challengeable Explanations (`juris explain`):** Combines `juris-eval` proof traces (controlling citations, safe harbors, discretionary escalation) with single-factor & multi-factor Z3 counterfactual abduction to show the minimal factual/evidentiary delta that flips an adverse legal determination.
 - **Automated Statutory Loophole & Dead-Law Hunter (`juris hunt`):** Zero-config Z3 SAT & `MaxSMT` sweep over any statute or package without requiring hand-written `verify` or `optimize` blocks—proving dead branches (`H001`), vacuous guards (`H002`), shadowed safe harbors (`H003`), unreachable discretionary blocks (`H004`), benefit cliffs (`H005`), >100% marginal tax spikes (`H006`), and entity/income-splitting arbitrage (`H007`) via exact 4-point Cauchy non-additivity.
 - **Case-Law Precedent, Court Hierarchy & Circuit-Split Verification (`holding`):** First-class `holding` declarations with `SupremeCourt > Appellate(Circuit) > Trial(District)` stare decisis (`E0701`–`E0704`), `overrules`, `follows`, `distinguishes`, and statutory `abrogated_by`; transitive zombie-precedent auditing (`L012` / `verify { no_zombie_precedent }`); Z3 symbolic appellate circuit-split witness synthesis (`verify { no_circuit_split }`); bitemporal forum-aware `juris eval --court`; precedent edges in `juris graph`; and zero-`sorry` Lean 4.36 precedent proofs.
-- **Zero-`sorry` Lean 4 Export, Canonical Formatter, LSP, VS Code, WebAssembly Playground & MCP:** Built-in SMT-LIB2 verifier (`z3`/`cvc5` or `uv` `z3-solver`), zero-`sorry` Lean 4.36+ proof synthesizer & kernel verifier (`juris export --target lean4 --verify`), comment- & Markdown-preserving canonical formatter (`juris fmt`), recovering parser with multi-span cross-file diagnostics, pure-Rust stdio Language Server (`juris lsp`) + VS Code extension ([editors/vscode/](editors/vscode/README.md)), zero-install [WebAssembly Browser Playground](https://mike10010100.github.io/juris/) ([playground/](playground/README.md) + `crates/juris-wasm`), and a 14-tool stdio MCP server (`juris mcp`).
+- **Zero-`sorry` Lean 4 Export, Canonical Formatter, LSP, VS Code, WebAssembly Playground & MCP:** Built-in SMT-LIB2 verifier (`z3`/`cvc5` or `uv` `z3-solver`), zero-`sorry` Lean 4.36+ proof synthesizer & kernel verifier (`juris export --target lean4 --verify`), comment- & Markdown-preserving canonical formatter (`juris fmt`), recovering parser with multi-span cross-file diagnostics, pure-Rust stdio Language Server (`juris lsp`) + VS Code extension ([editors/vscode/](editors/vscode/README.md)), zero-install [WebAssembly Browser Playground](https://mike10010100.github.io/juris/) ([playground/](playground/README.md) + `crates/juris-wasm`), and a 16-tool stdio MCP server (`juris mcp`).
 
 ## Quick Start
 
@@ -139,10 +154,25 @@ cargo build --release
 ./target/release/juris export examples/06_symbolic_deontic_and_lean/escrow_and_rounding.law.md --target lean4 --verify
 ./target/release/juris export examples/08_us_tax_benefit_cliff_stack --target lean4 --verify
 
+# Compile verified statutes into zero-dependency exact-decimal Python, TypeScript, or Rust
+./target/release/juris compile examples/08_us_tax_benefit_cliff_stack --target python --output tax_engine.py
+./target/release/juris compile examples/08_us_tax_benefit_cliff_stack --target typescript --output tax_engine.ts
+./target/release/juris compile examples/08_us_tax_benefit_cliff_stack --target rust --output tax_engine.rs
+
+# Generate a plain-English attorney review packet & decision tables (Markdown or printable HTML)
+./target/release/juris report examples/08_us_tax_benefit_cliff_stack --format html --output review_brief.html
+
+# Build a compact sharded structural index of the full 58-title U.S. Code (~18 s once), then lint bills in < 0.5 s!
+# ./target/release/juris index --usc-dir ./usc_all --output ./usc_index --sharded
+# ./target/release/juris lint --index ./usc_index --bill BILLS-119hr9086eh.xml
+# ./target/release/juris lint --index ./usc_index --congress 119/hr/9086/eh
+# ./target/release/juris lint --usc-dir ./usc_all --cross-title --report-md usc_crosstitle_audit.md
+# ./target/release/juris lint draft_bill.docx   # Word .docx or Akoma Ntoso XML directly
+
 # Format `.law` / `.law.md` files canonically (preserving comments & Markdown prose)
 ./target/release/juris fmt examples/01_us_tax_code/irc_tax_showcase.law.md --stdout
 
-# Start the Language Server Protocol (LSP) server or AI-native MCP server over stdio
+# Start the Language Server Protocol (LSP) server or AI-native 16-tool MCP server over stdio
 ./target/release/juris lsp
 ./target/release/juris mcp
 ```
@@ -150,7 +180,7 @@ cargo build --release
 ## Specification, Stability & Licensing
 
 - **Language & Soundness Specification**: [docs/SPEC.md](docs/SPEC.md) — full EBNF grammar, static/dynamic semantics, diagnostic/lint/hunt code catalog (`E0101`–`E0705`, `L001`–`L012`, `H001`–`H007`), three-backend soundness & boundedness matrix (`juris-eval` vs. Z3 vs. Lean 4.36), and `1.x` compatibility guarantees.
-- **Real-World Federal XML Audit**: [docs/REAL_CORPORA_AUDIT.md](docs/REAL_CORPORA_AUDIT.md) — benchmarks and verified real-world defects uncovered across 32 unmodified GovInfo USLM 2.0 Public Laws, eCFR Titles 16 & 29, and 119th Congress House bills.
+- **Real-World Federal XML Audit**: [docs/REAL_CORPORA_AUDIT.md](docs/REAL_CORPORA_AUDIT.md) — benchmarks and verbatim-verified defects across the complete 58-title OLRC U.S. Code (including cross-title sweeps & sharded `< 0.5 s` bill linting), 200 active 119th Congress bills (including H.R. 4465, H.R. 9086, H.R. 7726, H.R. 2406), USLM 2.0 Public Laws, and eCFR Titles 16 & 29.
 - **Editor & Browser Tooling**: [VS Code Extension](editors/vscode/README.md) (`.law` & `.law.md` TextMate + `juris lsp`) and [Live WebAssembly Browser Playground](https://mike10010100.github.io/juris/) ([build docs](playground/README.md), `crates/juris-wasm`).
 - **Changelog**: [CHANGELOG.md](CHANGELOG.md)
 - **Engineering Standards & Verification**: `juris` follows the production Rust stability standards documented in [AGENTS.md](AGENTS.md) (`#![forbid(unsafe_code)]`, zero production `.unwrap()`/`.expect()`/`panic!`, `clippy::pedantic` + `clippy::nursery`, `missing_docs`, `proptest`, `cargo-nextest`, `cargo-deny`, `cargo-audit`, `cargo-llvm-cov`, and parallel `cargo-mutants` across `date.rs`, `decimal.rs`, `bitemporal.rs`, and `precedent.rs`), plus three-way differential verification (`juris-eval` == Z3 == Lean 4.36 kernel), CLI/MCP/LSP contract tests, and CI Lean 4.36 kernel verification across all 12 showcases.

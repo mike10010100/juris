@@ -409,6 +409,26 @@ button:hover {
   margin: 0.25rem 0 0;
 }
 
+.ramseyer-diff {
+  margin-top: 0.5rem;
+  padding: 0.45rem 0.6rem;
+  border-radius: 4px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  font-family: var(--mono);
+  font-size: 0.76rem;
+  display: grid;
+  gap: 0.25rem;
+}
+
+.ramseyer-before {
+  color: var(--err);
+}
+
+.ramseyer-after {
+  color: var(--ok);
+}
+
 pre[role="region"] {
   margin: 0;
   padding: 0.85rem 1rem;

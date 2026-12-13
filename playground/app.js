@@ -5,9 +5,12 @@ const el = {
   presetSelect: document.getElementById("preset-select"),
   btnRun: document.getElementById("btn-run"),
   btnFormat: document.getElementById("btn-format"),
+  btnUpload: document.getElementById("btn-upload"),
+  fileUpload: document.getElementById("file-upload"),
   btnEval: document.getElementById("btn-eval"),
   btnTests: document.getElementById("btn-tests"),
   btnSimulate: document.getElementById("btn-simulate"),
+  btnCopyCompile: document.getElementById("btn-copy-compile"),
   filename: document.getElementById("filename-input"),
   modeBadge: document.getElementById("mode-badge"),
   source: document.getElementById("source-editor"),
@@ -19,6 +22,9 @@ const el = {
   diagSummary: document.getElementById("diag-summary"),
   checkCards: document.getElementById("check-cards"),
   outCheck: document.getElementById("out-check"),
+  outReport: document.getElementById("out-report"),
+  outCompile: document.getElementById("out-compile"),
+  compileTarget: document.getElementById("compile-target"),
   outEval: document.getElementById("out-eval"),
   evalBadge: document.getElementById("eval-badge"),
   outTests: document.getElementById("out-tests"),
@@ -35,6 +41,8 @@ const el = {
 
 let wasm = null;
 let debounceTimer = null;
+let activeBaseXml = null;
+let activeDocxBytes = null;
 
 function selectTab(targetTab, moveFocus = false) {
   for (const tab of el.tabs) {
@@ -92,9 +100,19 @@ function isXmlFile(name) {
   return name.trim().toLowerCase().endsWith(".xml");
 }
 
+function isDocxFile(name) {
+  return name.trim().toLowerCase().endsWith(".docx");
+}
+
+function isCorpusFile(name) {
+  return isXmlFile(name) || isDocxFile(name);
+}
+
 function updateModeBadge() {
   const name = el.filename.value.trim();
-  if (isXmlFile(name)) {
+  if (isDocxFile(name)) {
+    el.modeBadge.textContent = "DOCX";
+  } else if (isXmlFile(name)) {
     el.modeBadge.textContent = "XML";
   } else if (name.endsWith(".law.md")) {
     el.modeBadge.textContent = ".law.md";
@@ -119,11 +137,13 @@ function resetExecutionOutputs() {
 function applyXmlModePlaceholders() {
   resetBadge(el.evalBadge);
   resetBadge(el.testsBadge);
-  el.outAudit.textContent = "XML corpus mode — see Check & Lint and Lean 4.36 certificate tabs.";
-  el.outGraph.textContent = "XML corpus mode — switch to a .law or .law.md file for statute graphs.";
-  el.outEval.textContent = "XML corpus mode — switch to a .law or .law.md file to evaluate rules.";
-  el.outTests.textContent = "XML corpus mode — no in-file Juris tests.";
-  el.outSimulate.textContent = "XML corpus mode — switch to a .law file with deontic clauses.";
+  el.outReport.textContent = "XML/DOCX corpus mode — see Check & Lint (including Ramseyer Before/After diffs) and Lean 4.36 certificate tabs.";
+  el.outCompile.textContent = "XML/DOCX corpus mode — switch to a .law or .law.md file to compile production Python, TypeScript, or Rust.";
+  el.outAudit.textContent = "XML/DOCX corpus mode — see Check & Lint and Lean 4.36 certificate tabs.";
+  el.outGraph.textContent = "XML/DOCX corpus mode — switch to a .law or .law.md file for statute graphs.";
+  el.outEval.textContent = "XML/DOCX corpus mode — switch to a .law or .law.md file to evaluate rules.";
+  el.outTests.textContent = "XML/DOCX corpus mode — no in-file Juris tests.";
+  el.outSimulate.textContent = "XML/DOCX corpus mode — switch to a .law file with deontic clauses.";
 }
 
 function renderCards(cards) {
@@ -137,8 +157,51 @@ function renderCards(cards) {
     const body = document.createElement("p");
     body.textContent = card.body;
     box.append(title, body);
+    if (card.ramseyer) {
+      const diff = document.createElement("div");
+      diff.className = "ramseyer-diff";
+      const hdr = document.createElement("div");
+      hdr.textContent = `Ramseyer (${card.ramseyer.provision}):`;
+      const before = document.createElement("div");
+      before.className = "ramseyer-before";
+      before.textContent = `- BEFORE: ${card.ramseyer.before}`;
+      const after = document.createElement("div");
+      after.className = "ramseyer-after";
+      after.textContent = `+ AFTER:  ${card.ramseyer.after}`;
+      diff.append(hdr, before, after);
+      box.append(diff);
+    }
     el.checkCards.append(box);
   }
+}
+
+function renderXmlLintResult(res) {
+  if (!res.ok) {
+    el.diagSummary.textContent = "Document Error";
+    el.diagSummary.dataset.state = "error";
+    renderCards([{ kind: "error", title: "Parse Error", body: res.error || "Unknown error" }]);
+    el.outCheck.textContent = res.error || "";
+    el.outLean.textContent = "";
+    return;
+  }
+  const findings = res.report?.findings || [];
+  el.diagSummary.textContent =
+    findings.length === 0
+      ? `${res.schema} — 0 findings`
+      : `${res.schema} — ${findings.length} finding(s)`;
+  el.diagSummary.dataset.state = findings.length === 0 ? "ok" : "warn";
+  renderCards(
+    findings.length === 0
+      ? [{ kind: "ok", title: `${res.schema} Clean`, body: "0 structural or drafting defects found." }]
+      : findings.map((f) => ({
+          kind: f.severity === "Error" ? "error" : "warn",
+          title: `[${f.code} | ${f.severity}] @ ${f.site}`,
+          body: `${f.message}${f.suggestion ? ` — Fix: ${f.suggestion}` : ""}`,
+          ramseyer: f.ramseyer || null,
+        }))
+  );
+  el.outCheck.textContent = res.text || "";
+  el.outLean.textContent = res.lean4_certificate || "";
 }
 
 function runCheckAndDerived() {
@@ -147,34 +210,26 @@ function runCheckAndDerived() {
   const fname = el.filename.value.trim() || "playground.law";
   updateModeBadge();
 
-  if (isXmlFile(fname)) {
+  if (isDocxFile(fname)) {
     applyXmlModePlaceholders();
-    const res = JSON.parse(wasm.lint_xml_source(src, fname));
-    if (!res.ok) {
-      el.diagSummary.textContent = "XML Error";
-      el.diagSummary.dataset.state = "error";
-      renderCards([{ kind: "error", title: "XML Parse Error", body: res.error || "Unknown error" }]);
-      el.outCheck.textContent = res.error || "";
-      el.outLean.textContent = "";
+    if (!activeDocxBytes) {
+      renderXmlLintResult({
+        ok: false,
+        error: "Use \"Open File…\" to load a .docx archive for browser-side structural linting.",
+      });
       return;
     }
-    const findings = res.report?.findings || [];
-    el.diagSummary.textContent =
-      findings.length === 0
-        ? `${res.schema} — 0 findings`
-        : `${res.schema} — ${findings.length} finding(s)`;
-    el.diagSummary.dataset.state = findings.length === 0 ? "ok" : "warn";
-    renderCards(
-      findings.length === 0
-        ? [{ kind: "ok", title: `${res.schema} Clean`, body: "0 structural or drafting defects found." }]
-        : findings.map((f) => ({
-            kind: "warn",
-            title: `[${f.code}] @ ${f.site}`,
-            body: `${f.message}${f.suggestion ? ` — Fix: ${f.suggestion}` : ""}`,
-          }))
-    );
-    el.outCheck.textContent = res.text || "";
-    el.outLean.textContent = res.lean4_certificate || "";
+    const res = JSON.parse(wasm.lint_docx_bytes(activeDocxBytes, fname));
+    renderXmlLintResult(res);
+    return;
+  }
+
+  if (isXmlFile(fname)) {
+    applyXmlModePlaceholders();
+    const res = activeBaseXml
+      ? JSON.parse(wasm.lint_bill_against_xml_source(activeBaseXml, src, fname))
+      : JSON.parse(wasm.lint_xml_source(src, fname));
+    renderXmlLintResult(res);
     return;
   }
 
@@ -191,6 +246,8 @@ function runCheckAndDerived() {
       }))
     );
     el.outCheck.textContent = JSON.stringify(chk.diagnostics, null, 2);
+    el.outReport.textContent = "Fix check errors to generate a plain-English lawyer review packet.";
+    el.outCompile.textContent = "Fix check errors to compile production code.";
     el.outAudit.textContent = "Fix check errors to generate a soundness audit.";
     el.outGraph.textContent = "Fix check errors to generate a statute graph.";
     el.outLean.textContent = "Fix check errors to export Lean 4.36.";
@@ -220,6 +277,12 @@ function runCheckAndDerived() {
   renderCards(cards);
   el.outCheck.textContent = JSON.stringify({ summary, lint_findings: lintFindings }, null, 2);
 
+  const rep = JSON.parse(wasm.report_source(src, fname));
+  el.outReport.textContent = rep.ok ? rep.report?.markdown || "" : rep.error || "";
+
+  const compiled = JSON.parse(wasm.compile_source(src, fname, el.compileTarget.value));
+  el.outCompile.textContent = compiled.ok ? compiled.artifact?.source || "" : compiled.error || "";
+
   const audit = JSON.parse(wasm.audit_source(src, fname));
   el.outAudit.textContent = audit.ok ? audit.text : audit.error || "";
 
@@ -231,7 +294,7 @@ function runCheckAndDerived() {
 }
 
 function runEval() {
-  if (!wasm || isXmlFile(el.filename.value)) return;
+  if (!wasm || isCorpusFile(el.filename.value)) return;
   const res = JSON.parse(
     wasm.eval_source(
       el.source.value,
@@ -254,7 +317,7 @@ function runEval() {
 }
 
 function runTests() {
-  if (!wasm || isXmlFile(el.filename.value)) return;
+  if (!wasm || isCorpusFile(el.filename.value)) return;
   const res = JSON.parse(wasm.run_tests_source(el.source.value, el.filename.value.trim() || "playground.law"));
   if (res.error) {
     el.testsBadge.textContent = "Error";
@@ -274,7 +337,7 @@ function runTests() {
 }
 
 function runSimulate() {
-  if (!wasm || isXmlFile(el.filename.value)) return;
+  if (!wasm || isCorpusFile(el.filename.value)) return;
   const res = JSON.parse(
     wasm.simulate_deontic_source(
       el.source.value,
@@ -291,7 +354,7 @@ function runSimulate() {
 function runAll() {
   resetExecutionOutputs();
   runCheckAndDerived();
-  if (!isXmlFile(el.filename.value)) {
+  if (!isCorpusFile(el.filename.value)) {
     runTests();
     if (el.events.value.trim() && el.events.value.trim() !== "[]") {
       runSimulate();
@@ -303,6 +366,8 @@ function runAll() {
 
 function loadPreset(presetId) {
   const preset = PRESETS.find((p) => p.id === presetId) || PRESETS[0];
+  activeBaseXml = preset.baseXml || null;
+  activeDocxBytes = null;
   el.filename.value = preset.filename;
   el.source.value = preset.source;
   el.rule.value = preset.rule;
@@ -337,8 +402,39 @@ el.btnSimulate.addEventListener("click", () => {
   selectTab(document.getElementById("tab-simulate"));
 });
 el.graphFormat.addEventListener("change", runCheckAndDerived);
+el.compileTarget.addEventListener("change", runCheckAndDerived);
+el.btnCopyCompile.addEventListener("click", async () => {
+  try {
+    await navigator.clipboard.writeText(el.outCompile.textContent || "");
+    el.btnCopyCompile.textContent = "Copied!";
+    setTimeout(() => {
+      el.btnCopyCompile.textContent = "Copy Code";
+    }, 1200);
+  } catch {
+    el.btnCopyCompile.textContent = "Copy Failed";
+  }
+});
+el.btnUpload.addEventListener("click", () => el.fileUpload.click());
+el.fileUpload.addEventListener("change", async () => {
+  const file = el.fileUpload.files?.[0];
+  if (!file || !wasm) return;
+  activeBaseXml = null;
+  activeDocxBytes = null;
+  el.filename.value = file.name;
+  if (file.name.toLowerCase().endsWith(".docx")) {
+    const bytes = new Uint8Array(await file.arrayBuffer());
+    activeDocxBytes = bytes;
+    el.source.value = `[Binary Word .docx loaded: ${file.name} (${bytes.length} bytes) — linted locally in WebAssembly]`;
+    runCheckAndDerived();
+    selectTab(document.getElementById("tab-check"));
+  } else {
+    el.source.value = await file.text();
+    runAll();
+  }
+  el.fileUpload.value = "";
+});
 el.btnFormat.addEventListener("click", () => {
-  if (!wasm || isXmlFile(el.filename.value)) return;
+  if (!wasm || isCorpusFile(el.filename.value)) return;
   const res = JSON.parse(wasm.format_source(el.source.value, el.filename.value.trim() || "playground.law"));
   if (res.ok && typeof res.formatted === "string") {
     el.source.value = res.formatted;

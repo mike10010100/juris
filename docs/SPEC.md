@@ -1,6 +1,6 @@
-# The `juris` Language & Verification Specification (v1.0)
+# The `juris` Language & Verification Specification (v1.3)
 
-This specification defines the syntax, static semantics, runtime evaluation rules, formal verification encodings, diagnostic codes, and backend soundness boundaries for **`juris` 1.0**.
+This specification defines the syntax, static semantics, runtime evaluation rules, production code generation, formal verification encodings, diagnostic codes, and backend soundness boundaries for **`juris` 1.x** (current release: **`1.3.0`**).
 
 ---
 
@@ -57,9 +57,9 @@ ImportDecl    := "import" StringLit [ "as" Ident ] ";" ;
 
 AuthorityDecl := "authority" AuthorityLevel [ "non_derogable" ] ";" ;
 AuthorityLevel:= "Constitution"
-               | "Statute" "(" ( "Federal" | "State" | "Local" | Ident ) ")"
-               | "Regulation" [ "(" Ident ")" ]
-               | "Local"
+               | "Statute" "(" ( "Federal" | "State" [ ":" Ident ] | "Local" | Ident ) ")"
+               | "Regulation" [ "(" ( "Federal" [ ":" Ident ] | "State" [ ":" Ident ] | Ident ) ")" ]
+               | "Local" [ "(" Ident ")" ]
                | "Contract" ;
 
 DomainDecl    := "domain" Ident ";" ;
@@ -197,9 +197,11 @@ Like Rust's `unsafe`, `juris` isolates subjective legal judgment behind explicit
 
 ## 5. Authority Supremacy, Packages & Bitemporal Resolution
 
-### 5.1 Authority Hierarchy
-$$\text{Constitution} > \text{Statute}(\text{Federal}) > \text{Statute}(\text{State}) > \text{Regulation} > \text{Local} > \text{Contract}$$
+### 5.1 Authority Hierarchy (Supremacy Clause Ordering)
+$$\text{Constitution} > \text{Statute}(\text{Federal}) > \text{Regulation}(\text{Federal}) > \text{Statute}(\text{State}) > \text{Regulation}(\text{State}) > \text{Local} > \text{Contract}$$
 
+- Legacy unqualified `Regulation` and `Regulation(Agency)` (e.g., `Regulation(IRS)`) default to `Regulation(Federal)` for `1.x` source compatibility; state agency regulations are written `Regulation(State)` or `Regulation(State:Agency)`.
+- Under the U.S. Supremacy Clause, valid federal regulations (`Regulation(Federal)`) preempt conflicting state statutes (`Statute(State)`) and state regulations (`Regulation(State)`).
 - Authority declarations are strictly **file-scoped** across `import` graphs and `juris.toml` packages so lower-authority modules cannot escalate their authority by importing a higher-authority statute.
 - **`non_derogable` floors**:
   - A lower-authority rule cannot `overrides`, `amends`, or `repeals` a `non_derogable` higher-authority rule (`E0302`, with cross-file `RelatedSpan` pointing to the locked floor).
@@ -221,6 +223,10 @@ Judicial decisions are first-class declarations with a three-tier hierarchy:
 - `SupremeCourt` binds all federal courts (`SupremeCourt`, `Appellate(*)`, `Trial(*)`).
 - `Appellate(Circuit)` binds itself and `Trial` courts within the same circuit; it does **not** bind sibling circuits (`CA2` vs. `CA9`).
 - `Trial(District)` binds only persuasive/same-district scope and cannot overrule appellate or Supreme Court precedent.
+
+### Modeling Boundaries (Intentional Non-Goals)
+- **`holding`** formalizes *already-encoded* precedential rules, vertical/horizontal stare decisis constraints (`E0701`–`E0705`), transitive zombie-citation auditing (`L012`), and Z3 circuit-split witnesses over compatible signatures; it does not extract holdings from natural-language opinions or perform analogical common-law reasoning.
+- **`deontic`** models mechanical deadline/obligation/remedy state machines and non-derogable statutory floors; it does not adjudicate open-ended equitable contract doctrines (good faith, impracticability, unconscionability).
 
 ### Static Checks & Auditing
 - `E0701`: Lower court or sibling circuit attempting to `overrules` a higher/sibling court holding (multi-span).
@@ -258,16 +264,18 @@ Judicial decisions are first-class declarations with a three-tier hierarchy:
 | `E0701`–`E0705` | Judicial stare decisis | `E0701` (court hierarchy violation, multi-span), `E0702` (unknown holding), `E0703` (anachronistic overrule, multi-span), `E0704` (precedent cycle), `E0705` (duplicate holding, multi-span) |
 
 ### Structural Corpus & Bill Linter (`juris lint`)
-- `L001`: Dangling internal cross-reference
-- `L002`: Citation to repealed or reserved provision
-- `L004` / `L005`: Duplicate or skipped subdivision designation
+- `L001`: Dangling internal or cross-title cross-reference (`Error` for explicit/unresolved broken targets; `Warning` for explicit sibling context-carried shorthands and pre-1950 FDCA numeric-subparagraph conventions)
+- `L002`: Citation to repealed, omitted, or reserved provision (`Error`) or editorially transferred provision (`Warning`)
+- `L004` / `L005`: Duplicate or skipped subdivision designation (with Ramseyer Before/After context on bill insertions)
 - `L006`: Wrong statutory level word (e.g., `"section"` vs. `"subsection"`)
 - `L007`: Orphaned `"matter following"` amendment anchor
 - `L008`: Statutory drafting typo / malformed reference
 - `L009`: Non-`fixpoint` circular rule definition
-- `L010`: Silent cross-reference redirection after redesignation
+- `L010`: Silent cross-reference redirection after redesignation (with Ramseyer Before/After context showing what the un-updated citation meant before vs. after enactment)
 - `L011`: Phase-down / effective-date overlap contradiction
 - `L012`: Transitive zombie precedent citation (rule or holding relying on overruled/abrogated precedent)
+
+Supported corpus inputs for `juris lint` / `juris index`: OLRC USLM U.S. Code XML, GovInfo USLM 2.0 Public Laws, Congress.gov Bill DTD XML (local file, `--congress`, or HTTPS-only `--bill-url`), eCFR XML, OASIS LegalDocML Akoma Ntoso (`<akomaNtoso>`), pure-safe Rust Microsoft Word `.docx` archives, and compact pre-built structural index files/sharded directories (`juris index` / `juris lint --index`).
 
 ### Automated Loophole & Dead-Law Hunter (`juris hunt`)
 - `H001`: Unreachable branch (`if`/`else`/`match` arm proved `unsat`)
@@ -289,7 +297,7 @@ Judicial decisions are first-class declarations with a three-tier hierarchy:
 | **`Bool`, `Int`, `Date`, `Duration`, `String`** | Exact (`i128` / proleptic Gregorian / UTF-8) | Exact (`Bool` / `Int` / `String`) | Exact (`Bool` / `Int` / `String`) |
 | **`Money`, `Percent`, `Decimal`, `Physical`** | Exact 6-decimal fixed-point ($10^{-6}$ micro-units, truncating `/`) | Exact unbounded mathematical rationals ($\mathbb{Q}$, `Real` sort) | Exact 6-decimal fixed-point (`ExactNum := Int`, Euclidean `/`) |
 | **`floor_dollars`, `ceil_dollars`, `round_half_up`** | Exact (half-away-from-zero for signed `round_half_up`) | Exact match (half-away-from-zero for all signed `Real`) | Exact match (half-away-from-zero for all signed `ExactNum`) |
-| **Exact Agreement Guarantee** | Bit-for-bit identical across all 3 engines on all micro-unit-closed expressions (verified by `differential_three_way.rs`). For sub-$10^{-6}$ fractions (e.g. `$1.00 / 3`), Z3 reasons in exact $\mathbb{Q}$ while `eval` and `lean` operate at $10^{-6}$ resolution. | Same | Same |
+| **Exact Agreement Guarantee** | Bit-for-bit identical across `juris-eval`, `juris-smt`, `juris-lean`, and compiled **Python** (`decimal.Decimal`) / **TypeScript** (`bigint`) / **Rust** (`JurisDec(i128)`) artifacts (`juris compile`) on all micro-unit-closed expressions (verified by `differential_three_way.rs` and `codegen_and_report.rs`). For sub-$10^{-6}$ fractions (e.g. `$1.00 / 3`), Z3 reasons in exact $\mathbb{Q}$ while `eval`, `lean`, and compiled targets operate at $10^{-6}$ resolution. | Same | Same |
 | **`discretionary` blocks** | Safe harbors first -> bounded `OracleMap` -> `NeedsAdjudication` | Fresh bounded symbolic constant per `(citation, adjudicator, ty)` (worst-case universal quantification over all legal rulings) | Explicit `axiom` + `*_bounds` axiom; calling rules marked `noncomputable def` (visible in `#print axioms`) |
 | **`List<T>` & `Map<K, V>`** | Unbounded concrete collections | **Bounded** symbolic capacity (default $k=4$, or exact $k$ extracted from `where len(xs) <= k`, capped at `MAX_SMT_LIST_BOUND`); explicitly reported in verification summary | **Unbounded** inductive `List α` / `List (α × β)` with verified induction lemmas (0 `sorry`s) |
 | **`fixpoint` recursion** | Bounded synchronous Jacobi iteration (`max_iters`, `tolerance`) | **Bounded** call-depth unrolling ($\min(\text{max\_iters}, 4)$); explicitly reported as bounded caveat | Total fuel-bounded structural recursion (`fuel = max_iters`, 0 `sorry`s) |
@@ -304,7 +312,7 @@ Judicial decisions are first-class declarations with a three-tier hierarchy:
 Starting with `v1.0.0`, `juris` commits to the following stability contracts across all `1.x` releases:
 
 1. **Source Language Compatibility**: Valid `1.0` `.law` and `.law.md` programs remain valid across `1.x` minor releases; new syntax is strictly additive.
-2. **CLI `--json` Contracts**: Existing top-level JSON keys produced by `check`, `audit`, `verify`, `eval`, `graph`, `diff`, `lint`, `explain`, `optimize`, and `hunt` will not be removed or incompatibly retyped in `1.x` (additive fields only; verified by `integration_e2e.rs`).
-3. **MCP Tool Contracts**: All 14 MCP tools (`juris_abduce`, `juris_audit`, `juris_check`, `juris_diff`, `juris_eval`, `juris_explain`, `juris_export_lean`, `juris_graph`, `juris_hunt`, `juris_ingest`, `juris_lint`, `juris_optimize`, `juris_simulate_deontic`, `juris_verify`) maintain backward-compatible names and input schemas across `1.x`.
+2. **CLI `--json` Contracts**: Existing top-level JSON keys produced by `check`, `audit`, `verify`, `eval`, `graph`, `diff`, `lint`, `explain`, `optimize`, `hunt`, `compile`, and `report` will not be removed or incompatibly retyped in `1.x` (additive fields only; verified by `integration_e2e.rs`).
+3. **MCP Tool Contracts**: All 16 MCP tools (`juris_abduce`, `juris_audit`, `juris_check`, `juris_compile`, `juris_diff`, `juris_eval`, `juris_explain`, `juris_export_lean`, `juris_graph`, `juris_hunt`, `juris_ingest`, `juris_lint`, `juris_optimize`, `juris_report`, `juris_simulate_deontic`, `juris_verify`) maintain backward-compatible names and input schemas across `1.x`.
 4. **LSP Protocol Compatibility**: `juris lsp` conforms to LSP 3.17 `Content-Length` stdio framing.
 5. **Engineering Invariants**: `#![forbid(unsafe_code)]`, zero production panics, zero `sorry`s in exported Lean 4 proofs, and transparent boundedness reporting remain mandatory across all `1.x` releases.

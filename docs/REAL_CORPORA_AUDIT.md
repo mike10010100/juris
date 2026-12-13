@@ -8,15 +8,19 @@ Every specific finding below was verified directly against the verbatim official
 
 | Corpus | Files | Total Size | Provisions Indexed | In-Scope Refs Checked | Wall Time | Peak RSS |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| **Complete OLRC U.S. Code (All 53 Active Titles + 5 Appendices; RP `119-154`)** | 58 | 698.02 MB | 772,486 | 85,515 | 11.90 s | 170 MB |
-| **200 Active 2026 Session 2 Bills (`eh`/`es`/`rh`/`rs`) vs. Full U.S. Code** | 200 | 8.89 MB | *(lazy-loaded)* | *(579 amends)* | 191.37 s | 1.59 GB |
+| **Complete OLRC U.S. Code — Intra-Title (All 58 XMLs; RP `119-154`)** | 58 | 698.02 MB | 772,486 | 85,515 | 11.90 s | 170 MB |
+| **Complete OLRC U.S. Code — Cross-Title Two-Pass (`--cross-title`, v1.3)** | 58 | 698.02 MB | 772,497 | 110,000 | 27.06 s | 241 MB |
+| **Sharded Structural Index Build (`juris index --sharded`, v1.3)** | 58 | 698.02 MB → 179 MB | 772,497 | 90,032 explicit | 17.86 s | 305 MB |
+| **Single-Bill Lint via Sharded Index (`H.R. 9086` → Title 22, v1.3)** | 1 shard | 7.6 MB shard | 31,941 | 2,755 (28 amends) | **0.43 s** | **75 MB** |
+| **200 Active 2026 Session 2 Bills (`eh`/`es`/`rh`/`rs`) w/ Act Crosswalk (v1.3)** | 200 | 8.89 MB | *(lazy-loaded)* | *(1,004 amends)* | 313.05 s | 1.45 GB |
 | 119th Congress Public Laws (USLM 2.0 `<pLaw>`) | 5 | 20.69 MB | 20,261 | 199 | 0.32 s | — |
 | Official 2026 eCFR Bulk XML (Titles 16 & 29) | 2 | 35.62 MB | 9,398 | 6,734 | 0.84 s | — |
 | 119th Congress Session 1 House Bills (GPO Bill DTD) | 25 | 6.08 MB | 10,362 | 128 | 0.14 s | — |
 
-Peak single-bill lazy-loading throughput (`juris lint --usc-dir usc_all --bill ...`):
-- `BILLS-119hr930ih.xml` against all 58 OLRC files (auto-loaded `usc42.xml` + `usc45.xml`, 150,352 provisions): **2.92 s** (507 MB peak RSS)
-- `BILLS-119hr185ih.xml` against all 58 OLRC files (auto-loaded all 7 amended titles, 26 collisions): **< 5 s**
+Peak single-bill throughput:
+- `BILLS-119hr9086eh.xml` via pre-built sharded index (`juris lint --index ... --bill ...`): **0.43 s** (74.9 MB peak RSS, full Ramseyer Before/After diffs on `L004` + `L010`)
+- `BILLS-119hr930ih.xml` directly against 58 raw OLRC XMLs (auto-loaded `usc42.xml` + `usc45.xml`, 150,352 provisions): **2.92 s** (507 MB peak RSS)
+- `BILLS-119hr185ih.xml` directly against 58 raw OLRC XMLs (auto-loaded all 7 amended titles, 26 collisions): **< 5 s**
 
 ## Verified Real-World Defects in Enacted Federal Law, Live Code & Pending Bills
 
@@ -56,19 +60,39 @@ Selected primary-source-verified defects in live codified federal law:
   - `§ 10005(c)(2)` retains stale citations to pre-ESSA `20 U.S.C. § 6311(b)(2)(C)(v)(II)` and `(vi)`.
 - **Title 45 (`45 U.S.C. § 231a(a)(4)`, `L001`)**: Cites non-existent `section 231b(f)(3) of this title` (`45 U.S.C. § 231b(f)` has only `(1)` and `(2)`).
 
-### 2. 200 Active 2026 Session 2 Bills (`eh`/`es`/`rh`/`rs`, Non-Enrolled) vs. Complete U.S. Code — 6/6 Verified Findings, 0 False Positives
+### 1b. `v1.3.0` Two-Pass Cross-Title U.S. Code Sweep (`--cross-title`) & Surgical `L001` Triage
 
-Sweeping **200 non-enrolled 119th Congress Session 2 bills** (excluding every bill number with an enrolled `enr` file) via `juris lint --usc-dir usc_all --bills-dir active_bills` applied **579 structural amendments** in **191.37 s** (1.59 GB peak RSS). **196/200 bills passed cleanly**; all **6 findings across 4 House-passed bills** were verified verbatim:
+Running `juris lint --usc-dir usc_all --cross-title` across all 58 OLRC XML files checked **110,000 references** (intra-title + cross-title) in **27.06 s** (240.8 MB peak RSS), reporting **2,190 findings** (`1,733` Errors, `457` Warnings; `L001`: 897, `L002`: 974, `L004`: 316, `L008`: 3):
 
-1. **`BILLS-119hr9086eh.xml`** (*Foreign Service Modernization Act*, **Passed House Sept. 16, 2026**) — **2 Live Defects (`L010` + `L004`)**:
+- **Surgical `L001` intra-title confidence triage**: splits the 698 intra-title `L001` findings into **520 Errors** and **178 Warnings** (explicit sibling context-carried shorthands and pre-1950 FDCA numeric-subparagraph conventions).
+- **Cross-title `L002` (393 total: 240 Errors to repealed/omitted targets, 153 Warnings to transferred targets)**:
+  - **`2 U.S.C. § 143a` → `22 U.S.C. § 889(a)` & `22 U.S.C. § 1136(9)` (`L002 Error`, verified verbatim)**: Live Library of Congress disbursement statute still cites Foreign Service Act of 1946 sections repealed on Oct. 17, 1980 (`Pub. L. 96–465 § 2205(1)`).
+  - **`5 U.S.C. § 3132(a)(1)(B)` → `10 U.S.C. § 1590` (`L002 Error`, verified verbatim)**: Live Senior Executive Service exclusion clause cites `section 1590 of title 10`, repealed on Sept. 23, 1996 (`Pub. L. 104–201 § 1633(a)`).
+  - **`2 U.S.C. § 8(b)(7)(A)–(G)` → `42 U.S.C. § 1973` et seq. (`L002 Warning`, verified verbatim)**: Live provision cites Voting Rights Act sections editorially transferred to Title 52 (`52 U.S.C. § 10301` et seq.), appropriately triaged as `Warning`.
+  - *Methodological caveat*: A subset of cross-title `L002` hits cite a still-valid statutory *note* to a repealed section where OLRC places the word `"note"` immediately after `</ref>` (e.g., `6 U.S.C. § 393(d)(3)` citing `<ref href="/us/usc/t10/s2304">10 U.S.C. 2304</ref> note`).
+- **Cross-title `L001` (199 total) — genuine broken cross-title citations vs. OLRC XML publishing markup bugs**:
+  - **`4 U.S.C. § 110(a)` → `26 U.S.C. § 3797` (`L001 Error`, verified verbatim)**: Live Buck Act definition still cites `section 3797 of title 26` (the 1939 Internal Revenue Code definitions section; nonexistent in modern Title 26, now `26 U.S.C. § 7701`).
+  - **`6 U.S.C. § 1143(d)(1)` → `49 U.S.C. § 70105(c)` (`L001 Error`, verified verbatim)**: Wrong-title statutory typo in enacted homeland security law—TWIC port-worker redress is codified at **`46 U.S.C. § 70105(c)`**, not Title 49 (corroborated by OLRC editorial footnote `fn002152`).
+  - *OLRC XML publishing artifact caveat*: Out of the 199 cross-title `L001` findings, **85** are OLRC USLM auto-linker range truncations where OLRC split digits outside `</ref>` (e.g., `usc02.xml` literally encodes `<ref href="/us/usc/t42/s12112–121">42 U.S.C. 12112–121</ref>14` instead of `12112–12114`), and several more are italicized-letter splits (e.g., `usc07.xml` literally encodes `<ref href="/us/usc/t15/s78">15 U.S.C. 78</ref><i>o</i>(b)` instead of `78o(b)`). These are genuine defects in OLRC's published XML markup rather than defects in enacted statutory text.
+
+### 2. 200 Active 2026 Session 2 Bills (`eh`/`es`/`rh`/`rs`, Non-Enrolled) vs. Complete U.S. Code
+
+In `v1.2.0` (without popular-Act crosswalk resolution), sweeping 200 non-enrolled 119th Congress Session 2 bills applied **579 amendments** and surfaced **6 verified findings across 4 bills**. Enabling `v1.3.0`'s built-in **popular-Act → U.S. Code crosswalk** and **Ramseyer Before/After diffs** increased coverage to **1,004 structural amendments (+73%)** across the same 200 bills (313.05 s, 1.45 GB peak RSS, 14 bills / 23 raw findings) and uncovered a **major additional cross-title `L010` bug in a House-passed Title 5 technical-corrections bill**:
+
+1. **`BILLS-119hr4465eh.xml`** (*To amend chapters 4, 10, and 131 of title 5, United States Code, as necessary to keep those chapters current and to correct related technical errors*, **Passed House Aug. 31, 2026**) — **3 Live `L010` Defects Including Cross-Title Redirection (`5 U.S.C. § 402(a)(1)`, `§ 402(b)(1)`, and `42 U.S.C. § 8262f(a)` → `5 U.S.C. § 401(1)`)**:
+   - Section 3(a)(1)(A) redesignates `5 U.S.C. § 401(1)` (*"Establishment"*, listing federal cabinet departments and agencies) through `(5)` as `(2)` through `(6)` and inserts a new paragraph `(1)` defining **`"Appropriate congressional committees"`**.
+   - **Verbatim check across the entire 245 KB engrossed bill**: H.R. 4465 contains **zero conforming amendments** to `5 U.S.C. § 402(a)(1)` (*"in each of the establishments listed in section 401(1) of this title, there is established an Office of Inspector General"*), `5 U.S.C. § 402(b)(1)`, or **`42 U.S.C. § 8262f(a)`** (cross-title Energy Policy Act IG audit mandate)—silently redirecting the Inspector General Act's core establishment list to `"Appropriate congressional committees"`. (In fact, Section 5(a) of the very same bill strikes `"section 12(2) of the Inspector General Act of 1978"`—meaning *Establishment*—and inserts `"section 401(1) of title 5"`, pointing to the pre-redesignation slot.)
+   - *Triage note*: H.R. 4465 also triggered 1 `L004` on `5 U.S.C. § 405(c)(5)`, which is a partial-patch artifact on a full-section `"amended to read as follows"` rewrite rather than a drafting error.
+2. **`BILLS-119hr9086eh.xml`** (*Foreign Service Modernization Act*, **Passed House Sept. 16, 2026**) — **2 Live Defects (`L010` + `L004`)**:
    - **`L010` (Silent Cross-Reference Redirection — `22 U.S.C. § 4341(4)` → `§ 3902(3)`)**: Section 101 redesignates `22 U.S.C. § 3902(3)`–`(12)` (`"chief of mission"` at `(3)`) as `(4)`–`(13)` and inserts a new `(3)` defining `"appropriate congressional committees"`. H.R. 9086 contains no conforming update to `22 U.S.C. § 4341(4)` (Foreign Missions Act), which reads *"The term 'chief of mission' has the meaning given such term by section 3902(3) of this title"* — silently redefining `"chief of mission"` as `"appropriate congressional committees"`.
    - **`L004` (Duplicate Subsection Designation — `22 U.S.C. § 4024(d)`)**: Section 606 adds subsection `(d)` (*Contracting officer's representative and agreement officer's representative training*) to `22 U.S.C. § 4024`, which already contains live subsection `(d)` (*Training and certification for employees performing consular functions*).
-2. **`BILLS-119hr7726eh.xml`** (*Stop Child Care Scams Act of 2026*, **Passed House June 3, 2026**) — **1 Live Defect (`L010`)**:
+3. **`BILLS-119hr7726eh.xml`** (*Stop Child Care Scams Act of 2026*, **Passed House June 3, 2026**) — **1 Live Defect (`L010`)**:
    - **`L010` (Silent Cross-Reference Redirection — `42 U.S.C. § 1760(r)` → `§ 1766(d)(5)(E)`)**: Redesignates `42 U.S.C. § 1766(d)(5)(E)` (*List of disqualified institutions and individuals*) as `(F)` and inserts a new `(E)` (*Termination due to fraud*) without updating `42 U.S.C. § 1760(r)`, which bars participation by any institution *"on a list of disqualified institutions and individuals under section 1761 of this title or section 1766(d)(5)(E) of this title"*.
-3. **`BILLS-119hr2406eh.xml`** (*NOAA Sexual Harassment and Assault Prevention Improvements Act of 2025*, **Passed House Sept. 14, 2026**) — **1 Live Defect (`L004`)**:
+4. **`BILLS-119hr2406eh.xml`** (*NOAA Sexual Harassment and Assault Prevention Improvements Act of 2025*, **Passed House Sept. 14, 2026**) — **1 Live Defect (`L004`)**:
    - **`L004` (Duplicate Paragraph Designation — `33 U.S.C. § 3071(a)(27)`)**: Redesignates `33 U.S.C. § 3071(a)(26)` as `(27)` and inserts `(26)`, colliding with existing `33 U.S.C. § 3071(a)(27)` enacted in December 2022 (`Pub. L. 117-263`).
-4. **`BILLS-119hr1011eh.xml`** (*Emergency Conservation Program Improvement Act of 2025*, **Passed House April 14, 2026**) — **2 Superseded-Law Collisions (`L004` x2)**:
-   - Adds `16 U.S.C. § 2201(c)` and redesignates `16 U.S.C. § 2206(e)` as `(f)` — both already exist in Release Point `119-154`. *Timeline verification*: OLRC Editorial Notes show companion language was enacted as `Pub. L. 119-102` in 2026, superseding House-passed H.R. 1011 so that enacting H.R. 1011 against current law would now create duplicate `§ 2201(c)` and `§ 2206(f)`.
+5. **Honest Triage of Remaining `v1.3.0` 200-Bill Findings (Baseline Drift & Partial-Patch Artifacts)**:
+   - **Superseded-law baseline drift (`L004`)**: `H.R. 1011` (`16 U.S.C. § 2201(c)` / `§ 2206(f)`, companion enacted via `Pub. L. 119-102`), `H.R. 3074` (`31 U.S.C. § 5112(bb)`), and `S. 1525` (*Common Cents Act*, `31 U.S.C. § 5112(bb)` / `§ 5111(a)(5)` / `§ 5111(e)`) are immediately distinguishable via their **Ramseyer Before/After headings**, which show identical or near-identical subject matter already codified into our later OLRC Release Point (`"Ceasing Production of One-Cent Coin"` vs. `"Ceasing production of one-cent coin"`).
+   - **Partial-patch false positives**: `H.R. 8340` (`L010` on `31 U.S.C. § 902(a)(5)(A)(i)`) *does* include a conforming update to `section 3512(a)(2)` inside a full-subsection strike-and-replace of `§ 902(a)` that the structural patch engine does not yet model; similarly, `H.R. 4465` `§ 405(c)(5)`, `H.R. 6028`/`H.R. 10204` (`5 U.S.C. § 4301(1)`), `H.R. 8463` (`31 U.S.C. § 3351(9)(D)`), `H.R. 6047`, and `S. 874`/`S. 4631` (`10 U.S.C. § 4701(f)`) stem from unmodeled full-subsection replacements or baseline drift. Every reported bill defect should therefore be verified against the Ramseyer diff and raw bill XML before filing.
 
 ### 3. Selected Session 1 Pending Bills Simulated Against Complete U.S. Code (`--usc-dir usc_all`)
 
@@ -108,10 +132,16 @@ Sweeping **200 non-enrolled 119th Congress Session 2 bills** (excluding every bi
 Download `xml_uscAll@<release-point>.zip` from [OLRC U.S. Code Downloads](https://uscode.house.gov/download.html) and bill/law/eCFR XMLs from [GovInfo Bulk Data](https://www.govinfo.gov/bulkdata), then run:
 
 ```bash
-# Sweep the entire 58-file U.S. Code (~10–12 s, ~170 MB RSS)
-juris lint --usc-dir ./usc_all --report-md usc_audit.md
+# Build a compact sharded structural index once (~18 s), then lint any bill in < 0.5 s
+juris index --usc-dir ./usc_all --output ./usc_index --sharded
+juris lint --index ./usc_index --bill BILLS-119hr9086eh.xml
+juris lint --index ./usc_index --congress 119/hr/4465/eh
 
-# Lint a single bill with automatic lazy title loading
+# Sweep the entire 58-file U.S. Code (intra-title ~12 s, or full cross-title two-pass ~27 s)
+juris lint --usc-dir ./usc_all --report-md usc_audit.md
+juris lint --usc-dir ./usc_all --cross-title --report-md usc_crosstitle_audit.md
+
+# Lint a single bill directly against raw XMLs with automatic lazy title loading
 juris lint --usc-dir ./usc_all --bill BILLS-119hr9086eh.xml
 juris lint --usc-dir ./usc_all --bill BILLS-119hr930ih.xml --verify-lean
 
