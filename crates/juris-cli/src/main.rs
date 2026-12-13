@@ -22,8 +22,9 @@ use juris_core::{
     ActCrosswalk, BaselineKey, BatchLintReport, CheckedProgram, CodegenTarget, GlobalStatusIndex,
     IngestOptions, LintReport, ReportFormat, StatuteGraph, StatutoryCorpus, XmlSchemaKind,
     audit_program, baseline_finding_keys, build_lawyer_report, build_usc_index, compile_program,
-    corpus_to_law_md, discover_usc_title_files, lint_bill_against_corpus_with_crosswalk,
-    lint_checked_program, lint_corpus, lint_corpus_with_global_index, load_and_check_path,
+    corpus_to_law_md, discover_usc_title_files, lint_bill_against_corpus_with_backrefs,
+    lint_bill_against_corpus_with_crosswalk, lint_checked_program, lint_corpus,
+    lint_corpus_with_global_index, load_and_check_path, load_backrefs_from_index,
     load_corpus_from_index, parse_docx_file, parse_xml_file, parse_xml_str,
     referenced_usc_titles_with_crosswalk, render_lawyer_report,
 };
@@ -1106,8 +1107,19 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
                 if let Some(bill_corpus) = &fetched_bill {
                     let wanted = referenced_usc_titles_with_crosswalk(bill_corpus, &cw);
                     let (_loaded, base) = load_corpus_from_index(idx_path, Some(&wanted))?;
+                    let backrefs = load_backrefs_from_index(idx_path)?;
                     let baseline = baseline_finding_keys(&lint_corpus(&base));
-                    lint_bill_against_corpus_with_crosswalk(&base, bill_corpus, &baseline, &cw)
+                    lint_bill_against_corpus_with_backrefs(
+                        &base,
+                        bill_corpus,
+                        &baseline,
+                        &cw,
+                        if backrefs.is_empty() {
+                            None
+                        } else {
+                            Some(&backrefs)
+                        },
+                    )
                 } else {
                     let (_loaded, base) = load_corpus_from_index(idx_path, None)?;
                     lint_corpus(&base)
@@ -1820,12 +1832,24 @@ fn run_bills_dir_sweep(
 
     let mut batch = BatchLintReport::new("bills-against-usc-dir");
     if let Some(idx_path) = index_path {
+        let backrefs = load_backrefs_from_index(idx_path)?;
+        let backrefs_opt = if backrefs.is_empty() {
+            None
+        } else {
+            Some(&backrefs)
+        };
         for path in &bill_paths {
             let bill = parse_legislative_file(path, &[])?;
             let wanted = referenced_usc_titles_with_crosswalk(&bill, crosswalk);
             let (loaded, base) = load_corpus_from_index(idx_path, Some(&wanted))?;
             let baseline = baseline_finding_keys(&lint_corpus(&base));
-            let rep = lint_bill_against_corpus_with_crosswalk(&base, &bill, &baseline, crosswalk);
+            let rep = lint_bill_against_corpus_with_backrefs(
+                &base,
+                &bill,
+                &baseline,
+                crosswalk,
+                backrefs_opt,
+            );
             let name = path
                 .file_name()
                 .and_then(|n| n.to_str())

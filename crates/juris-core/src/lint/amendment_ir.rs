@@ -78,6 +78,11 @@ pub enum AmendmentOp {
         /// Subdivision designation named by the bill.
         desig: String,
     },
+    /// Full-section or full-subdivision rewrite (`"is amended to read as follows:"`).
+    ReplaceSubtree {
+        /// Replacement subdivisions extracted from `<quoted-block>`.
+        insertions: Vec<QuotedInsertion>,
+    },
     /// Insert quoted subdivisions from a `<quoted-block>`.
     InsertSubdivisions {
         /// Insertion mode (`AddAtEnd`, `Positional`, or `Inline`).
@@ -273,6 +278,17 @@ pub fn parse_bill_amendments_with_crosswalk(
             // 7. `"the matter following <level> (<desig>)"` check (`L007`)
             if let Some((level, desig)) = parse_matter_following(&bnode.text) {
                 push_op(&mut ops, AmendmentOp::CheckMatterFollowing { level, desig });
+            }
+
+            // 7b. Full-section / full-subdivision replacement (`"is amended to read as follows:"`)
+            if lower.contains("amended to read as follows") {
+                push_op(
+                    &mut ops,
+                    AmendmentOp::ReplaceSubtree {
+                        insertions: bnode.quoted_insertions.clone(),
+                    },
+                );
+                continue;
             }
 
             // 8. `<quoted-block>` subdivision insertion
@@ -526,6 +542,37 @@ fn refine_bare_section_from_act_cite(
 fn refine_target_from_lead(current: &str, text: &str) -> Option<String> {
     let trimmed = text.trim_start();
     let lower = trimmed.to_ascii_lowercase();
+    // Handle chapter-level lead-ins (`Chapter 9 of title 31 is amended— (1) in section 902(a)—`)
+    if let Some(rest) = lower.strip_prefix("in section ") {
+        let orig_rest = &trimmed["in section ".len()..];
+        let sec_len = rest
+            .bytes()
+            .take_while(|b| b.is_ascii_alphanumeric() || *b == b'-')
+            .count();
+        if sec_len > 0
+            && let Some(title_part) = current
+                .strip_prefix("/us/usc/t")
+                .and_then(|s| s.split('/').next())
+            && !title_part.is_empty()
+        {
+            let sec_num = &orig_rest[..sec_len];
+            let mut out = format!("/us/usc/t{title_part}/s{sec_num}");
+            let mut rem = &orig_rest[sec_len..];
+            while let Some(after_open) = rem.strip_prefix('(') {
+                let Some(close) = after_open.find(')') else {
+                    break;
+                };
+                let seg = after_open[..close].trim();
+                if seg.is_empty() || seg.len() > 5 || !seg.chars().all(char::is_alphanumeric) {
+                    break;
+                }
+                out.push('/');
+                out.push_str(seg);
+                rem = &after_open[close + 1..];
+            }
+            return Some(out);
+        }
+    }
     for (prefix, kind) in [
         ("in subsection (", SubdivisionKind::Subsection),
         ("in paragraph (", SubdivisionKind::Paragraph),
@@ -618,8 +665,15 @@ fn parse_strike_subdivisions(text: &str) -> Option<(SubdivisionKind, Vec<String>
 
 fn parse_redesignation(text: &str) -> Option<AmendmentOp> {
     let lower = text.to_ascii_lowercase();
-    let idx = lower.find("by redesignating ")?;
-    let rest = &text[idx + "by redesignating ".len()..];
+    let (idx, prefix_len) = lower
+        .find("by redesignating ")
+        .map(|i| (i, "by redesignating ".len()))
+        .or_else(|| {
+            lower
+                .find(" and redesignating ")
+                .map(|i| (i, " and redesignating ".len()))
+        })?;
+    let rest = &text[idx + prefix_len..];
     let rest_lower = rest.to_ascii_lowercase();
     let search_from = rest_lower
         .find("designated as ")

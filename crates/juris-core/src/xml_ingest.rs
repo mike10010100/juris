@@ -433,6 +433,8 @@ struct OpenNode {
     num_buf: String,
     heading_buf: String,
     active_ref: Option<(String, String)>,
+    /// Byte offsets in `node.text` right after each `ExplicitHref` closed (`(cross_refs_idx, text_len)`).
+    ref_end_offsets: Vec<(usize, usize)>,
 }
 
 #[derive(Debug, Clone)]
@@ -622,6 +624,7 @@ fn parse_xml_reader<R: std::io::BufRead>(
                             num_buf: String::new(),
                             heading_buf: String::new(),
                             active_ref: None,
+                            ref_end_offsets: Vec::new(),
                         });
                     }
                     buf.clear();
@@ -721,6 +724,7 @@ fn parse_xml_reader<R: std::io::BufRead>(
                         num_buf: String::new(),
                         heading_buf: String::new(),
                         active_ref: None,
+                        ref_end_offsets: Vec::new(),
                     });
                     buf.clear();
                     continue;
@@ -1058,6 +1062,8 @@ fn parse_xml_reader<R: std::io::BufRead>(
                                         append_display_subdivisions(&target_id, &disp_clean);
                                 }
                                 if !target_id.is_empty() {
+                                    let idx = top.node.cross_refs.len();
+                                    top.ref_end_offsets.push((idx, top.node.text.len()));
                                     top.node.cross_refs.push(CrossRef {
                                         raw_href: href,
                                         target_id,
@@ -1239,6 +1245,60 @@ fn finalize_node(
     parent_text: Option<&str>,
     unnumbered_seq: &mut usize,
 ) {
+    // Reconcile OLRC USLM `<ref>` boundary artifacts using exact post-`</ref>` text offsets
+    // before whitespace normalization:
+    // 1. Reassemble italicized single-letter section suffixes (`<ref href="/us/usc/t15/s78">15 U.S.C. 78</ref><i>o</i>` -> `s78o`).
+    // 2. Skip statutory `note` references (`<ref href="/us/usc/t10/s2304">10 U.S.C. 2304</ref> note`),
+    //    which remain live even when the underlying section is repealed.
+    // 3. Skip District of Columbia Code citations mis-linked as federal U.S. Code titles.
+    if corpus.schema == XmlSchemaKind::Uslm && !open.ref_end_offsets.is_empty() {
+        let mut drop_indices: BTreeSet<usize> = BTreeSet::new();
+        for &(ref_idx, end_off) in &open.ref_end_offsets {
+            if let Some(xref) = open.node.cross_refs.get_mut(ref_idx)
+                && xref.kind == CrossRefKind::ExplicitHref
+                && xref.target_id.starts_with("/us/usc/t")
+                && let Some(after) = open.node.text.get(end_off..)
+            {
+                let mut chars = after.chars();
+                if let Some(first_ch) = chars.next()
+                    && first_ch.is_ascii_lowercase()
+                    && chars.next().is_none_or(|c| !c.is_ascii_alphabetic())
+                    && let Some((_, sec_part)) = xref.target_id.rsplit_once("/s")
+                    && !sec_part.contains('/')
+                    && sec_part.bytes().all(|b| b.is_ascii_digit())
+                {
+                    xref.target_id.push(first_ch);
+                    xref.display_text.push(first_ch);
+                }
+                let after_trim = after.trim_start();
+                let after_lower = after_trim.to_ascii_lowercase();
+                let is_trailing_note = after_lower
+                    .strip_prefix("notes")
+                    .or_else(|| after_lower.strip_prefix("note"))
+                    .is_some_and(|rest| {
+                        rest.is_empty()
+                            || rest
+                                .chars()
+                                .next()
+                                .is_some_and(|c| !c.is_ascii_alphanumeric())
+                    });
+                let is_dc_code = after_lower.starts_with(", district of columbia code")
+                    || after_lower.starts_with("district of columbia code");
+                if is_trailing_note || is_dc_code {
+                    drop_indices.insert(ref_idx);
+                }
+            }
+        }
+        if !drop_indices.is_empty() {
+            let mut idx = 0usize;
+            open.node.cross_refs.retain(|_| {
+                let keep = !drop_indices.contains(&idx);
+                idx += 1;
+                keep
+            });
+        }
+    }
+
     open.node.text = normalize_ws(&open.node.text);
     open.node.continuation_text = normalize_ws(&open.node.continuation_text);
 
@@ -1761,6 +1821,12 @@ fn normalize_bill_slug(raw: &str) -> String {
 
 fn normalize_parsable_cite(cite: &str) -> String {
     let trimmed = cite.trim();
+    if let Some(rest) = trimmed.strip_prefix("usc-chapter/")
+        && let Some(title) = rest.split('/').next()
+        && !title.is_empty()
+    {
+        return format!("/us/usc/t{title}");
+    }
     if let Some(rest) = trimmed.strip_prefix("usc/") {
         let mut parts = rest.split('/');
         if let (Some(title), Some(sec)) = (parts.next(), parts.next()) {

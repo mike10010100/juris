@@ -4,6 +4,15 @@ All notable changes to `juris` are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and `juris` adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html) starting at `1.0.0`.
 
+## [Unreleased]
+
+### Added
+- **Full-Code Cross-Title Reverse Citation Table (`backrefs.jidx.json`, `load_backrefs_from_index`, `lint_bill_against_corpus_with_backrefs`)**: `juris index --sharded` now indexes cross-title citations across all 58 U.S. Code titles (5.5 MB `backrefs.jidx.json`), enabling `juris lint --index ... --bill ...` to catch `L010` silent redirections even inside untouched foreign U.S. Code titles (uncovering `39 U.S.C. § 1003(b)` on H.R. 4465 and `50 U.S.C. § 3052(c)(2)` in the National Security Act on H.R. 9086).
+
+### Fixed
+- **Cross-Title OLRC `<ref>` Artifact Elimination (`xml_ingest.rs`, `index.rs`, `corpus.rs`)**: reassembles OLRC split italic section suffixes (`15 U.S.C. 78</ref><i>o</i>` → `/us/usc/t15/s78o`), filters trailing statutory `note` and District of Columbia Code mis-tags, resolves cross-title en-dash/truncated section ranges (`42 U.S.C. 12112–121`, `37 U.S.C. 551–558`), and extends historical-reference guards (`as it existed before`), cutting cross-title `L001` noise by 55% (`199 → 90`) and eliminating all 14 trailing-`note` cross-title `L002` false positives.
+- **Zero-False-Positive 200-Bill Patch Engine Precision (`amendment_ir.rs`, `patch_engine.rs`, `xml_ingest.rs`)**: added `AmendmentOp::ReplaceSubtree` for `"amended to read as follows"`, combined `" and redesignating "` parsing, recursive multi-level descendant rekeying during redesignation, `usc-chapter/<T>/<CH>` + `"in section N(a)"` chapter lead-ins, `<continuation>`-anchored `SpanStrike`, and deferred post-patch `L005` gap verification—eliminating every remaining partial-patch false positive across all 200 Session 2 bills (11 verified live defects across 6 House-passed bills).
+
 ## [1.3.0] - 2026-12-13
 
 ### Added

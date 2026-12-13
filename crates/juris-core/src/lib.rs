@@ -80,13 +80,14 @@ pub use graph::StatuteGraph;
 pub use ir::{CheckedHolding, CheckedProgram, PrecedentStatus};
 pub use lint::{
     ActCrosswalk, ActSectionRule, AmendmentOp, BaselineKey, BatchLintEntry, BatchLintReport,
-    BillAmendmentPlan, CompactProvision, CompactRef, CorpusIndex, GlobalStatusIndex, InsertMode,
-    LintBasis, LintFinding, LintKind, LintReport, LintSeverity, ParsedBillOp, RamseyerContext,
-    ShardedIndexManifest, baseline_finding_keys, build_usc_index, canonical_usc_title_key,
-    discover_usc_title_files, lint_bill_against_corpus, lint_bill_against_corpus_with_baseline,
+    BillAmendmentPlan, CompactProvision, CompactRef, CorpusIndex, CrossTitleBackref,
+    GlobalStatusIndex, InsertMode, LintBasis, LintFinding, LintKind, LintReport, LintSeverity,
+    ParsedBillOp, RamseyerContext, ShardedIndexManifest, baseline_finding_keys, build_usc_index,
+    canonical_usc_title_key, discover_usc_title_files, lint_bill_against_corpus,
+    lint_bill_against_corpus_with_backrefs, lint_bill_against_corpus_with_baseline,
     lint_bill_against_corpus_with_crosswalk, lint_checked_program, lint_corpus,
-    lint_corpus_with_global_index, load_corpus_from_index, parse_bill_amendments,
-    parse_bill_amendments_with_crosswalk, referenced_usc_titles,
+    lint_corpus_with_global_index, load_backrefs_from_index, load_corpus_from_index,
+    parse_bill_amendments, parse_bill_amendments_with_crosswalk, referenced_usc_titles,
     referenced_usc_titles_with_crosswalk,
 };
 pub use loader::{LoadError, LoadedWorkspace, load_and_check_path};

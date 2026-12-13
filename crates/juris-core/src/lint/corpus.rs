@@ -754,13 +754,18 @@ fn is_historical_grandfather_ref(node_text: &str, display_text: &str) -> bool {
         lower.as_str()
     };
     window.contains("as in effect")
+        || window.contains("as it existed before")
+        || window.contains("as it existed prior")
+        || window.contains("as in effect prior")
         || window.contains("was in effect")
         || window.contains("were in effect")
         || window.contains("in effect before")
         || window.contains("in effect on the day before")
         || window.contains("prior to repeal")
+        || window.contains("prior to the repeal")
         || window.contains("prior to its repeal")
         || window.contains("before its repeal")
+        || window.contains("before the repeal")
         || window.contains("before the date of repeal")
         || window.contains("formerly ")
 }

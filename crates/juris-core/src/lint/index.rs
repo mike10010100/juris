@@ -82,6 +82,19 @@ pub struct CorpusIndex {
     pub dups: Vec<(String, String, String)>,
 }
 
+/// Reverse cross-title citation entry used to detect `L010` silent redirections in titles a bill
+/// did not directly amend (e.g., `39 U.S.C. § 1003(b)` citing `5 U.S.C. § 401(1)`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CrossTitleBackref {
+    /// Citing provision URI in a foreign U.S. Code title.
+    pub s: String,
+    /// Display text inside `<ref>`.
+    pub d: String,
+    /// Short prose snippet of the citing provision for Ramseyer display.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub sn: String,
+}
+
 /// Manifest file (`manifest.json`) describing a sharded per-title U.S. Code index directory.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ShardedIndexManifest {
@@ -95,6 +108,9 @@ pub struct ShardedIndexManifest {
     pub total_refs: usize,
     /// Map from canonical title key (`"22"`, `"42"`, `"5a"`) to relative shard filename (`"t22.jidx.json"`).
     pub shards: BTreeMap<String, String>,
+    /// Optional relative filename for cross-title reverse citation map (`"backrefs.jidx.json"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backrefs_file: Option<String>,
 }
 
 /// Lightweight cross-title status registry used for full-Code cross-title citation checking.
@@ -134,9 +150,22 @@ impl GlobalStatusIndex {
         if let Some(&st) = self.statuses.get(target_id) {
             return Some(st);
         }
-        // Check collapsed OLRC ranges (e.g., `/us/usc/t45/s761...769c`)
+        // Resolve en-dash / hyphen section range hrefs (including OLRC truncated range hrefs
+        // such as `/us/usc/t42/s12112–121` or `/us/usc/t37/s551–558`) when the start section exists.
         let sec_id = crate::xml_ingest::section_prefix(target_id);
         if let Some((title_prefix, sec_num)) = sec_id.rsplit_once("/s") {
+            if let Some((start_sec, end_sec)) = sec_num.split_once(['\u{2013}', '-'])
+                && !start_sec.is_empty()
+                && !end_sec.is_empty()
+                && start_sec.bytes().next().is_some_and(|b| b.is_ascii_digit())
+                && end_sec.bytes().next().is_some_and(|b| b.is_ascii_digit())
+            {
+                let start_id = format!("{title_prefix}/s{start_sec}");
+                if let Some(&st) = self.statuses.get(&start_id) {
+                    return Some(st);
+                }
+            }
+            // Check collapsed OLRC ranges (e.g., `/us/usc/t45/s761...769c`)
             let target_num = sec_num.bytes().take_while(u8::is_ascii_digit).count();
             if target_num > 0
                 && let Ok(n) = sec_num[..target_num].parse::<u64>()
@@ -301,10 +330,34 @@ pub fn build_usc_index(
         std::fs::create_dir_all(out_path)
             .map_err(|e| format!("failed to create `{}`: {e}", out_path.display()))?;
         let mut shards = BTreeMap::new();
+        let mut backrefs: BTreeMap<String, Vec<CrossTitleBackref>> = BTreeMap::new();
         let mut total_provisions = 0usize;
         let mut total_refs = 0usize;
         for (key, xml_path) in &title_files {
             let corpus = parse_xml_file(xml_path, &[]).map_err(|e| e.to_string())?;
+            for node in corpus.provisions.values() {
+                if !node.status.is_in_force() {
+                    continue;
+                }
+                let src_title = title_scope_of(&node.id);
+                for xref in &node.cross_refs {
+                    if xref.kind == CrossRefKind::ExplicitHref
+                        && xref.target_id.starts_with("/us/usc/t")
+                    {
+                        let tgt_title = title_scope_of(&xref.target_id);
+                        if !src_title.is_empty() && !tgt_title.is_empty() && src_title != tgt_title
+                        {
+                            backrefs.entry(xref.target_id.clone()).or_default().push(
+                                CrossTitleBackref {
+                                    s: node.id.clone(),
+                                    d: xref.display_text.clone(),
+                                    sn: truncate_snippet(&node.text, 180),
+                                },
+                            );
+                        }
+                    }
+                }
+            }
             let idx = CorpusIndex::from_corpus(&corpus);
             total_provisions += idx.p.len();
             total_refs += idx.r.len();
@@ -315,12 +368,19 @@ pub fn build_usc_index(
                 .map_err(|e| format!("failed to write `{}`: {e}", shard_path.display()))?;
             shards.insert(key.clone(), shard_name);
         }
+        let backrefs_name = "backrefs.jidx.json".to_string();
+        let bpath = out_path.join(&backrefs_name);
+        let bjson = serde_json::to_string(&backrefs).map_err(|e| e.to_string())?;
+        std::fs::write(&bpath, bjson)
+            .map_err(|e| format!("failed to write `{}`: {e}", bpath.display()))?;
+
         let manifest = ShardedIndexManifest {
             version: 1,
             title_count: shards.len(),
             total_provisions,
             total_refs,
             shards,
+            backrefs_file: Some(backrefs_name),
         };
         let mpath = out_path.join("manifest.json");
         let mjson = serde_json::to_string_pretty(&manifest).map_err(|e| e.to_string())?;
@@ -340,6 +400,7 @@ pub fn build_usc_index(
             total_provisions: idx.p.len(),
             total_refs: idx.r.len(),
             shards: BTreeMap::new(),
+            backrefs_file: None,
         };
         let json = serde_json::to_string(&idx).map_err(|e| e.to_string())?;
         std::fs::write(out_path, json)
@@ -394,6 +455,39 @@ pub fn load_corpus_from_index(
             .collect();
         Ok((loaded, idx.to_corpus()))
     }
+}
+
+/// Load the optional cross-title reverse citation table (`backrefs.jidx.json`) from a sharded
+/// index directory. Returns an empty map for single-file indexes or older sharded manifests.
+pub fn load_backrefs_from_index(
+    index_path: &Path,
+) -> Result<BTreeMap<String, Vec<CrossTitleBackref>>, String> {
+    if !index_path.is_dir() {
+        return Ok(BTreeMap::new());
+    }
+    let mpath = index_path.join("manifest.json");
+    let raw = std::fs::read_to_string(&mpath)
+        .map_err(|e| format!("failed to read `{}`: {e}", mpath.display()))?;
+    let manifest: ShardedIndexManifest = serde_json::from_str(&raw)
+        .map_err(|e| format!("invalid sharded index manifest `{}`: {e}", mpath.display()))?;
+    let Some(bf) = manifest.backrefs_file else {
+        return Ok(BTreeMap::new());
+    };
+    let bpath = index_path.join(bf);
+    if !bpath.exists() {
+        return Ok(BTreeMap::new());
+    }
+    let braw = std::fs::read_to_string(&bpath)
+        .map_err(|e| format!("failed to read `{}`: {e}", bpath.display()))?;
+    serde_json::from_str(&braw)
+        .map_err(|e| format!("invalid backrefs JSON `{}`: {e}", bpath.display()))
+}
+
+fn title_scope_of(uri: &str) -> &str {
+    let Some(rest) = uri.strip_prefix("/us/usc/t") else {
+        return "";
+    };
+    rest.split('/').next().unwrap_or("")
 }
 
 fn truncate_snippet(text: &str, max_chars: usize) -> String {
