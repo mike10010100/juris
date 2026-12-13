@@ -255,6 +255,39 @@ pub struct ProvisionNode {
     pub source_file: String,
 }
 
+/// Kind of statutory dependency connecting an eCFR regulation to the U.S. Code.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub enum CfrUscEdgeKind {
+    /// Delegated statutory authority declared in an eCFR `<AUTH>` header (e.g., `Authority: 29 U.S.C. 201-219`).
+    AuthorityGrant,
+    /// Operative statutory cross-reference inside a `<DIV8>` CFR section's regulatory text.
+    RegulatoryCitation,
+}
+
+impl std::fmt::Display for CfrUscEdgeKind {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::AuthorityGrant => write!(f, "authority-grant"),
+            Self::RegulatoryCitation => write!(f, "regulatory-citation"),
+        }
+    }
+}
+
+/// Directed statutory → regulatory dependency edge linking an eCFR Part or Section to a U.S. Code URI.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct CfrUscEdge {
+    /// Canonical eCFR Part or Section URI (e.g., `"/us/cfr/t16/pt1"` or `"/us/cfr/t29/s541.600"`).
+    pub cfr_node: String,
+    /// Human-readable Part/Section heading (e.g., `"PART 1—GENERAL PROCEDURES"`).
+    pub cfr_heading: String,
+    /// Canonical U.S. Code URI (e.g., `"/us/usc/t15/s46"` or `"/us/usc/t29/s207/a"`).
+    pub usc_target: String,
+    /// Raw citation phrase extracted from eCFR XML (e.g., `"15 U.S.C. 46"`).
+    pub raw_cite: String,
+    /// Whether this edge comes from an `<AUTH>` delegation grant or operative regulatory text.
+    pub kind: CfrUscEdgeKind,
+}
+
 /// An indexed statutory corpus loaded from one or more official XML files.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StatutoryCorpus {
@@ -277,6 +310,9 @@ pub struct StatutoryCorpus {
     /// collapsed repealed/omitted ranges such as `/us/usc/t45/s761...769c`.
     #[serde(default)]
     pub range_sections: Vec<(String, String, String, String)>,
+    /// Extracted eCFR `<AUTH>` authority grants and CFR→U.S.C. citations (empty for non-eCFR corpora).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub cfr_usc_edges: Vec<CfrUscEdge>,
 }
 
 impl StatutoryCorpus {
@@ -291,6 +327,7 @@ impl StatutoryCorpus {
             section_order: Vec::new(),
             duplicate_ids: Vec::new(),
             range_sections: Vec::new(),
+            cfr_usc_edges: Vec::new(),
         }
     }
 
@@ -314,6 +351,7 @@ impl StatutoryCorpus {
         }
         self.duplicate_ids.extend(other.duplicate_ids);
         self.range_sections.extend(other.range_sections);
+        self.cfr_usc_edges.extend(other.cfr_usc_edges);
         for (id, node) in other.provisions {
             self.provisions.insert(id, node);
         }
@@ -478,6 +516,13 @@ fn parse_xml_reader<R: std::io::BufRead>(
     let mut ecfr_title_num = String::new();
     let mut in_ecfr_title_idno = false;
     let mut in_ecfr_div8 = false;
+    let mut ecfr_part_id = String::new();
+    let mut ecfr_part_head = String::new();
+    let mut in_ecfr_part_head = false;
+    let mut in_ecfr_auth = false;
+    let mut ecfr_auth_buf = String::new();
+    let mut ecfr_auth_owner = String::new();
+    let mut ecfr_auth_heading = String::new();
     let mut is_public_law = false;
     let mut full_title_loaded = false;
     let mut title_scope: Option<String> = None;
@@ -592,6 +637,61 @@ fn parse_xml_reader<R: std::io::BufRead>(
                     continue;
                 }
 
+                // eCFR Part (<DIV5 N="1" TYPE="PART">) and <AUTH> statutory authority header
+                if corpus.schema == XmlSchemaKind::Ecfr {
+                    if tag == "DIV5" {
+                        let part_n = attr_value(&e, "N").map_or_default(|n| clean_num(&n));
+                        let tnum = if ecfr_title_num.is_empty() {
+                            "0"
+                        } else {
+                            ecfr_title_num.as_str()
+                        };
+                        ecfr_part_id = if part_n.is_empty() {
+                            format!("/us/cfr/t{tnum}")
+                        } else {
+                            format!("/us/cfr/t{tnum}/pt{part_n}")
+                        };
+                        ecfr_part_head.clear();
+                        in_ecfr_part_head = false;
+                        buf.clear();
+                        continue;
+                    }
+                    if tag == "HEAD"
+                        && !in_ecfr_div8
+                        && !ecfr_part_id.is_empty()
+                        && ecfr_part_head.is_empty()
+                    {
+                        in_ecfr_part_head = true;
+                        buf.clear();
+                        continue;
+                    }
+                    if tag == "AUTH" {
+                        in_ecfr_auth = true;
+                        ecfr_auth_buf.clear();
+                        if in_ecfr_div8 && let Some(top) = stack.last() {
+                            ecfr_auth_owner.clone_from(&top.node.id);
+                            ecfr_auth_heading = top
+                                .node
+                                .heading
+                                .clone()
+                                .unwrap_or_else(|| format!("§ {}", top.node.num));
+                        } else if !ecfr_part_id.is_empty() {
+                            ecfr_auth_owner.clone_from(&ecfr_part_id);
+                            ecfr_auth_heading = normalize_ws(&ecfr_part_head);
+                        } else {
+                            let tnum = if ecfr_title_num.is_empty() {
+                                "0"
+                            } else {
+                                ecfr_title_num.as_str()
+                            };
+                            ecfr_auth_owner = format!("/us/cfr/t{tnum}");
+                            ecfr_auth_heading = format!("Title {tnum} CFR");
+                        }
+                        buf.clear();
+                        continue;
+                    }
+                }
+
                 // eCFR section (<DIV8 N="§ 123.4" TYPE="SECTION">)
                 if corpus.schema == XmlSchemaKind::Ecfr && tag == "DIV8" {
                     let raw_n = attr_value(&e, "N").unwrap_or_default();
@@ -629,6 +729,41 @@ fn parse_xml_reader<R: std::io::BufRead>(
                     }
                     buf.clear();
                     continue;
+                }
+
+                if corpus.schema == XmlSchemaKind::Ecfr {
+                    if tag == "HEAD" && in_ecfr_part_head {
+                        in_ecfr_part_head = false;
+                        ecfr_part_head = normalize_ws(&ecfr_part_head);
+                        buf.clear();
+                        continue;
+                    }
+                    if tag == "AUTH" && in_ecfr_auth {
+                        in_ecfr_auth = false;
+                        let auth_text = normalize_ws(&ecfr_auth_buf);
+                        if !ecfr_auth_owner.is_empty() {
+                            let mut seen = BTreeSet::new();
+                            for (usc_target, raw_cite) in extract_usc_cites_from_prose(&auth_text) {
+                                if seen.insert(usc_target.clone()) {
+                                    corpus.cfr_usc_edges.push(CfrUscEdge {
+                                        cfr_node: ecfr_auth_owner.clone(),
+                                        cfr_heading: ecfr_auth_heading.clone(),
+                                        usc_target,
+                                        raw_cite,
+                                        kind: CfrUscEdgeKind::AuthorityGrant,
+                                    });
+                                }
+                            }
+                        }
+                        ecfr_auth_buf.clear();
+                        buf.clear();
+                        continue;
+                    }
+                    if tag == "DIV5" {
+                        ecfr_part_id.clear();
+                        ecfr_part_head.clear();
+                        in_ecfr_part_head = false;
+                    }
                 }
 
                 if in_ecfr_div8 {
@@ -842,6 +977,14 @@ fn parse_xml_reader<R: std::io::BufRead>(
                         }
                     }
                 }
+                if in_ecfr_part_head {
+                    ecfr_part_head.push_str(&text);
+                }
+                if in_ecfr_auth {
+                    ecfr_auth_buf.push_str(&text);
+                    buf.clear();
+                    continue;
+                }
                 if in_dc_title || in_official_title {
                     dc_title_buf.push_str(&text);
                 }
@@ -987,6 +1130,41 @@ fn parse_xml_reader<R: std::io::BufRead>(
                     }
                     buf.clear();
                     continue;
+                }
+
+                if corpus.schema == XmlSchemaKind::Ecfr {
+                    if tag == "HEAD" && in_ecfr_part_head {
+                        in_ecfr_part_head = false;
+                        ecfr_part_head = normalize_ws(&ecfr_part_head);
+                        buf.clear();
+                        continue;
+                    }
+                    if tag == "AUTH" && in_ecfr_auth {
+                        in_ecfr_auth = false;
+                        let auth_text = normalize_ws(&ecfr_auth_buf);
+                        if !ecfr_auth_owner.is_empty() {
+                            let mut seen = BTreeSet::new();
+                            for (usc_target, raw_cite) in extract_usc_cites_from_prose(&auth_text) {
+                                if seen.insert(usc_target.clone()) {
+                                    corpus.cfr_usc_edges.push(CfrUscEdge {
+                                        cfr_node: ecfr_auth_owner.clone(),
+                                        cfr_heading: ecfr_auth_heading.clone(),
+                                        usc_target,
+                                        raw_cite,
+                                        kind: CfrUscEdgeKind::AuthorityGrant,
+                                    });
+                                }
+                            }
+                        }
+                        ecfr_auth_buf.clear();
+                        buf.clear();
+                        continue;
+                    }
+                    if tag == "DIV5" {
+                        ecfr_part_id.clear();
+                        ecfr_part_head.clear();
+                        in_ecfr_part_head = false;
+                    }
                 }
 
                 if in_ecfr_div8 {
@@ -1354,7 +1532,7 @@ fn finalize_node(
         );
     }
 
-    // Extract intra-title `§ <part>.<section>` cross-references from eCFR regulatory prose.
+    // Extract intra-title `§ <part>.<section>` and U.S.C. cross-references from eCFR regulatory prose.
     if corpus.schema == XmlSchemaKind::Ecfr && !ecfr_title_num.is_empty() {
         extract_ecfr_section_refs(
             ecfr_title_num,
@@ -1362,6 +1540,34 @@ fn finalize_node(
             &open.node.text,
             &mut open.node.cross_refs,
         );
+        let heading = open
+            .node
+            .heading
+            .clone()
+            .unwrap_or_else(|| format!("§ {}", open.node.num));
+        let mut seen_usc = BTreeSet::new();
+        for (usc_target, raw_cite) in extract_usc_cites_from_prose(&open.node.text) {
+            if seen_usc.insert(usc_target.clone()) {
+                corpus.cfr_usc_edges.push(CfrUscEdge {
+                    cfr_node: open.node.id.clone(),
+                    cfr_heading: heading.clone(),
+                    usc_target: usc_target.clone(),
+                    raw_cite: raw_cite.clone(),
+                    kind: CfrUscEdgeKind::RegulatoryCitation,
+                });
+                // Skip expanded section ranges (e.g., `42 U.S.C. 4151-4157`) when checking
+                // individual repealed status in `lint_corpus`, while keeping them in `cfr_usc_edges`
+                // for downstream bill-impact tracking.
+                if !raw_cite.contains('-') && !raw_cite.contains('\u{2013}') {
+                    open.node.cross_refs.push(CrossRef {
+                        raw_href: raw_cite.clone(),
+                        target_id: usc_target,
+                        display_text: raw_cite,
+                        kind: CrossRefKind::ExplicitHref,
+                    });
+                }
+            }
+        }
     }
 
     let id = open.node.id.clone();
@@ -1629,6 +1835,205 @@ fn is_external_amendment_clause(lower: &str) -> bool {
         || lower.starts_with("in paragraph (")
         || lower.starts_with("in subsection (")
         || lower.starts_with("in clause (")
+}
+
+/// Extract explicit U.S. Code citations (`<title> U.S.C. <sec>[(sub)...]`, ranges like
+/// `15 U.S.C. 41-58`, and lists like `41 U.S.C. 38 and 39`) from eCFR `<AUTH>` headers or prose.
+///
+/// Skips statutory notes (`5 U.S.C. 601 note`) and appendix titles (`5 U.S.C. appendix`).
+pub fn extract_usc_cites_from_prose(text: &str) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    let bytes = text.as_bytes();
+    let mut search_from = 0usize;
+
+    while let Some(rel) = text[search_from..].find("U.S.C.") {
+        let marker_pos = search_from + rel;
+        search_from = marker_pos + "U.S.C.".len();
+
+        // Walk backward before "U.S.C." to capture the title number (1..=54)
+        let before = text[..marker_pos].trim_end();
+        let title_digits: String = before
+            .chars()
+            .rev()
+            .take_while(char::is_ascii_digit)
+            .collect::<String>()
+            .chars()
+            .rev()
+            .collect();
+        let Ok(title_num) = title_digits.parse::<u16>() else {
+            continue;
+        };
+        if title_num == 0 || title_num > 54 {
+            continue;
+        }
+
+        // Scan forward after "U.S.C." for one or more section references (comma/`and`-separated)
+        let mut cur = marker_pos + "U.S.C.".len();
+        // Skip optional whitespace and section symbol (`§`, `§§`, `sec.`, `secs.`)
+        loop {
+            while cur < bytes.len() && bytes[cur].is_ascii_whitespace() {
+                cur += 1;
+            }
+            if let Some(rest) = text[cur..].strip_prefix("§§") {
+                cur = text.len() - rest.len();
+            } else if let Some(rest) = text[cur..].strip_prefix('§') {
+                cur = text.len() - rest.len();
+            } else {
+                break;
+            }
+        }
+
+        let mut list_items = 0usize;
+        while cur < bytes.len() && list_items < 16 {
+            while cur < bytes.len() && bytes[cur].is_ascii_whitespace() {
+                cur += 1;
+            }
+            if cur >= bytes.len() {
+                break;
+            }
+            let rem = &text[cur..];
+            let rem_lower = rem.to_ascii_lowercase();
+            // Skip `appendix` / `app.` / `ch.` / `chapter`
+            if rem_lower.starts_with("app")
+                || rem_lower.starts_with("chapter")
+                || rem_lower.starts_with("ch.")
+                || rem_lower.starts_with("et seq")
+                || rem_lower.starts_with("note")
+            {
+                break;
+            }
+            if !rem.as_bytes()[0].is_ascii_digit() {
+                break;
+            }
+
+            // Parse section number token (e.g., `46`, `57a`, `207`, `41-58`, `201–219`, `300c-9`)
+            let tok_start = cur;
+            let mut tok_end = cur;
+            while tok_end < bytes.len() {
+                let ch = text[tok_end..].chars().next().unwrap_or(' ');
+                if ch.is_ascii_alphanumeric() || ch == '-' || ch == '\u{2013}' {
+                    tok_end += ch.len_utf8();
+                } else {
+                    break;
+                }
+            }
+            let sec_tok = text[tok_start..tok_end].trim_end_matches(['-', '\u{2013}']);
+            if sec_tok.is_empty() {
+                break;
+            }
+            cur = tok_end;
+
+            // Capture optional immediate parenthetical subdivisions like `(a)(1)`
+            let mut subs: Vec<String> = Vec::new();
+            let sub_start = cur;
+            while let Some(after_open) = text[cur..].strip_prefix('(') {
+                let Some(close) = after_open.find(')') else {
+                    break;
+                };
+                let seg = after_open[..close].trim();
+                if seg.is_empty()
+                    || seg.len() > 5
+                    || !seg.chars().all(|c| c.is_ascii_alphanumeric())
+                    || (seg.len() == 4 && seg.bytes().all(|b| b.is_ascii_digit()))
+                {
+                    // Do not capture parenthetical years like `(1988)` as subdivisions!
+                    break;
+                }
+                subs.push(seg.to_string());
+                cur += 1 + close + 1;
+            }
+            let sub_text = &text[sub_start..cur];
+
+            // Skip statutory `note` immediately following the section (e.g., `5 U.S.C. 601 note`)
+            let after_ws = text[cur..].trim_start();
+            let after_lower = after_ws.to_ascii_lowercase();
+            let is_note = after_lower
+                .strip_prefix("notes")
+                .or_else(|| after_lower.strip_prefix("note"))
+                .is_some_and(|r| {
+                    r.is_empty() || r.chars().next().is_some_and(|c| !c.is_ascii_alphanumeric())
+                });
+            if !is_note {
+                // Check if `sec_tok` is a pure numeric range (e.g., `41-58` or `201–219`)
+                if subs.is_empty()
+                    && let Some((lo_s, hi_s)) = sec_tok.split_once(['-', '\u{2013}'])
+                    && !lo_s.is_empty()
+                    && !hi_s.is_empty()
+                    && lo_s.bytes().all(|b| b.is_ascii_digit())
+                    && hi_s.bytes().all(|b| b.is_ascii_digit())
+                    && let (Ok(lo), Ok(hi)) = (lo_s.parse::<u64>(), hi_s.parse::<u64>())
+                    && hi > lo
+                {
+                    let raw_cite = format!("{title_num} U.S.C. {sec_tok}");
+                    if hi - lo <= 64 {
+                        for n in lo..=hi {
+                            out.push((format!("/us/usc/t{title_num}/s{n}"), raw_cite.clone()));
+                        }
+                    } else {
+                        out.push((format!("/us/usc/t{title_num}/s{lo}"), raw_cite.clone()));
+                        out.push((format!("/us/usc/t{title_num}/s{hi}"), raw_cite));
+                    }
+                } else {
+                    let mut uri = format!("/us/usc/t{title_num}/s{sec_tok}");
+                    for s in &subs {
+                        uri.push('/');
+                        uri.push_str(s);
+                    }
+                    let raw_cite = format!("{title_num} U.S.C. {sec_tok}{sub_text}");
+                    out.push((uri, raw_cite));
+                }
+            }
+
+            list_items += 1;
+
+            // Continue scanning comma / `and` list for same title (e.g. `41 U.S.C. 38 and 39`, `15 U.S.C. 46, 57a`)
+            let next_rem = &text[cur..];
+            let has_other_cite_soon = |s: &str| {
+                // Reject when the digits start another citation body (e.g., `5 U.S.C.`, `29 CFR`,
+                // `79 FR`, `110 Stat.`, `Pub. L.`), never crossing `;` into the next clause.
+                let clause = s.split([';', ')', '.']).next().unwrap_or(s);
+                let after_digits = clause.trim_start_matches(|c: char| c.is_ascii_digit());
+                let al = after_digits.trim_start().to_ascii_lowercase();
+                al.starts_with("u.s.c")
+                    || al.starts_with("cfr")
+                    || al.starts_with("c.f.r")
+                    || al.starts_with("fr ")
+                    || al.starts_with("f.r.")
+                    || al.starts_with("stat")
+                    || al.starts_with("pub")
+                    || al.starts_with("p.l.")
+                    || al.starts_with("part ")
+            };
+            if let Some(after_comma) = next_rem.strip_prefix(',') {
+                let trimmed = after_comma.trim_start();
+                let next_lower = trimmed.to_ascii_lowercase();
+                if let Some(after_and) = next_lower.strip_prefix("and ") {
+                    let cand = after_and.trim_start();
+                    if cand.starts_with(|c: char| c.is_ascii_digit()) && !has_other_cite_soon(cand)
+                    {
+                        cur = text.len() - trimmed.len() + 4;
+                        continue;
+                    }
+                } else if trimmed.starts_with(|c: char| c.is_ascii_digit())
+                    && !has_other_cite_soon(trimmed)
+                {
+                    cur = text.len() - trimmed.len();
+                    continue;
+                }
+            } else if next_rem.to_ascii_lowercase().starts_with(" and ") {
+                let after_and = &next_rem[5..];
+                let trimmed = after_and.trim_start();
+                if trimmed.starts_with(|c: char| c.is_ascii_digit())
+                    && !has_other_cite_soon(trimmed)
+                {
+                    cur = text.len() - trimmed.len();
+                    continue;
+                }
+            }
+            break;
+        }
+    }
+    out
 }
 
 /// Extract intra-title CFR section citations (e.g., `"§ 541.600"`, `"§ 312.5(b)"`) from eCFR prose.

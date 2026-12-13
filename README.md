@@ -162,10 +162,11 @@ cargo build --release
 # Generate a plain-English attorney review packet & decision tables (Markdown or printable HTML)
 ./target/release/juris report examples/08_us_tax_benefit_cliff_stack --format html --output review_brief.html
 
-# Build a compact sharded structural index of the full 58-title U.S. Code (~18 s once), then lint bills in < 0.5 s!
-# ./target/release/juris index --usc-dir ./usc_all --output ./usc_index --sharded
-# ./target/release/juris lint --index ./usc_index --bill BILLS-119hr9086eh.xml
-# ./target/release/juris lint --index ./usc_index --congress 119/hr/9086/eh
+# Build a compact 3-layer sharded index (58 U.S. Code titles + eCFR `<AUTH>` & CFR→U.S.C. links), then lint bills or run Congress CI
+# ./target/release/juris index --usc-dir ./usc_all --ecfr-dir ./ecfr --output ./usc_index --sharded
+# ./target/release/juris lint --index ./usc_index --bill BILLS-119hr4465eh.xml
+# ./target/release/juris lint --ecfr-dir ./ecfr --usc-dir ./usc_all
+# ./target/release/juris watch --index ./usc_index --congress 119 --session 2 --limit 40 --output-dir ./congress-ci
 # ./target/release/juris lint --usc-dir ./usc_all --cross-title --report-md usc_crosstitle_audit.md
 # ./target/release/juris lint draft_bill.docx   # Word .docx or Akoma Ntoso XML directly
 
