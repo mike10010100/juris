@@ -7,8 +7,10 @@ license.workspace = true
 [dependencies]
 juris-syntax.workspace = true
 serde.workspace = true
+serde_json.workspace = true
 toml.workspace = true
 quick-xml.workspace = true
+miniz_oxide.workspace = true
 thiserror.workspace = true
 
 [dev-dependencies]

@@ -1,0 +1,459 @@
+//! Compact structural U.S. Code index (`juris index`) and cross-title status index.
+//!
+//! Compresses multi-hundred-megabyte OLRC USLM XML directories into lightweight JSON indexes
+//! (either a single file or a per-title sharded directory suitable for static web hosting and
+//! sub-second CLI bill linting without keeping 700 MB of raw XML on disk).
+
+use crate::xml_ingest::{
+    CrossRef, CrossRefKind, ProvisionNode, ProvisionStatus, StatutoryCorpus, SubdivisionKind,
+    XmlSchemaKind, parse_xml_file,
+};
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
+
+/// Compact single-provision entry inside a [`CorpusIndex`].
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CompactProvision {
+    /// Canonical provision URI (e.g., `"/us/usc/t22/s3902/3"`).
+    pub id: String,
+    /// Immediate parent URI, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub p: Option<String>,
+    /// Short subdivision kind code (`"T"`, `"S"`, `"u"`, `"p"`, `"sp"`, `"c"`, `"sc"`, `"i"`, `"si"`).
+    pub k: String,
+    /// Clean designation (`"3902"`, `"3"`, `"a"`).
+    pub n: String,
+    /// Status code (`"A"` = `InForce`, `"R"` = `Repealed`, `"V"` = `Reserved`, `"O"` = `Omitted`, `"X"` = `Transferred`).
+    #[serde(
+        default = "default_status_code",
+        skip_serializing_if = "is_active_code"
+    )]
+    pub st: String,
+    /// Optional short heading.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub h: Option<String>,
+    /// Short prose snippet (up to 240 chars) for Ramseyer Before/After display.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub sn: String,
+    /// Whether this provision carries trailing continuation (`"matter following"`) text.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub cont: bool,
+}
+
+fn default_status_code() -> String {
+    "A".to_string()
+}
+
+fn is_active_code(s: &str) -> bool {
+    s == "A"
+}
+
+/// Compact explicit cross-reference edge `(site, target_id, display_text)`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CompactRef {
+    /// Originating provision URI.
+    pub s: String,
+    /// Target provision URI.
+    pub t: String,
+    /// Display text inside `<ref>` or prose.
+    pub d: String,
+}
+
+/// Compact structural index for one or more statutory titles.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CorpusIndex {
+    /// Index schema version (`1`).
+    pub v: u32,
+    /// Corpus display title.
+    pub t: String,
+    /// Loaded scope prefixes (e.g., `["/us/usc/t22"]`).
+    pub sc: Vec<String>,
+    /// Compact indexed provisions in deterministic order.
+    pub p: Vec<CompactProvision>,
+    /// Outgoing explicit cross-references.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub r: Vec<CompactRef>,
+    /// Collapsed repealed/omitted OLRC section ranges `(title_prefix, start, end, node_id)`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub rg: Vec<(String, String, String, String)>,
+    /// Duplicate sibling IDs preserved from the source corpus `(parent, dup_id, num)`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub dups: Vec<(String, String, String)>,
+}
+
+/// Manifest file (`manifest.json`) describing a sharded per-title U.S. Code index directory.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ShardedIndexManifest {
+    /// Index schema version (`1`).
+    pub version: u32,
+    /// Total titles indexed.
+    pub title_count: usize,
+    /// Total provisions across all titles.
+    pub total_provisions: usize,
+    /// Total explicit cross-references indexed.
+    pub total_refs: usize,
+    /// Map from canonical title key (`"22"`, `"42"`, `"5a"`) to relative shard filename (`"t22.jidx.json"`).
+    pub shards: BTreeMap<String, String>,
+}
+
+/// Lightweight cross-title status registry used for full-Code cross-title citation checking.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct GlobalStatusIndex {
+    /// Loaded U.S. Code title scope prefixes (e.g., `"/us/usc/t42"`).
+    pub scopes: BTreeSet<String>,
+    /// Canonical provision URI → lifecycle status.
+    pub statuses: BTreeMap<String, ProvisionStatus>,
+    /// Collapsed OLRC section ranges across all titles `(title_prefix, start, end, range_node_id)`.
+    pub range_sections: Vec<(String, String, String, String)>,
+}
+
+impl GlobalStatusIndex {
+    /// Absorb a parsed [`StatutoryCorpus`] into this global status registry.
+    pub fn add_corpus(&mut self, corpus: &StatutoryCorpus) {
+        self.scopes.extend(corpus.loaded_scopes.iter().cloned());
+        for (id, node) in &corpus.provisions {
+            self.statuses.insert(id.clone(), node.status);
+        }
+        self.range_sections
+            .extend(corpus.range_sections.iter().cloned());
+    }
+
+    /// Return `true` if `target_id` belongs to a U.S. Code title present in `scopes`.
+    pub fn is_in_scope(&self, target_id: &str) -> bool {
+        self.scopes.iter().any(|scope| {
+            target_id == scope
+                || target_id
+                    .strip_prefix(scope.as_str())
+                    .is_some_and(|rest| rest.starts_with('/'))
+        })
+    }
+
+    /// Resolve `target_id` directly or via OLRC section-range / inline-run-in ancestor fallback.
+    pub fn resolve_status(&self, target_id: &str) -> Option<ProvisionStatus> {
+        if let Some(&st) = self.statuses.get(target_id) {
+            return Some(st);
+        }
+        // Check collapsed OLRC ranges (e.g., `/us/usc/t45/s761...769c`)
+        let sec_id = crate::xml_ingest::section_prefix(target_id);
+        if let Some((title_prefix, sec_num)) = sec_id.rsplit_once("/s") {
+            let target_num = sec_num.bytes().take_while(u8::is_ascii_digit).count();
+            if target_num > 0
+                && let Ok(n) = sec_num[..target_num].parse::<u64>()
+            {
+                for (tp, start, end, range_id) in &self.range_sections {
+                    if tp == title_prefix {
+                        let s_digits = start.bytes().take_while(u8::is_ascii_digit).count();
+                        let e_digits = end.bytes().take_while(u8::is_ascii_digit).count();
+                        if let (Ok(lo), Ok(hi)) = (
+                            start[..s_digits].parse::<u64>(),
+                            end[..e_digits].parse::<u64>(),
+                        ) && n >= lo
+                            && n <= hi
+                            && let Some(&st) = self.statuses.get(range_id)
+                        {
+                            return Some(st);
+                        }
+                    }
+                }
+            }
+        }
+        // Check if parent section exists and target is a deeper subdivision (inline run-in or repealed section)
+        if sec_id != target_id
+            && let Some(&sec_st) = self.statuses.get(sec_id)
+            && !sec_st.is_in_force()
+        {
+            return Some(sec_st);
+        }
+        None
+    }
+}
+
+impl CorpusIndex {
+    /// Build a compact [`CorpusIndex`] from an ingested [`StatutoryCorpus`].
+    pub fn from_corpus(corpus: &StatutoryCorpus) -> Self {
+        let mut provisions = Vec::with_capacity(corpus.provisions.len());
+        let mut refs = Vec::new();
+        for node in corpus.provisions.values() {
+            provisions.push(CompactProvision {
+                id: node.id.clone(),
+                p: node.parent_id.clone(),
+                k: kind_to_code(node.kind).to_string(),
+                n: node.num.clone(),
+                st: status_to_code(node.status).to_string(),
+                h: node.heading.clone(),
+                sn: truncate_snippet(&node.text, 240),
+                cont: !node.continuation_text.trim().is_empty(),
+            });
+            for xref in &node.cross_refs {
+                if xref.kind == CrossRefKind::ExplicitHref
+                    && (xref.target_id.starts_with("/us/usc/")
+                        || xref.target_id.starts_with("/us/cfr/"))
+                {
+                    refs.push(CompactRef {
+                        s: node.id.clone(),
+                        t: xref.target_id.clone(),
+                        d: xref.display_text.clone(),
+                    });
+                }
+            }
+        }
+        Self {
+            v: 1,
+            t: corpus.title.clone(),
+            sc: corpus.loaded_scopes.iter().cloned().collect(),
+            p: provisions,
+            r: refs,
+            rg: corpus.range_sections.clone(),
+            dups: corpus.duplicate_ids.clone(),
+        }
+    }
+
+    /// Reconstruct a [`StatutoryCorpus`] ready for bill-amendment simulation and Ramseyer diffs.
+    pub fn to_corpus(&self) -> StatutoryCorpus {
+        let mut corpus = StatutoryCorpus::new(&self.t, XmlSchemaKind::Uslm);
+        corpus.loaded_scopes = self.sc.iter().cloned().collect();
+        corpus.range_sections.clone_from(&self.rg);
+        corpus.duplicate_ids.clone_from(&self.dups);
+
+        for cp in &self.p {
+            let kind = code_to_kind(&cp.k);
+            let status = code_to_status(&cp.st);
+            if kind == SubdivisionKind::Section {
+                corpus.section_order.push(cp.id.clone());
+            }
+            corpus.provisions.insert(
+                cp.id.clone(),
+                ProvisionNode {
+                    id: cp.id.clone(),
+                    parent_id: cp.p.clone(),
+                    kind,
+                    num: cp.n.clone(),
+                    heading: cp.h.clone(),
+                    status,
+                    text: cp.sn.clone(),
+                    continuation_text: if cp.cont {
+                        "[continuation prose present]".to_string()
+                    } else {
+                        String::new()
+                    },
+                    children: Vec::new(),
+                    child_designations: Vec::new(),
+                    cross_refs: Vec::new(),
+                    quoted_insertions: Vec::new(),
+                    source_file: self.t.clone(),
+                },
+            );
+        }
+
+        // Rebuild parent -> child links in deterministic order
+        for cp in &self.p {
+            if let Some(pid) = &cp.p
+                && let Some(parent) = corpus.provisions.get_mut(pid)
+            {
+                let kind = code_to_kind(&cp.k);
+                parent.children.push(cp.id.clone());
+                parent
+                    .child_designations
+                    .push((kind, cp.n.clone(), cp.id.clone()));
+            }
+        }
+
+        // Reattach outgoing explicit cross-references
+        for cr in &self.r {
+            if let Some(node) = corpus.provisions.get_mut(&cr.s) {
+                node.cross_refs.push(CrossRef {
+                    raw_href: cr.t.clone(),
+                    target_id: cr.t.clone(),
+                    display_text: cr.d.clone(),
+                    kind: CrossRefKind::ExplicitHref,
+                });
+            }
+        }
+
+        corpus
+    }
+}
+
+/// Build a compact index from an OLRC U.S. Code directory (`usc01.xml`..`usc54.xml`).
+///
+/// When `sharded == true`, writes `manifest.json` + one `t<key>.jidx.json` shard per title
+/// inside `out_path` (creating the directory). Otherwise writes a single combined JSON file.
+pub fn build_usc_index(
+    usc_dir: &Path,
+    out_path: &Path,
+    sharded: bool,
+) -> Result<ShardedIndexManifest, String> {
+    let title_files = super::discover_usc_title_files(usc_dir).map_err(|e| {
+        format!(
+            "failed to discover U.S. Code XML files in `{}`: {e}",
+            usc_dir.display()
+        )
+    })?;
+    if title_files.is_empty() {
+        return Err(format!(
+            "no OLRC U.S. Code XML files found in `{}`",
+            usc_dir.display()
+        ));
+    }
+
+    if sharded {
+        std::fs::create_dir_all(out_path)
+            .map_err(|e| format!("failed to create `{}`: {e}", out_path.display()))?;
+        let mut shards = BTreeMap::new();
+        let mut total_provisions = 0usize;
+        let mut total_refs = 0usize;
+        for (key, xml_path) in &title_files {
+            let corpus = parse_xml_file(xml_path, &[]).map_err(|e| e.to_string())?;
+            let idx = CorpusIndex::from_corpus(&corpus);
+            total_provisions += idx.p.len();
+            total_refs += idx.r.len();
+            let shard_name = format!("t{key}.jidx.json");
+            let shard_path = out_path.join(&shard_name);
+            let json = serde_json::to_string(&idx).map_err(|e| e.to_string())?;
+            std::fs::write(&shard_path, json)
+                .map_err(|e| format!("failed to write `{}`: {e}", shard_path.display()))?;
+            shards.insert(key.clone(), shard_name);
+        }
+        let manifest = ShardedIndexManifest {
+            version: 1,
+            title_count: shards.len(),
+            total_provisions,
+            total_refs,
+            shards,
+        };
+        let mpath = out_path.join("manifest.json");
+        let mjson = serde_json::to_string_pretty(&manifest).map_err(|e| e.to_string())?;
+        std::fs::write(&mpath, mjson)
+            .map_err(|e| format!("failed to write `{}`: {e}", mpath.display()))?;
+        Ok(manifest)
+    } else {
+        let mut combined = StatutoryCorpus::new("U.S. Code Compact Index", XmlSchemaKind::Uslm);
+        for xml_path in title_files.values() {
+            let corpus = parse_xml_file(xml_path, &[]).map_err(|e| e.to_string())?;
+            combined.merge(corpus);
+        }
+        let idx = CorpusIndex::from_corpus(&combined);
+        let manifest = ShardedIndexManifest {
+            version: 1,
+            title_count: title_files.len(),
+            total_provisions: idx.p.len(),
+            total_refs: idx.r.len(),
+            shards: BTreeMap::new(),
+        };
+        let json = serde_json::to_string(&idx).map_err(|e| e.to_string())?;
+        std::fs::write(out_path, json)
+            .map_err(|e| format!("failed to write `{}`: {e}", out_path.display()))?;
+        Ok(manifest)
+    }
+}
+
+/// Load a [`StatutoryCorpus`] from either a single `.jidx.json` file or a sharded index directory
+/// (loading only titles in `title_filter` when sharded and `Some`).
+pub fn load_corpus_from_index(
+    index_path: &Path,
+    title_filter: Option<&BTreeSet<String>>,
+) -> Result<(Vec<String>, StatutoryCorpus), String> {
+    if index_path.is_dir() {
+        let mpath = index_path.join("manifest.json");
+        let raw = std::fs::read_to_string(&mpath)
+            .map_err(|e| format!("failed to read `{}`: {e}", mpath.display()))?;
+        let manifest: ShardedIndexManifest = serde_json::from_str(&raw)
+            .map_err(|e| format!("invalid sharded index manifest `{}`: {e}", mpath.display()))?;
+        let mut combined = StatutoryCorpus::new("", XmlSchemaKind::Uslm);
+        let mut loaded = Vec::new();
+        for (key, shard_file) in &manifest.shards {
+            if let Some(filter) = title_filter
+                && !filter.contains(key)
+            {
+                continue;
+            }
+            let spath = index_path.join(shard_file);
+            let sraw = std::fs::read_to_string(&spath)
+                .map_err(|e| format!("failed to read shard `{}`: {e}", spath.display()))?;
+            let idx: CorpusIndex = serde_json::from_str(&sraw)
+                .map_err(|e| format!("invalid shard JSON `{}`: {e}", spath.display()))?;
+            let corpus = idx.to_corpus();
+            if loaded.is_empty() {
+                combined = corpus;
+            } else {
+                combined.merge(corpus);
+            }
+            loaded.push(key.clone());
+        }
+        Ok((loaded, combined))
+    } else {
+        let raw = std::fs::read_to_string(index_path)
+            .map_err(|e| format!("failed to read index `{}`: {e}", index_path.display()))?;
+        let idx: CorpusIndex = serde_json::from_str(&raw)
+            .map_err(|e| format!("invalid index JSON `{}`: {e}", index_path.display()))?;
+        let loaded: Vec<String> = idx
+            .sc
+            .iter()
+            .filter_map(|s| s.strip_prefix("/us/usc/t").map(ToString::to_string))
+            .collect();
+        Ok((loaded, idx.to_corpus()))
+    }
+}
+
+fn truncate_snippet(text: &str, max_chars: usize) -> String {
+    let normalized: String = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    if normalized.chars().count() <= max_chars {
+        normalized
+    } else {
+        let mut out: String = normalized
+            .chars()
+            .take(max_chars.saturating_sub(1))
+            .collect();
+        out.push('…');
+        out
+    }
+}
+
+const fn kind_to_code(k: SubdivisionKind) -> &'static str {
+    match k {
+        SubdivisionKind::Title => "T",
+        SubdivisionKind::Section => "S",
+        SubdivisionKind::Subsection => "u",
+        SubdivisionKind::Paragraph => "p",
+        SubdivisionKind::Subparagraph => "sp",
+        SubdivisionKind::Clause => "c",
+        SubdivisionKind::Subclause => "sc",
+        SubdivisionKind::Item => "i",
+        SubdivisionKind::Subitem => "si",
+    }
+}
+
+fn code_to_kind(code: &str) -> SubdivisionKind {
+    match code {
+        "T" => SubdivisionKind::Title,
+        "S" => SubdivisionKind::Section,
+        "u" => SubdivisionKind::Subsection,
+        "sp" => SubdivisionKind::Subparagraph,
+        "c" => SubdivisionKind::Clause,
+        "sc" => SubdivisionKind::Subclause,
+        "i" => SubdivisionKind::Item,
+        "si" => SubdivisionKind::Subitem,
+        _ => SubdivisionKind::Paragraph,
+    }
+}
+
+const fn status_to_code(st: ProvisionStatus) -> &'static str {
+    match st {
+        ProvisionStatus::InForce => "A",
+        ProvisionStatus::Repealed => "R",
+        ProvisionStatus::Reserved => "V",
+        ProvisionStatus::Omitted => "O",
+        ProvisionStatus::Transferred => "X",
+    }
+}
+
+fn code_to_status(code: &str) -> ProvisionStatus {
+    match code {
+        "R" => ProvisionStatus::Repealed,
+        "V" => ProvisionStatus::Reserved,
+        "O" => ProvisionStatus::Omitted,
+        "X" => ProvisionStatus::Transferred,
+        _ => ProvisionStatus::InForce,
+    }
+}

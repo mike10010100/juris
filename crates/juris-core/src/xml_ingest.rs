@@ -38,7 +38,7 @@ pub enum XmlIngestError {
     },
 }
 
-/// Detected legislative XML schema dialect.
+/// Detected legislative document/XML schema dialect.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum XmlSchemaKind {
     /// Office of the Law Revision Counsel United States Legislative Markup (USLM 1.0/2.0).
@@ -47,6 +47,10 @@ pub enum XmlSchemaKind {
     CongressBill,
     /// Electronic Code of Federal Regulations XML (`<ECFRBRWS>` / `<DIV8>`).
     Ecfr,
+    /// OASIS `LegalDocML` Akoma Ntoso XML (`<akomaNtoso>` — EU, UK, UN, and state legislatures).
+    AkomaNtoso,
+    /// Microsoft Word OOXML legislative/contract draft (`.docx` / `word/document.xml`).
+    Docx,
 }
 
 impl std::fmt::Display for XmlSchemaKind {
@@ -55,6 +59,8 @@ impl std::fmt::Display for XmlSchemaKind {
             Self::Uslm => write!(f, "USLM"),
             Self::CongressBill => write!(f, "CongressBill"),
             Self::Ecfr => write!(f, "eCFR"),
+            Self::AkomaNtoso => write!(f, "AkomaNtoso"),
+            Self::Docx => write!(f, "DOCX"),
         }
     }
 }
@@ -101,10 +107,10 @@ impl SubdivisionKind {
     /// Map an XML local tag name to a [`SubdivisionKind`], if structural.
     pub fn from_xml_tag(tag: &str) -> Option<Self> {
         match tag {
-            "section" => Some(Self::Section),
+            "section" | "article" => Some(Self::Section),
             "subsection" => Some(Self::Subsection),
-            "paragraph" => Some(Self::Paragraph),
-            "subparagraph" => Some(Self::Subparagraph),
+            "paragraph" | "alinea" => Some(Self::Paragraph),
+            "subparagraph" | "point" => Some(Self::Subparagraph),
             "clause" => Some(Self::Clause),
             "subclause" => Some(Self::Subclause),
             "item" => Some(Self::Item),
@@ -480,8 +486,11 @@ fn parse_xml_reader<R: std::io::BufRead>(
             Ok(Event::Start(e)) => {
                 let tag = local_tag_name(e.name().as_ref()).to_string();
 
-                if tag == "bill" {
+                if tag == "bill" && corpus.schema != XmlSchemaKind::AkomaNtoso {
                     corpus.schema = XmlSchemaKind::CongressBill;
+                } else if tag == "akomaNtoso" {
+                    corpus.schema = XmlSchemaKind::AkomaNtoso;
+                    corpus.loaded_scopes.insert("/akn".to_string());
                 } else if tag == "ECFRBRWS"
                     || tag == "DLPSTEXTCLASS"
                     || tag == "DIV1"
@@ -542,7 +551,9 @@ fn parse_xml_reader<R: std::io::BufRead>(
 
                 if tag == "legis-num" {
                     in_legis_num = true;
-                } else if tag == "title" && corpus.schema == XmlSchemaKind::CongressBill {
+                } else if (tag == "title" && corpus.schema == XmlSchemaKind::CongressBill)
+                    || (tag == "docTitle" && corpus.schema == XmlSchemaKind::AkomaNtoso)
+                {
                     in_dc_title = true;
                 } else if tag == "official-title" {
                     in_official_title = true;
@@ -660,7 +671,13 @@ fn parse_xml_reader<R: std::io::BufRead>(
                     let status = attr_value(&e, "status")
                         .map_or(ProvisionStatus::InForce, |s| ProvisionStatus::from_attr(&s));
                     let parent_id = stack.last().map(|o| o.node.id.clone());
-                    let explicit_id = attr_value(&e, "identifier");
+                    let explicit_id = if corpus.schema == XmlSchemaKind::AkomaNtoso {
+                        attr_value(&e, "eId")
+                            .or_else(|| attr_value(&e, "wId"))
+                            .map(|eid| format!("/akn/{}", eid.trim_start_matches('/')))
+                    } else {
+                        attr_value(&e, "identifier")
+                    };
                     let derived_num = explicit_id
                         .as_deref()
                         .and_then(|s| s.rsplit('/').next())
@@ -723,16 +740,24 @@ fn parse_xml_reader<R: std::io::BufRead>(
                             top.capture = NodeCapture::Heading;
                             top.heading_buf.clear();
                         }
-                        "continuation" => {
+                        "continuation" | "wrapUp" => {
                             top.capture = NodeCapture::Continuation;
                         }
-                        "chapeau" | "content" | "p" | "text" | "proviso" => {
+                        "chapeau" | "intro" | "content" | "p" | "text" | "proviso" => {
                             if top.capture != NodeCapture::Continuation {
                                 top.capture = NodeCapture::Text;
                             }
                         }
                         "ref" => {
-                            if let Some(href) = attr_value(&e, "href") {
+                            if let Some(raw_href) = attr_value(&e, "href") {
+                                let href = if corpus.schema == XmlSchemaKind::AkomaNtoso {
+                                    raw_href.strip_prefix('#').map_or_else(
+                                        || raw_href.clone(),
+                                        |frag| format!("/akn/{}", frag.trim_start_matches('/')),
+                                    )
+                                } else {
+                                    raw_href
+                                };
                                 top.active_ref = Some((href, String::new()));
                             }
                         }
@@ -1013,10 +1038,10 @@ fn parse_xml_reader<R: std::io::BufRead>(
                                 top.node.status = detect_status_from_heading(h);
                             }
                         }
-                        "continuation" => {
+                        "continuation" | "wrapUp" => {
                             top.capture = NodeCapture::None;
                         }
-                        "chapeau" | "content" | "p" | "text" | "proviso" => {
+                        "chapeau" | "intro" | "content" | "p" | "text" | "proviso" => {
                             if top.capture == NodeCapture::Text {
                                 top.capture = NodeCapture::None;
                             }
@@ -1046,10 +1071,8 @@ fn parse_xml_reader<R: std::io::BufRead>(
                     }
                 }
 
-                if SubdivisionKind::from_xml_tag(&tag).is_some()
-                    && stack
-                        .last()
-                        .is_some_and(|o| o.node.kind.level_word() == tag)
+                if let Some(end_kind) = SubdivisionKind::from_xml_tag(&tag)
+                    && stack.last().is_some_and(|o| o.node.kind == end_kind)
                     && let Some(mut open) = stack.pop()
                 {
                     resolve_pending_id(&mut open, &bill_slug);
@@ -1893,7 +1916,10 @@ pub fn corpus_to_law_md(corpus: &StatutoryCorpus, options: &IngestOptions) -> St
     };
     let authority = match corpus.schema {
         XmlSchemaKind::Ecfr => "Regulation(Federal)",
-        XmlSchemaKind::Uslm | XmlSchemaKind::CongressBill => "Statute(Federal)",
+        XmlSchemaKind::Uslm
+        | XmlSchemaKind::CongressBill
+        | XmlSchemaKind::AkomaNtoso
+        | XmlSchemaKind::Docx => "Statute(Federal)",
     };
 
     out.push_str("```juris\n");

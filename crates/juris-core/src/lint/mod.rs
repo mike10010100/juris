@@ -10,13 +10,26 @@
 /// Pure bill-amendment English-to-IR parser and intra-bill dependency scheduler.
 pub mod amendment_ir;
 mod corpus;
+/// Act-name to U.S. Code crosswalk engine for non-positive-law federal bills.
+pub mod crosswalk;
+/// Compact structural U.S. Code index (`juris index`) and cross-title status registry.
+pub mod index;
 mod patch_engine;
 
 pub use amendment_ir::{
     AmendmentOp, BillAmendmentPlan, InsertMode, ParsedBillOp, parse_bill_amendments,
+    parse_bill_amendments_with_crosswalk,
 };
-pub use corpus::{lint_checked_program, lint_corpus};
-pub use patch_engine::{lint_bill_against_corpus, lint_bill_against_corpus_with_baseline};
+pub use corpus::{lint_checked_program, lint_corpus, lint_corpus_with_global_index};
+pub use crosswalk::{ActCrosswalk, ActSectionRule};
+pub use index::{
+    CompactProvision, CompactRef, CorpusIndex, GlobalStatusIndex, ShardedIndexManifest,
+    build_usc_index, load_corpus_from_index,
+};
+pub use patch_engine::{
+    lint_bill_against_corpus, lint_bill_against_corpus_with_baseline,
+    lint_bill_against_corpus_with_crosswalk,
+};
 
 use crate::xml_ingest::StatutoryCorpus;
 use serde::{Deserialize, Serialize};
@@ -133,6 +146,18 @@ impl std::fmt::Display for LintKind {
     }
 }
 
+/// Ramseyer-style before/after statutory context attached to bill-amendment lint findings
+/// (such as `L010` silent cross-reference redirections and `L004` duplicate designation collisions).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RamseyerContext {
+    /// Affected provision identifier or label.
+    pub provision: String,
+    /// Existing law excerpt or heading before the bill's edit.
+    pub before: String,
+    /// Resulting law excerpt or heading after the bill's edit.
+    pub after: String,
+}
+
 /// A single structural or drafting defect detected by `juris lint`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LintFinding {
@@ -152,6 +177,9 @@ pub struct LintFinding {
     pub message: String,
     /// Suggested drafting repair, if available.
     pub suggestion: Option<String>,
+    /// Optional Ramseyer-style before/after statutory context.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ramseyer: Option<RamseyerContext>,
 }
 
 /// Complete structural lint report produced by `juris lint`.
@@ -252,6 +280,11 @@ impl LintReport {
             if let Some(s) = &f.suggestion {
                 let _ = writeln!(out, "     fix: {s}");
             }
+            if let Some(ram) = &f.ramseyer {
+                let _ = writeln!(out, "     ramseyer ({}):", ram.provision);
+                let _ = writeln!(out, "       - BEFORE: {}", ram.before);
+                let _ = writeln!(out, "       + AFTER:  {}", ram.after);
+            }
         }
         out
     }
@@ -301,6 +334,25 @@ impl LintReport {
                 target,
                 msg
             );
+        }
+        let ramseyer_items: Vec<&LintFinding> = self
+            .findings
+            .iter()
+            .filter(|f| f.ramseyer.is_some())
+            .collect();
+        if !ramseyer_items.is_empty() {
+            out.push_str("\n## Ramseyer Before / After Context\n");
+            for f in ramseyer_items {
+                if let Some(ram) = &f.ramseyer {
+                    let _ = writeln!(
+                        out,
+                        "\n### `[{}]` `{}` ({})\n",
+                        f.code, f.site, ram.provision
+                    );
+                    let _ = writeln!(out, "- **Before:** {}", ram.before);
+                    let _ = writeln!(out, "- **After:** {}", ram.after);
+                }
+            }
         }
         out
     }
@@ -687,6 +739,10 @@ impl BatchLintReport {
                         "- **`{}`** ({}, {}) at `{}` -> `{}`: {}",
                         f.code, f.severity, f.basis, f.site, target, f.message
                     );
+                    if let Some(ram) = &f.ramseyer {
+                        let _ = writeln!(out, "  - *Before:* {}", ram.before);
+                        let _ = writeln!(out, "  - *After:* {}", ram.after);
+                    }
                 }
                 if entry.findings.len() > 50 {
                     let _ = writeln!(
@@ -752,8 +808,18 @@ pub fn discover_usc_title_files(dir: &Path) -> std::io::Result<BTreeMap<String, 
 }
 
 /// Return the sorted set of canonical U.S. Code title keys (`"26"`, `"42"`, `"45"`, `"5a"`, etc.)
-/// referenced anywhere in `bill` via `<external-xref>` or USLM `<ref>` citations.
+/// referenced anywhere in `bill` via `<external-xref>`, USLM `<ref>`, or built-in Act-name crosswalk.
 pub fn referenced_usc_titles(bill: &StatutoryCorpus) -> BTreeSet<String> {
+    let cw = ActCrosswalk::builtin_federal();
+    referenced_usc_titles_with_crosswalk(bill, &cw)
+}
+
+/// Like [`referenced_usc_titles`], using a caller-supplied [`ActCrosswalk`] to resolve
+/// non-parenthetical Act-name citations (e.g., `"Section 223 of the Social Security Act"`).
+pub fn referenced_usc_titles_with_crosswalk(
+    bill: &StatutoryCorpus,
+    crosswalk: &ActCrosswalk,
+) -> BTreeSet<String> {
     let mut titles = BTreeSet::new();
     for node in bill.provisions.values() {
         for xref in &node.cross_refs {
@@ -764,6 +830,7 @@ pub fn referenced_usc_titles(bill: &StatutoryCorpus) -> BTreeSet<String> {
                 }
             }
         }
+        titles.extend(crosswalk.referenced_titles_in_text(&node.text));
     }
     titles
 }

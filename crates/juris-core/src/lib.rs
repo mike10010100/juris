@@ -50,6 +50,8 @@ pub mod codegen;
 pub mod date;
 /// Exact 6-decimal fixed-point arithmetic for money, percentages, and units.
 pub mod decimal;
+/// Pure-safe Rust Microsoft Word (`.docx` / OOXML) legislative and contract draft ingester.
+pub mod docx_ingest;
 /// Multi-file statutory dependency and authority-supremacy graph extraction and rendering.
 pub mod graph;
 /// Unified checked intermediate representation (`CheckedProgram`).
@@ -73,14 +75,19 @@ pub use audit::{AuditReport, audit_program};
 pub use checker::{CheckDiagnostic, ModuleCheckInput, check_program, check_program_units};
 pub use codegen::{CodegenArtifact, CodegenTarget, compile_program};
 pub use decimal::ExactDecimal;
+pub use docx_ingest::{parse_docx_bytes, parse_docx_file};
 pub use graph::StatuteGraph;
 pub use ir::{CheckedHolding, CheckedProgram, PrecedentStatus};
 pub use lint::{
-    AmendmentOp, BaselineKey, BatchLintEntry, BatchLintReport, BillAmendmentPlan, InsertMode,
-    LintBasis, LintFinding, LintKind, LintReport, LintSeverity, ParsedBillOp,
-    baseline_finding_keys, canonical_usc_title_key, discover_usc_title_files,
-    lint_bill_against_corpus, lint_bill_against_corpus_with_baseline, lint_checked_program,
-    lint_corpus, parse_bill_amendments, referenced_usc_titles,
+    ActCrosswalk, ActSectionRule, AmendmentOp, BaselineKey, BatchLintEntry, BatchLintReport,
+    BillAmendmentPlan, CompactProvision, CompactRef, CorpusIndex, GlobalStatusIndex, InsertMode,
+    LintBasis, LintFinding, LintKind, LintReport, LintSeverity, ParsedBillOp, RamseyerContext,
+    ShardedIndexManifest, baseline_finding_keys, build_usc_index, canonical_usc_title_key,
+    discover_usc_title_files, lint_bill_against_corpus, lint_bill_against_corpus_with_baseline,
+    lint_bill_against_corpus_with_crosswalk, lint_checked_program, lint_corpus,
+    lint_corpus_with_global_index, load_corpus_from_index, parse_bill_amendments,
+    parse_bill_amendments_with_crosswalk, referenced_usc_titles,
+    referenced_usc_titles_with_crosswalk,
 };
 pub use loader::{LoadError, LoadedWorkspace, load_and_check_path};
 pub use manifest::{JurisManifest, ManifestError, PackageSummary, discover_manifest};

@@ -3,10 +3,11 @@
 //! Operates exclusively on typed [`AmendmentOp`] instructions produced by [`super::amendment_ir`]
 //! with zero English prose parsing inside tree-mutation logic.
 
-use super::amendment_ir::{AmendmentOp, InsertMode, parse_bill_amendments};
+use super::amendment_ir::{AmendmentOp, InsertMode, parse_bill_amendments_with_crosswalk};
+use super::crosswalk::ActCrosswalk;
 use super::{
-    BaselineKey, LintBasis, LintFinding, LintKind, LintReport, LintSeverity, baseline_finding_keys,
-    lint_corpus, push_finding,
+    BaselineKey, LintBasis, LintFinding, LintKind, LintReport, LintSeverity, RamseyerContext,
+    baseline_finding_keys, lint_corpus, push_finding,
 };
 use crate::xml_ingest::{
     CrossRefKind, ProvisionNode, ProvisionStatus, StatutoryCorpus, SubdivisionKind,
@@ -32,7 +33,18 @@ pub fn lint_bill_against_corpus_with_baseline(
     bill: &StatutoryCorpus,
     baseline_keys: &BTreeSet<BaselineKey>,
 ) -> LintReport {
-    let plan = parse_bill_amendments(base, bill);
+    let cw = ActCrosswalk::builtin_federal();
+    lint_bill_against_corpus_with_crosswalk(base, bill, baseline_keys, &cw)
+}
+
+/// Like [`lint_bill_against_corpus_with_baseline`], using a caller-supplied [`ActCrosswalk`].
+pub fn lint_bill_against_corpus_with_crosswalk(
+    base: &StatutoryCorpus,
+    bill: &StatutoryCorpus,
+    baseline_keys: &BTreeSet<BaselineKey>,
+    crosswalk: &ActCrosswalk,
+) -> LintReport {
+    let plan = parse_bill_amendments_with_crosswalk(base, bill, crosswalk);
 
     let mut patched = base.clone();
     let mut bill_findings = plan.drafting_typos;
@@ -84,6 +96,7 @@ pub fn lint_bill_against_corpus_with_baseline(
                                     "amend the prose sentence of `{target_id}` directly rather than referencing non-existent `{} ({desig})`",
                                     level.level_word()
                                 )),
+                                ramseyer: None,
                             },
                         );
                     }
@@ -199,6 +212,7 @@ pub fn lint_bill_against_corpus_with_baseline(
                                     .and_then(|n| n.parent_id.as_deref())
                                     .unwrap_or(target_id)
                             )),
+                            ramseyer: None,
                         },
                     );
                 }
@@ -233,6 +247,11 @@ pub fn lint_bill_against_corpus_with_baseline(
                                     .is_none_or(|cn| cn.status.is_in_force())
                         });
                         if dup || existing_active {
+                            let before_desc = patched.provisions.get(&new_id).map_or_else(
+                                || format!("existing `{new_id}`"),
+                                format_node_summary,
+                            );
+                            let after_desc = format_insertion_summary(ins);
                             push_finding(
                                 &mut bill_findings,
                                 LintFinding {
@@ -251,6 +270,11 @@ pub fn lint_bill_against_corpus_with_baseline(
                                         "use the next unused {} designation after existing children of `{target_id}`",
                                         ins.kind.level_word()
                                     )),
+                                    ramseyer: Some(RamseyerContext {
+                                        provision: new_id.clone(),
+                                        before: before_desc,
+                                        after: after_desc,
+                                    }),
                                 },
                             );
                         }
@@ -282,6 +306,7 @@ pub fn lint_bill_against_corpus_with_baseline(
                                             "insert inline wording or designate as `({})` matching `{target_id}`'s actual structure",
                                             existing_max + 1
                                         )),
+                                        ramseyer: None,
                                     },
                                 );
                             }
@@ -392,6 +417,15 @@ pub fn lint_bill_against_corpus_with_baseline(
                     )
                 };
                 if !updated {
+                    let old_target = base
+                        .provisions
+                        .get(&xref.target_id)
+                        .map_or_else(|| old_desc.clone(), format_node_summary);
+                    let new_target = patched
+                        .provisions
+                        .get(&xref.target_id)
+                        .map_or_else(|| moved_from.clone(), format_node_summary);
+                    let ref_excerpt = summarize_excerpt(&node.text, 160);
                     push_finding(
                         &mut bill_findings,
                         LintFinding {
@@ -406,6 +440,14 @@ pub fn lint_bill_against_corpus_with_baseline(
                                 "add a conforming amendment updating `{}` (e.g., citing `{}` at its new designation)",
                                 node.id, xref.display_text
                             )),
+                            ramseyer: Some(RamseyerContext {
+                                provision: format!(
+                                    "{} cites `{}` (\"{ref_excerpt}\")",
+                                    node.id, xref.display_text
+                                ),
+                                before: format!("{} -> {old_target}", xref.target_id),
+                                after: format!("{} -> {new_target}", xref.target_id),
+                            }),
                         },
                     );
                 }
@@ -432,6 +474,7 @@ pub fn lint_bill_against_corpus_with_baseline(
                         suggestion: Some(format!(
                             "align `{eff_site}` to apply on or after January 1, {eff_year} (or end phase-down before {apply_year}); verify formally with `juris verify`"
                         )),
+                        ramseyer: None,
                     },
                 );
             }
@@ -648,5 +691,43 @@ fn remove_subtree(corpus: &mut StatutoryCorpus, root_id: &str, struck_ids: &mut 
         if let Some(node) = corpus.provisions.remove(&id) {
             stack.extend(node.children);
         }
+    }
+}
+
+fn summarize_excerpt(text: &str, max_chars: usize) -> String {
+    let normalized: String = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    if normalized.chars().count() <= max_chars {
+        normalized
+    } else {
+        let mut s: String = normalized
+            .chars()
+            .take(max_chars.saturating_sub(1))
+            .collect();
+        s.push('…');
+        s
+    }
+}
+
+fn format_node_summary(node: &ProvisionNode) -> String {
+    let snippet = summarize_excerpt(&node.text, 160);
+    match &node.heading {
+        Some(h) if !h.trim().is_empty() && !snippet.is_empty() => {
+            format!("\"{}\" — \"{snippet}\"", h.trim())
+        }
+        Some(h) if !h.trim().is_empty() => format!("\"{}\"", h.trim()),
+        _ if !snippet.is_empty() => format!("\"{snippet}\""),
+        _ => format!("{} ({})", node.kind.level_word(), node.num),
+    }
+}
+
+fn format_insertion_summary(ins: &crate::xml_ingest::QuotedInsertion) -> String {
+    let snippet = summarize_excerpt(&ins.text, 160);
+    match &ins.heading {
+        Some(h) if !h.trim().is_empty() && !snippet.is_empty() => {
+            format!("bill inserts \"{}\" — \"{snippet}\"", h.trim())
+        }
+        Some(h) if !h.trim().is_empty() => format!("bill inserts \"{}\"", h.trim()),
+        _ if !snippet.is_empty() => format!("bill inserts \"{snippet}\""),
+        _ => format!("bill inserts {} ({})", ins.kind.level_word(), ins.num),
     }
 }
