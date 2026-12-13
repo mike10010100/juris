@@ -221,12 +221,16 @@ pub fn check_deontic_consistency(
     let mut obligations: Vec<(String, String, String)> = Vec::new();
     let mut prohibitions: Vec<(String, String, String)> = Vec::new();
     let mut permissions: Vec<(String, String, String)> = Vec::new();
+    let mut powers: Vec<(String, String, String)> = Vec::new();
+    let mut immunities: Vec<(String, String, String)> = Vec::new();
 
     collect_clauses(
         &contract.decl.clauses,
         &mut obligations,
         &mut prohibitions,
         &mut permissions,
+        &mut powers,
+        &mut immunities,
         &mut issues,
     );
 
@@ -246,7 +250,23 @@ pub fn check_deontic_consistency(
         }
     }
 
-    // Check against higher-authority non-derogable statutory prohibitions
+    // Check same-contract Hohfeldian power vs immunity contradictions
+    for (pow_id, _, pow_act) in &powers {
+        for (imm_id, imm_bearer, imm_act) in &immunities {
+            if pow_act == imm_act {
+                issues.push(DeonticConsistencyIssue {
+                    kind: "HohfeldianContradiction".to_string(),
+                    clause_a: pow_id.clone(),
+                    clause_b: Some(imm_id.clone()),
+                    message: format!(
+                        "power `{pow_id}` (`delegates {pow_act}`) conflicts with immunity `{imm_id}` shielding `{imm_bearer}` (`immune_from {imm_act}`)"
+                    ),
+                });
+            }
+        }
+    }
+
+    // Check against higher-authority non-derogable statutory prohibitions and immunities
     for other in &program.deontics {
         if other.name == contract.name || !other.non_derogable {
             continue;
@@ -256,7 +276,11 @@ pub fn check_deontic_consistency(
         }
         for c in &other.decl.clauses {
             if c.kind == NormKind::Prohibition {
-                for (id, _, act) in obligations.iter().chain(permissions.iter()) {
+                for (id, _, act) in obligations
+                    .iter()
+                    .chain(permissions.iter())
+                    .chain(powers.iter())
+                {
                     if act == &c.action.name {
                         issues.push(DeonticConsistencyIssue {
                             kind: "NonDerogableFloorConflict".to_string(),
@@ -264,6 +288,24 @@ pub fn check_deontic_consistency(
                             clause_b: Some(format!("{}.{}", other.name, c.id)),
                             message: format!(
                                 "contract clause `{id}` conflicts with non-derogable statutory prohibition `{}` (`must_not {}`)",
+                                c.id, c.action.name
+                            ),
+                        });
+                    }
+                }
+            } else if c.kind == NormKind::Immunity {
+                for (id, _, act) in powers
+                    .iter()
+                    .chain(obligations.iter())
+                    .chain(permissions.iter())
+                {
+                    if act == &c.action.name {
+                        issues.push(DeonticConsistencyIssue {
+                            kind: "HohfeldianImmunityConflict".to_string(),
+                            clause_a: id.clone(),
+                            clause_b: Some(format!("{}.{}", other.name, c.id)),
+                            message: format!(
+                                "lower-authority clause `{id}` attempts `{act}`, violating higher-authority immunity `{}` (`immune_from {}`)",
                                 c.id, c.action.name
                             ),
                         });
@@ -281,6 +323,8 @@ fn collect_clauses(
     obligations: &mut Vec<(String, String, String)>,
     prohibitions: &mut Vec<(String, String, String)>,
     permissions: &mut Vec<(String, String, String)>,
+    powers: &mut Vec<(String, String, String)>,
+    immunities: &mut Vec<(String, String, String)>,
     issues: &mut Vec<DeonticConsistencyIssue>,
 ) {
     for c in clauses {
@@ -304,6 +348,8 @@ fn collect_clauses(
             NormKind::Obligation => obligations.push((c.id.clone(), bearer, action)),
             NormKind::Prohibition => prohibitions.push((c.id.clone(), bearer, action)),
             NormKind::Permission => permissions.push((c.id.clone(), bearer, action)),
+            NormKind::Power => powers.push((c.id.clone(), bearer, action)),
+            NormKind::Immunity => immunities.push((c.id.clone(), bearer, action)),
         }
         if let Some(bh) = &c.on_breach {
             match bh.as_ref() {
@@ -312,10 +358,20 @@ fn collect_clauses(
                     obligations,
                     prohibitions,
                     permissions,
+                    powers,
+                    immunities,
                     issues,
                 ),
                 BreachHandler::Block(subs) => {
-                    collect_clauses(subs, obligations, prohibitions, permissions, issues);
+                    collect_clauses(
+                        subs,
+                        obligations,
+                        prohibitions,
+                        permissions,
+                        powers,
+                        immunities,
+                        issues,
+                    );
                 }
                 BreachHandler::Remedy(_) => {}
             }
@@ -613,7 +669,7 @@ fn load_deontic_clauses(
                     });
                 }
             }
-            NormKind::Prohibition => {
+            NormKind::Prohibition | NormKind::Immunity => {
                 active_prohibitions.push(ActiveProhibition {
                     id: c.id.clone(),
                     bearer,
@@ -624,7 +680,12 @@ fn load_deontic_clauses(
                     on_breach: c.on_breach.as_deref().cloned(),
                 });
             }
-            NormKind::Permission => {
+            NormKind::Permission | NormKind::Power => {
+                let kind_label = if c.kind == NormKind::Power {
+                    "Hohfeldian power"
+                } else {
+                    "permission"
+                };
                 active_permissions.push(ActivePermission {
                     id: c.id.clone(),
                     bearer: bearer.clone(),
@@ -637,7 +698,7 @@ fn load_deontic_clauses(
                     kind: TransitionKind::PermissionUnlocked,
                     clause_id: c.id.clone(),
                     actor: bearer,
-                    detail: format!("permission `{}` active", c.action.name),
+                    detail: format!("{kind_label} `{}` active", c.action.name),
                 });
             }
         }
@@ -800,14 +861,19 @@ fn activate_breach_clause(
                 on_breach: clause.on_breach.as_deref().cloned(),
             });
         }
-        NormKind::Permission => {
+        NormKind::Permission | NormKind::Power => {
+            let label = if clause.kind == NormKind::Power {
+                "contrary-to-duty power"
+            } else {
+                "contrary-to-duty permission"
+            };
             transitions.push(DeonticTransition {
                 date: breach_date,
                 kind: TransitionKind::PermissionUnlocked,
                 clause_id: clause.id.clone(),
                 actor: bearer.clone(),
                 detail: format!(
-                    "contrary-to-duty permission `{}` unlocked: {} may {}",
+                    "{label} `{}` unlocked: {} may {}",
                     clause.id, bearer, clause.action.name
                 ),
             });
@@ -819,7 +885,7 @@ fn activate_breach_clause(
                 source_contract: source_contract.to_string(),
             });
         }
-        NormKind::Prohibition => {
+        NormKind::Prohibition | NormKind::Immunity => {
             active_prohibitions.push(ActiveProhibition {
                 id: clause.id.clone(),
                 bearer,

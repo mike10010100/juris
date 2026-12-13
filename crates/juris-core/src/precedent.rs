@@ -161,6 +161,25 @@ pub fn find_zombie_precedents(program: &CheckedProgram) -> Vec<ZombiePrecedentFi
         }
     }
 
+    // 3. Competing statutory interpretations declaring `follows <holding>` where holding is dead
+    for interp in &program.interpretations {
+        if interp.follows.is_empty() {
+            continue;
+        }
+        for (dead_name, dead_status, chain) in
+            find_dead_ancestors(&interp.name, &interp.follows, &by_name)
+        {
+            findings.push(ZombiePrecedentFinding {
+                dependent_kind: "interpretation".to_string(),
+                dependent_name: interp.name.clone(),
+                source_file: interp.source_file.clone(),
+                dead_holding: dead_name,
+                dead_status,
+                taint_chain: chain,
+            });
+        }
+    }
+
     findings
 }
 

@@ -2,10 +2,10 @@ use crate::ast::{
     AbrogationSpec, ActionPattern, AdjudicatorDecl, Attribute, AuthorityDecl, AuthorityTier,
     BinaryOp, Block, BreachHandler, BurdenSpec, CourtTier, DateValue, DeadlineSpec, DeonticClause,
     DeonticDecl, DiscretionaryExpr, DomainDecl, DurationUnit, EffectSpec, EnumDecl, EnumVariant,
-    EvidenceStandard, Expr, ExprKind, FieldDef, FixpointSpec, HoldingDecl, ImportDecl, Item,
-    MatchArm, NormKind, OptimizeDecl, OptimizeDirection, Param, PartyDecl, Pattern, PhysicalUnit,
-    QuantVar, RepealDecl, RuleDecl, SafeHarbor, Stmt, StructDecl, TemporalSpec, TestDecl, TypeExpr,
-    UnaryOp, VerifyDecl, VerifyKind,
+    EvidenceStandard, Expr, ExprKind, FieldDef, FixpointSpec, HoldingDecl, ImportDecl,
+    InterpretationDecl, Item, MatchArm, NormKind, OptimizeDecl, OptimizeDirection, Param,
+    PartyDecl, Pattern, PhysicalUnit, PreemptionMode, QuantVar, RepealDecl, RuleDecl, SafeHarbor,
+    Stmt, StructDecl, TemporalSpec, TestDecl, TypeExpr, UnaryOp, VerifyDecl, VerifyKind,
 };
 use crate::span::Span;
 use crate::token::{Token, TokenKind};
@@ -281,7 +281,7 @@ impl Parser {
                 | TokenKind::Optimize
                 | TokenKind::Test
                 | TokenKind::Hash
-        ) || matches!(self.peek_kind(), TokenKind::Ident(s) if s == "holding")
+        ) || matches!(self.peek_kind(), TokenKind::Ident(s) if s == "holding" || s == "interpretation")
     }
 
     fn parse_attributes(&mut self) -> Result<Vec<Attribute>, ParseError> {
@@ -348,6 +348,9 @@ impl Parser {
             TokenKind::Ident(s) if s == "holding" => self
                 .parse_holding_decl(attrs)
                 .map(|h| Item::Holding(Box::new(h))),
+            TokenKind::Ident(s) if s == "interpretation" => self
+                .parse_interpretation_decl(attrs)
+                .map(|i| Item::Interpretation(Box::new(i))),
             TokenKind::Repeals => self.parse_repeal_decl(attrs).map(Item::Repeal),
             TokenKind::Deontic => self.parse_deontic_decl(attrs).map(Item::Deontic),
             TokenKind::Verify => self.parse_verify_decl(attrs).map(Item::Verify),
@@ -389,7 +392,9 @@ impl Parser {
         Ok((name, start.merge(&end)))
     }
 
-    fn parse_authority_tier(&mut self) -> Result<(AuthorityTier, bool, Span), ParseError> {
+    fn parse_authority_tier(
+        &mut self,
+    ) -> Result<(AuthorityTier, bool, PreemptionMode, Span), ParseError> {
         let (tier_name, start) = self.expect_ident("authority tier")?;
         let mut end = start.clone();
         let mut arg_scope: Option<String> = None;
@@ -439,23 +444,34 @@ impl Parser {
             }
         };
 
-        let non_derogable = if self.eat(&TokenKind::NonDerogable) {
+        let preemption = if self.eat(&TokenKind::NonDerogable) {
             end = self.tokens[self.pos.saturating_sub(1)].span.clone();
-            true
+            PreemptionMode::NonDerogable
+        } else if matches!(self.peek_kind(), TokenKind::Ident(s) if s == "floor") {
+            end = self.bump().span;
+            PreemptionMode::Floor
+        } else if matches!(self.peek_kind(), TokenKind::Ident(s) if s == "ceiling") {
+            end = self.bump().span;
+            PreemptionMode::Ceiling
+        } else if matches!(self.peek_kind(), TokenKind::Ident(s) if s == "field") {
+            end = self.bump().span;
+            PreemptionMode::Field
         } else {
-            false
+            PreemptionMode::None
         };
+        let non_derogable = preemption.is_non_derogable_floor();
 
-        Ok((tier, non_derogable, start.merge(&end)))
+        Ok((tier, non_derogable, preemption, start.merge(&end)))
     }
 
     fn parse_authority_decl(&mut self) -> Result<AuthorityDecl, ParseError> {
         let start = self.expect(&TokenKind::Authority, "'authority'")?.span;
-        let (tier, non_derogable, _) = self.parse_authority_tier()?;
+        let (tier, non_derogable, preemption, _) = self.parse_authority_tier()?;
         let end = self.expect(&TokenKind::Semi, "';'")?.span;
         Ok(AuthorityDecl {
             tier,
             non_derogable,
+            preemption,
             span: start.merge(&end),
         })
     }
@@ -687,10 +703,12 @@ impl Parser {
         // Optional header clauses in any order before `{`
         let mut temporal = TemporalSpec::default();
         let mut authority = None;
+        let mut preemption = None;
         let mut domain = None;
         let mut overrides = None;
         let mut amends = None;
         let mut follows = Vec::new();
+        let mut delegated_by = Vec::new();
         let mut grandfather_if = None;
         let mut priority = None;
         let mut max_iters = 100usize;
@@ -703,8 +721,9 @@ impl Parser {
             match self.peek_kind() {
                 TokenKind::Authority => {
                     self.bump();
-                    let (tier, non_derog, _) = self.parse_authority_tier()?;
+                    let (tier, non_derog, mode, _) = self.parse_authority_tier()?;
                     authority = Some((tier, non_derog));
+                    preemption = Some(mode);
                 }
                 TokenKind::Domain => {
                     self.bump();
@@ -726,6 +745,22 @@ impl Parser {
                     loop {
                         let (target, _) = self.parse_qualified_ident("holding name")?;
                         follows.push(target);
+                        if !self.eat(&TokenKind::Comma) {
+                            break;
+                        }
+                    }
+                }
+                TokenKind::Ident(kw) if kw == "delegated_by" => {
+                    self.bump();
+                    loop {
+                        if let TokenKind::StringLit(s) = self.peek_kind().clone() {
+                            self.bump();
+                            delegated_by.push(s);
+                        } else {
+                            let (target, _) =
+                                self.parse_qualified_ident("delegating authority or power")?;
+                            delegated_by.push(target);
+                        }
                         if !self.eat(&TokenKind::Comma) {
                             break;
                         }
@@ -821,11 +856,13 @@ impl Parser {
             declared_effects,
             explicitly_pure,
             authority,
+            preemption,
             domain,
             temporal,
             overrides,
             amends,
             follows,
+            delegated_by,
             grandfather_if,
             priority,
             body,
@@ -1014,12 +1051,125 @@ impl Parser {
         })
     }
 
+    fn parse_interpretation_decl(
+        &mut self,
+        attrs: &[Attribute],
+    ) -> Result<InterpretationDecl, ParseError> {
+        let start = self.bump().span; // contextual `interpretation`
+        let (name, _) = self.expect_ident("interpretation name")?;
+        self.expect(&TokenKind::Of, "'of'")?;
+        let target = if let TokenKind::StringLit(s) = self.peek_kind().clone() {
+            self.bump();
+            s
+        } else {
+            let (t, _) = self.parse_qualified_ident("interpreted rule or statutory citation")?;
+            t
+        };
+
+        let mut proponent: Option<String> = None;
+        let mut follows: Vec<String> = Vec::new();
+        let mut delegated_by: Vec<String> = Vec::new();
+        let mut authority = None;
+        let mut preemption = None;
+        let mut domain = None;
+        let mut cite = self.resolve_cite(attrs);
+
+        while !self.check(&TokenKind::LParen) && !self.check(&TokenKind::Eof) {
+            match self.peek_kind().clone() {
+                TokenKind::Authority => {
+                    self.bump();
+                    let (tier, non_derog, mode, _) = self.parse_authority_tier()?;
+                    authority = Some((tier, non_derog));
+                    preemption = Some(mode);
+                }
+                TokenKind::Domain => {
+                    self.bump();
+                    let (d, _) = self.expect_ident("domain name")?;
+                    domain = Some(d);
+                }
+                TokenKind::Ident(kw) if kw == "by" => {
+                    self.bump();
+                    if let TokenKind::StringLit(s) = self.peek_kind().clone() {
+                        self.bump();
+                        proponent = Some(s);
+                    } else {
+                        let (p, _) = self.expect_ident("interpretation proponent")?;
+                        proponent = Some(p);
+                    }
+                }
+                TokenKind::Ident(kw) if kw == "cite" => {
+                    self.bump();
+                    let (c, _) = self.expect_string("interpretation citation")?;
+                    cite = Some(c);
+                }
+                TokenKind::Ident(kw) if kw == "follows" => {
+                    self.bump();
+                    loop {
+                        let (t, _) = self.parse_qualified_ident("holding name")?;
+                        follows.push(t);
+                        if !self.eat(&TokenKind::Comma) {
+                            break;
+                        }
+                    }
+                }
+                TokenKind::Ident(kw) if kw == "delegated_by" => {
+                    self.bump();
+                    loop {
+                        if let TokenKind::StringLit(s) = self.peek_kind().clone() {
+                            self.bump();
+                            delegated_by.push(s);
+                        } else {
+                            let (t, _) =
+                                self.parse_qualified_ident("delegating authority or power")?;
+                            delegated_by.push(t);
+                        }
+                        if !self.eat(&TokenKind::Comma) {
+                            break;
+                        }
+                    }
+                }
+                other => {
+                    return Err(ParseError {
+                        message: format!(
+                            "unexpected token in interpretation `{name}` header: {other:?}"
+                        ),
+                        span: self.peek().span.clone(),
+                    });
+                }
+            }
+        }
+
+        let params = self.parse_params()?;
+        self.expect(&TokenKind::Arrow, "'->'")?;
+        let return_type = self.parse_type()?;
+        let body = self.parse_block()?;
+        let end = body.span.clone();
+
+        Ok(InterpretationDecl {
+            name,
+            target,
+            proponent,
+            follows,
+            delegated_by,
+            authority,
+            preemption,
+            domain,
+            params,
+            return_type,
+            body,
+            cite,
+            prose: self.default_prose.clone(),
+            span: start.merge(&end),
+        })
+    }
+
     fn parse_repeal_decl(&mut self, attrs: &[Attribute]) -> Result<RepealDecl, ParseError> {
         let start = self.expect(&TokenKind::Repeals, "'repeals'")?.span;
         let (target, _) = self.parse_qualified_ident("repealed rule name")?;
         let mut temporal = TemporalSpec::default();
         let mut grandfather_if = None;
         let mut authority = None;
+        let mut preemption = None;
 
         while !self.check(&TokenKind::Semi) && !self.check(&TokenKind::Eof) {
             if self.parse_temporal_clauses(&mut temporal)? {
@@ -1032,8 +1182,9 @@ impl Parser {
                 }
                 TokenKind::Authority => {
                     self.bump();
-                    let (tier, non_derog, _) = self.parse_authority_tier()?;
+                    let (tier, non_derog, mode, _) = self.parse_authority_tier()?;
                     authority = Some((tier, non_derog));
+                    preemption = Some(mode);
                 }
                 other => {
                     return Err(ParseError {
@@ -1050,6 +1201,7 @@ impl Parser {
             temporal,
             grandfather_if,
             authority,
+            preemption,
             cite: self.resolve_cite(attrs),
             span: start.merge(&end),
         })
@@ -1061,7 +1213,9 @@ impl Parser {
         let params = self.parse_params()?;
         let mut temporal = TemporalSpec::default();
         let mut authority = None;
+        let mut preemption = None;
         let mut domain = None;
+        let mut delegated_by = Vec::new();
 
         while !self.check(&TokenKind::LBrace) && !self.check(&TokenKind::Eof) {
             if self.parse_temporal_clauses(&mut temporal)? {
@@ -1070,13 +1224,30 @@ impl Parser {
             match self.peek_kind() {
                 TokenKind::Authority => {
                     self.bump();
-                    let (tier, non_derog, _) = self.parse_authority_tier()?;
+                    let (tier, non_derog, mode, _) = self.parse_authority_tier()?;
                     authority = Some((tier, non_derog));
+                    preemption = Some(mode);
                 }
                 TokenKind::Domain => {
                     self.bump();
                     let (d, _) = self.expect_ident("domain name")?;
                     domain = Some(d);
+                }
+                TokenKind::Ident(kw) if kw == "delegated_by" => {
+                    self.bump();
+                    loop {
+                        if let TokenKind::StringLit(s) = self.peek_kind().clone() {
+                            self.bump();
+                            delegated_by.push(s);
+                        } else {
+                            let (t, _) =
+                                self.parse_qualified_ident("delegating authority or power")?;
+                            delegated_by.push(t);
+                        }
+                        if !self.eat(&TokenKind::Comma) {
+                            break;
+                        }
+                    }
                 }
                 other => {
                     return Err(ParseError {
@@ -1099,7 +1270,9 @@ impl Parser {
             name,
             params,
             authority,
+            preemption,
             domain,
+            delegated_by,
             temporal,
             clauses,
             cite: self.resolve_cite(attrs),
@@ -1123,10 +1296,18 @@ impl Parser {
                 self.bump();
                 NormKind::Permission
             }
+            TokenKind::Ident(s) if s == "power" => {
+                self.bump();
+                NormKind::Power
+            }
+            TokenKind::Ident(s) if s == "immunity" => {
+                self.bump();
+                NormKind::Immunity
+            }
             other => {
                 return Err(ParseError {
                     message: format!(
-                        "expected 'obligation', 'prohibition', or 'permission', found {other:?}"
+                        "expected 'obligation', 'prohibition', 'permission', 'power', or 'immunity', found {other:?}"
                     ),
                     span: start,
                 });
@@ -1172,6 +1353,35 @@ impl Parser {
             }
             NormKind::Permission => {
                 self.expect(&TokenKind::May, "'may'")?;
+            }
+            NormKind::Power => {
+                if self.eat(&TokenKind::May) {
+                    // `may` already consumed
+                } else if matches!(self.peek_kind(), TokenKind::Ident(s) if s == "delegates" || s == "may_enact")
+                {
+                    self.bump();
+                } else {
+                    return Err(ParseError {
+                        message: format!(
+                            "power clause '{id}' expects 'delegates', 'may_enact', or 'may', found {:?}",
+                            self.peek_kind()
+                        ),
+                        span: self.peek().span.clone(),
+                    });
+                }
+            }
+            NormKind::Immunity => {
+                if matches!(self.peek_kind(), TokenKind::Ident(s) if s == "immune_from") {
+                    self.bump();
+                } else {
+                    return Err(ParseError {
+                        message: format!(
+                            "immunity clause '{id}' expects 'immune_from', found {:?}",
+                            self.peek_kind()
+                        ),
+                        span: self.peek().span.clone(),
+                    });
+                }
             }
         }
 
@@ -1368,10 +1578,22 @@ impl Parser {
                 self.eat(&TokenKind::Semi);
                 VerifyKind::NoCircuitSplit { target }
             }
+            TokenKind::Ident(kw) if kw == "preemption_sound" => {
+                self.bump();
+                let target = if matches!(self.peek_kind(), TokenKind::Ident(w) if w == "on") {
+                    self.bump();
+                    let (t, _) = self.parse_qualified_ident("target rule name")?;
+                    Some(t)
+                } else {
+                    None
+                };
+                self.eat(&TokenKind::Semi);
+                VerifyKind::PreemptionSound { target }
+            }
             other => {
                 return Err(ParseError {
                     message: format!(
-                        "expected 'forall', 'forbid_retroactive', 'no_conflicts', 'deontic_consistent', 'no_zombie_precedent', or 'no_circuit_split', found {other:?}"
+                        "expected 'forall', 'forbid_retroactive', 'no_conflicts', 'deontic_consistent', 'no_zombie_precedent', 'no_circuit_split', or 'preemption_sound', found {other:?}"
                     ),
                     span: self.peek().span.clone(),
                 });

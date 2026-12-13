@@ -4,6 +4,26 @@ All notable changes to `juris` are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and `juris` adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html) starting at `1.0.0`.
 
+## [1.5.0] - 2026-12-13
+
+### Added
+- **3D Federal Preemption (`floor`, `ceiling`, `field`) + Z3 `preemption_sound` (`juris-syntax`, `juris-core`, `juris-smt`)**:
+  - Extended `authority` directives and per-rule/deontic/repeal headers with contextual 3D preemption modes (`floor`, `ceiling`, `field`) while preserving `non_derogable` as a 100% backward-compatible hard lock.
+  - Static **`E0304`** (Field Preemption violation) rejects any lower-authority `rule` or `deontic` legislating inside a `domain` occupied by a higher-authority `field` provision, with cross-file `RelatedSpan`s.
+  - Static **`E0305`** (Ceiling Preemption violation) blocks lower-authority `repeals` or non-orderable overrides on `ceiling` provisions.
+  - New `verify "..." { preemption_sound [on <rule>] }` Z3 verifier proves `forall x. lower(x) >= floor(x)` (or `floor(x) => lower(x)` for `Bool`) for every lower-authority override/amendment of a `floor` rule and `lower(x) <= ceiling(x)` (or `lower(x) => ceiling(x)`) for every `ceiling` rule, synthesizing exact preemption counterexamples when violated.
+- **First-Class Statutory Ambiguity (`interpretation`) & Z3 `MaxSMT` Exposure Analyzer (`juris exposure`, `juris_exposure` MCP)**:
+  - New contextual top-level `interpretation <name> of <target> [by "<proponent>"] [follows <holdings>] [delegated_by <sources>] (params...) -> RetTy { body }` declaration (`E0706` duplicate check, `E0707` signature compatibility, full integration into `juris-eval`, `juris-smt`, `juris-lsp`, `juris audit`, and zombie-precedent detection).
+  - New `juris exposure <FILE> [--rule <TARGET>] [--bound var=lo..=hi] [--json]` CLI command and `juris_exposure` MCP tool prove semantic equivalence (`Equivalent`) or synthesize concrete divergence flip witnesses (`Divergent`) via Z3 SAT, plus exact worst-case directional liability deltas in both directions via Z3 `Optimize` (`MaxSMT`).
+- **Hohfeldian `power` / `immunity` Clauses & Transitive Delegation Cascade Analyzer (`juris cascade`, `juris_cascade` MCP, `cascade_source` WASM)**:
+  - Extended `deontic` clauses with second-order Hohfeldian `power <id>: bearer <X> delegates|may_enact|may <Action>` and `immunity <id>: bearer <X> immune_from <Action>`, plus `delegated_by` headers on rules, deontics, and interpretations.
+  - Static **`E0306`** (Hohfeldian Immunity violation) rejects lower-authority `power`/duty/permission clauses targeting an action shielded by a higher-authority `immunity`, with `RelatedSpan` attribution; **`E0307`** / **`E0308`** catch unresolved internal delegations and cyclic delegation chains.
+  - New `juris cascade <FILE> --vacate <TARGET>... [--json]` CLI command, `juris_cascade` MCP tool, and `cascade_source` WASM binding trace multi-hop vacatur blast radius across powers, rules, deontics, interpretations, and holdings (modeling *Loper Bright* / Major Questions invalidation).
+- **Showcase 13 (`examples/13_preemption_ambiguity_and_hohfeldian/`)**: end-to-end literate `.law.md` crucible demonstrating 3D preemption (`floor`/`ceiling`/`field` + Z3 `preemption_sound`), TCPA competing statutory damages interpretations (`$14,998,500.00` worst-case exposure via Z3 `MaxSMT`), and Clean Air Act / Fourth Amendment Hohfeldian delegation cascades.
+
+### Changed
+- **MCP Server Expansion**: grew from 16 to 18 tools with `juris_exposure` and `juris_cascade`.
+
 ## [1.4.0] - 2026-12-13
 
 ### Added

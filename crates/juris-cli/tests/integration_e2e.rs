@@ -375,12 +375,14 @@ fn mcp_server_contract_and_14_tool_schemas_are_stable() {
     let expected_tools: BTreeSet<&str> = [
         "juris_abduce",
         "juris_audit",
+        "juris_cascade",
         "juris_check",
         "juris_compile",
         "juris_diff",
         "juris_eval",
         "juris_explain",
         "juris_export_lean",
+        "juris_exposure",
         "juris_graph",
         "juris_hunt",
         "juris_ingest",
@@ -395,7 +397,7 @@ fn mcp_server_contract_and_14_tool_schemas_are_stable() {
     let actual_tools: BTreeSet<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
     assert_eq!(
         actual_tools, expected_tools,
-        "MCP 16-tool schema drift detected!"
+        "MCP 18-tool schema drift detected!"
     );
     for tool in tools {
         assert!(!tool["description"].as_str().unwrap_or("").is_empty());

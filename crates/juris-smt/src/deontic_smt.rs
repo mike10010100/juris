@@ -384,7 +384,7 @@ pub fn verify_deontic_smt(
                         "(assert (= brk_{i}_{k} (or brk_{i}_{prev} jbrk_{i}_{k})))"
                     );
                 }
-                NormKind::Permission => {
+                NormKind::Permission | NormKind::Power | NormKind::Immunity => {
                     let _ = writeln!(
                         base,
                         "(assert (= act_{i}_{k} (or act_{i}_{prev} {just_triggered})))"
@@ -423,16 +423,19 @@ pub fn verify_deontic_smt(
     let catch22_idx = batch.len();
     batch.push((q_catch22, tracked_vars.clone()));
 
-    // Query 1: Reachable Non-Derogable Statutory Floor Violation (including nested `on_breach` permissions/obligations)
+    // Query 1: Reachable Non-Derogable Statutory Floor / Hohfeldian Immunity Violation
     let mut floor_disjuncts = Vec::new();
     let mut floor_pairs: Vec<(usize, usize)> = Vec::new();
     for c in nodes.iter().filter(|n| {
-        !n.is_statutory_floor && matches!(n.kind, NormKind::Obligation | NormKind::Permission)
+        !n.is_statutory_floor
+            && matches!(
+                n.kind,
+                NormKind::Obligation | NormKind::Permission | NormKind::Power
+            )
     }) {
-        for f in nodes
-            .iter()
-            .filter(|n| n.is_statutory_floor && n.kind == NormKind::Prohibition)
-        {
+        for f in nodes.iter().filter(|n| {
+            n.is_statutory_floor && matches!(n.kind, NormKind::Prohibition | NormKind::Immunity)
+        }) {
             if c.action_name == f.action_name {
                 floor_pairs.push((c.index, f.index));
                 for k in 0..=horizon_steps {
@@ -622,13 +625,13 @@ fn flatten_contract_and_floors(
             continue;
         }
         for c in &other.decl.clauses {
-            if c.kind == NormKind::Prohibition {
+            if matches!(c.kind, NormKind::Prohibition | NormKind::Immunity) {
                 let idx = nodes.len();
                 nodes.push(DeonticNode {
                     index: idx,
                     clause_id: format!("{}.{}", other.name, c.id),
                     is_statutory_floor: true,
-                    kind: NormKind::Prohibition,
+                    kind: c.kind,
                     bearer_key: normalize_bearer(&c.bearer),
                     action_name: c.action.name.clone(),
                     trigger_event: None,

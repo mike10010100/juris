@@ -2,10 +2,11 @@ use crate::deontic_smt::{format_finding_detail, verify_deontic_smt};
 use crate::emitter::{SmtEmitter, resolve_smt_type, smt_val_eq, ty_to_smt_sort};
 use crate::solver::{SmtRunResult, SmtStatus, SolverEngine, run_smt2_batch};
 use juris_core::bitemporal::{find_retroactive_items, find_static_rule_conflicts};
-use juris_core::ir::CheckedProgram;
+use juris_core::ir::{CheckedProgram, CheckedRule};
 use juris_core::precedent::{find_appellate_split_candidates, find_zombie_precedents};
+use juris_core::types::Ty;
 use juris_eval::check_deontic_consistency;
-use juris_syntax::ast::{BinaryOp, Expr, ExprKind, VerifyDecl, VerifyKind};
+use juris_syntax::ast::{BinaryOp, Expr, ExprKind, PreemptionMode, VerifyDecl, VerifyKind};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
@@ -685,6 +686,9 @@ fn verify_non_forall(program: &CheckedProgram, decl: &VerifyDecl) -> PropertyRes
         VerifyKind::NoCircuitSplit { target } => {
             verify_circuit_split(program, &decl.name, target.as_deref())
         }
+        VerifyKind::PreemptionSound { target } => {
+            verify_preemption_sound(program, &decl.name, target.as_deref())
+        }
         VerifyKind::Forall { .. } => PropertyResult {
             name: decl.name.clone(),
             outcome: VerifyOutcome::Inconclusive,
@@ -929,6 +933,286 @@ fn verify_circuit_split(
         summary: format!(
             "universally proved: all {} live appellate circuit pair(s) are semantically harmonized across every valid input",
             candidates.len()
+        ),
+        counterexample: None,
+        smt2_script: last_script,
+    }
+}
+
+struct PreparedPreemption<'a> {
+    lower: &'a CheckedRule,
+    higher: &'a CheckedRule,
+    mode: PreemptionMode,
+    script: String,
+    tracked: Vec<String>,
+    date_vars: std::collections::BTreeSet<String>,
+}
+
+fn verify_preemption_sound(
+    program: &CheckedProgram,
+    prop_name: &str,
+    target_filter: Option<&str>,
+) -> PropertyResult {
+    let mut pairs: Vec<(&CheckedRule, &CheckedRule, PreemptionMode)> = Vec::new();
+    for lower in &program.rules {
+        for base_name in lower.decl.overrides.iter().chain(lower.decl.amends.iter()) {
+            if target_filter.is_some_and(|t| t != base_name) {
+                continue;
+            }
+            for higher in &program.rules {
+                if &higher.name != base_name {
+                    continue;
+                }
+                if lower.authority.rank() >= higher.authority.rank() {
+                    continue;
+                }
+                let mode = higher.preemption.normalize(higher.non_derogable);
+                if matches!(mode, PreemptionMode::Floor | PreemptionMode::Ceiling) {
+                    pairs.push((lower, higher, mode));
+                }
+            }
+        }
+    }
+
+    if pairs.is_empty() {
+        return PropertyResult {
+            name: prop_name.to_string(),
+            outcome: VerifyOutcome::Proved,
+            engine: "3D preemption SMT verifier".to_string(),
+            summary: format!(
+                "0 lower-authority overrides/amendments of `floor`/`ceiling` rules{}",
+                target_filter.map_or_else(String::new, |t| format!(" (`{t}`)"))
+            ),
+            counterexample: None,
+            smt2_script: None,
+        };
+    }
+
+    let mut prepared: Vec<PreparedPreemption<'_>> = Vec::new();
+
+    for (lower, higher, mode) in &pairs {
+        let params_compatible = lower.param_types.len() == higher.param_types.len()
+            && lower
+                .param_types
+                .iter()
+                .zip(&higher.param_types)
+                .all(|((_, ta), (_, tb))| ta.base_type() == tb.base_type());
+        let ret_compatible = lower.return_type.base_type() == higher.return_type.base_type();
+        if !params_compatible || !ret_compatible {
+            let mut ce = BTreeMap::new();
+            ce.insert(
+                lower.name.clone(),
+                format!("signature mismatch against {} rule `{}`", mode, higher.name),
+            );
+            return PropertyResult {
+                name: prop_name.to_string(),
+                outcome: VerifyOutcome::FailedStatic,
+                engine: "3D preemption SMT verifier".to_string(),
+                summary: format!(
+                    "lower-authority rule `{}` has incompatible signature with {mode} rule `{}`",
+                    lower.name, higher.name
+                ),
+                counterexample: Some(ce),
+                smt2_script: None,
+            };
+        }
+
+        let mut emitter = SmtEmitter::new(program);
+        let mut shared_vals = Vec::with_capacity(higher.param_types.len());
+        for (pname, pty) in &higher.param_types {
+            match emitter.declare_var(pname, pty) {
+                Ok(v) => shared_vals.push((pname.clone(), v)),
+                Err(e) => {
+                    return PropertyResult {
+                        name: prop_name.to_string(),
+                        outcome: VerifyOutcome::Inconclusive,
+                        engine: "smt-emitter".to_string(),
+                        summary: format!(
+                            "failed to declare symbolic parameter `{pname}` for `{}` vs `{}`: {e}",
+                            lower.name, higher.name
+                        ),
+                        counterexample: None,
+                        smt2_script: None,
+                    };
+                }
+            }
+        }
+        let lower_vals: Vec<(String, _)> = lower
+            .param_types
+            .iter()
+            .zip(&shared_vals)
+            .map(|((lname, _), (_, v))| (lname.clone(), v.clone()))
+            .collect();
+
+        let vh = match emitter.inline_rule_with_vals(higher, shared_vals) {
+            Ok(v) => v,
+            Err(e) => {
+                return PropertyResult {
+                    name: prop_name.to_string(),
+                    outcome: VerifyOutcome::Inconclusive,
+                    engine: "smt-emitter".to_string(),
+                    summary: e,
+                    counterexample: None,
+                    smt2_script: None,
+                };
+            }
+        };
+        let vl = match emitter.inline_rule_with_vals(lower, lower_vals) {
+            Ok(v) => v,
+            Err(e) => {
+                return PropertyResult {
+                    name: prop_name.to_string(),
+                    outcome: VerifyOutcome::Inconclusive,
+                    engine: "smt-emitter".to_string(),
+                    summary: e,
+                    counterexample: None,
+                    smt2_script: None,
+                };
+            }
+        };
+        let (Ok(ah), Ok(al)) = (vh.as_atom(), vl.as_atom()) else {
+            return PropertyResult {
+                name: prop_name.to_string(),
+                outcome: VerifyOutcome::Inconclusive,
+                engine: "smt-emitter".to_string(),
+                summary: format!(
+                    "non-scalar return type `{}` in preemption pair `{}` vs `{}`",
+                    higher.return_type, lower.name, higher.name
+                ),
+                counterexample: None,
+                smt2_script: None,
+            };
+        };
+
+        let mut tracked: Vec<String> = emitter
+            .tracked_vars
+            .iter()
+            .map(|(n, _)| n.clone())
+            .collect();
+        if let Ok(sort) = ty_to_smt_sort(&higher.return_type) {
+            let sym_h = format!("__preempt_higher_{}", higher.name);
+            let sym_l = format!("__preempt_lower_{}", lower.name);
+            emitter
+                .declarations
+                .push(format!("(declare-const {sym_h} {sort})"));
+            emitter
+                .declarations
+                .push(format!("(declare-const {sym_l} {sort})"));
+            emitter
+                .extra_assertions
+                .push(format!("(assert (= {sym_h} {ah}))"));
+            emitter
+                .extra_assertions
+                .push(format!("(assert (= {sym_l} {al}))"));
+            tracked.push(sym_h);
+            tracked.push(sym_l);
+        }
+
+        let is_bool = *higher.return_type.base_type() == Ty::Bool;
+        let holds_formula = match (mode, is_bool) {
+            (PreemptionMode::Floor, true) => format!("(=> {ah} {al})"),
+            (PreemptionMode::Floor, false) => format!("(>= {al} {ah})"),
+            (PreemptionMode::Ceiling, true) => format!("(=> {al} {ah})"),
+            (PreemptionMode::Ceiling, false) => format!("(<= {al} {ah})"),
+            _ => "true".to_string(),
+        };
+        let script = emitter.build_script(&format!("(not {holds_formula})"));
+        let date_vars: std::collections::BTreeSet<String> = emitter
+            .tracked_vars
+            .iter()
+            .filter(|(_, ty)| *ty.base_type() == Ty::Date)
+            .map(|(n, _)| n.clone())
+            .collect();
+        prepared.push(PreparedPreemption {
+            lower,
+            higher,
+            mode: *mode,
+            script,
+            tracked,
+            date_vars,
+        });
+    }
+
+    let queries: Vec<(String, Vec<String>)> = prepared
+        .iter()
+        .map(|p| (p.script.clone(), p.tracked.clone()))
+        .collect();
+    let runs = run_smt2_batch(&queries);
+
+    let mut last_engine = "3D preemption SMT verifier".to_string();
+    let mut last_script = None;
+
+    for (prep, run) in prepared.into_iter().zip(runs) {
+        let lower = prep.lower;
+        let higher = prep.higher;
+        let mode = prep.mode;
+        let date_vars = prep.date_vars;
+        last_engine = run.engine.to_string();
+        last_script = Some(prep.script);
+        match run.status {
+            SmtStatus::Sat(mut model) => {
+                for (k, v) in &mut model {
+                    if date_vars.contains(k)
+                        && let Ok(days) = v.trim().parse::<i64>()
+                    {
+                        *v = juris_core::date::civil_from_days(days).to_string();
+                    }
+                }
+                let mut ce = BTreeMap::new();
+                ce.insert(
+                    "preemption_violation".to_string(),
+                    format!(
+                        "`{}` ({}) violates `{}` ({} {mode})",
+                        lower.name, lower.authority, higher.name, higher.authority
+                    ),
+                );
+                for (k, v) in model {
+                    let clean_key = k
+                        .strip_prefix("__preempt_higher_")
+                        .map(|n| format!("{mode}[{n}]"))
+                        .or_else(|| {
+                            k.strip_prefix("__preempt_lower_")
+                                .map(|n| format!("lower[{n}]"))
+                        })
+                        .unwrap_or(k);
+                    ce.insert(clean_key, v);
+                }
+                return PropertyResult {
+                    name: prop_name.to_string(),
+                    outcome: VerifyOutcome::CounterexampleFound,
+                    engine: format!("{last_engine} (3D preemption verifier)"),
+                    summary: format!(
+                        "PREEMPTION VIOLATION: `{}` ({}) violates `{}` ({} {mode}) under a concrete input!",
+                        lower.name, lower.authority, higher.name, higher.authority
+                    ),
+                    counterexample: Some(ce),
+                    smt2_script: last_script,
+                };
+            }
+            SmtStatus::Unknown(reason) => {
+                return PropertyResult {
+                    name: prop_name.to_string(),
+                    outcome: VerifyOutcome::Inconclusive,
+                    engine: last_engine,
+                    summary: format!(
+                        "solver returned unknown verifying preemption `{}` vs `{}`: {reason}",
+                        lower.name, higher.name
+                    ),
+                    counterexample: None,
+                    smt2_script: last_script,
+                };
+            }
+            SmtStatus::Unsat => {}
+        }
+    }
+
+    PropertyResult {
+        name: prop_name.to_string(),
+        outcome: VerifyOutcome::Proved,
+        engine: format!("{last_engine} (3D preemption verifier)"),
+        summary: format!(
+            "universally proved: all {} lower-authority override/amendment(s) respect higher-authority floor/ceiling preemption bounds across every valid input",
+            pairs.len()
         ),
         counterexample: None,
         smt2_script: last_script,

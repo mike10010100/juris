@@ -595,7 +595,11 @@ fn convert_run_result(
     }
 }
 
-fn parse_range_assertion(var: &str, raw_range: &str, base_ty: &Ty) -> Result<String, String> {
+pub(crate) fn parse_range_assertion(
+    var: &str,
+    raw_range: &str,
+    base_ty: &Ty,
+) -> Result<String, String> {
     let (lo_str, hi_str, inclusive) = if let Some((l, h)) = raw_range.split_once("..=") {
         (l.trim(), h.trim(), true)
     } else if let Some((l, h)) = raw_range.split_once("..") {

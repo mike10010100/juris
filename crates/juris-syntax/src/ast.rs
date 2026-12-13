@@ -36,6 +36,57 @@ pub enum AuthorityTier {
     Constitution,
 }
 
+/// 3D legal preemption discipline governing how lower-authority tiers interact with a provision.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+pub enum PreemptionMode {
+    /// Standard defeasible authority (no preemption lock).
+    #[default]
+    None,
+    /// Hard non-derogable lock (`non_derogable`): lower tiers cannot override, amend, or repeal.
+    NonDerogable,
+    /// **Floor preemption** (`floor`): lower tiers may impose stricter / greater protections
+    /// (`lower(x) >= floor(x)` or `floor(x) => lower(x)`), verified via Z3 `preemption_sound`,
+    /// but cannot repeal or drop below the floor.
+    Floor,
+    /// **Ceiling preemption** (`ceiling`): lower tiers may impose narrower / lesser obligations
+    /// (`lower(x) <= ceiling(x)` or `lower(x) => ceiling(x)`), verified via Z3 `preemption_sound`,
+    /// but cannot repeal or exceed the ceiling.
+    Ceiling,
+    /// **Field preemption** (`field`): higher tier occupies the entire legal `domain`; no lower-tier
+    /// rule or deontic declaration may exist in that domain (`E0304`).
+    Field,
+}
+
+impl PreemptionMode {
+    /// Return `true` when this mode acts as a non-derogable statutory floor or field lock.
+    pub const fn is_non_derogable_floor(self) -> bool {
+        matches!(self, Self::NonDerogable | Self::Floor | Self::Field)
+    }
+
+    /// Normalize legacy `(preemption, non_derogable)` pairs so deserialized ASTs with
+    /// `non_derogable = true` and default `PreemptionMode::None` behave as `NonDerogable`.
+    #[must_use]
+    pub const fn normalize(self, non_derogable: bool) -> Self {
+        if matches!(self, Self::None) && non_derogable {
+            Self::NonDerogable
+        } else {
+            self
+        }
+    }
+}
+
+impl fmt::Display for PreemptionMode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::None => write!(f, "none"),
+            Self::NonDerogable => write!(f, "non_derogable"),
+            Self::Floor => write!(f, "floor"),
+            Self::Ceiling => write!(f, "ceiling"),
+            Self::Field => write!(f, "field"),
+        }
+    }
+}
+
 impl AuthorityTier {
     /// Numeric supremacy rank:
     /// `Constitution (6)` > `StatuteFederal (5)` > `RegulationFederal (4)` >
@@ -314,6 +365,8 @@ pub enum Item {
     Enum(EnumDecl),
     /// Statutory or fixpoint rule declaration.
     Rule(Box<RuleDecl>),
+    /// Competing statutory interpretation declaration (`interpretation <name> of <target> ...`).
+    Interpretation(Box<InterpretationDecl>),
     /// Judicial case-law holding declaration.
     Holding(Box<HoldingDecl>),
     /// Explicit statutory repeal directive.
@@ -339,13 +392,16 @@ pub struct ImportDecl {
     pub span: Span,
 }
 
-/// Module-level authority directive (`authority Statute(Federal) non_derogable;`).
+/// Module-level authority directive (`authority Statute(Federal) non_derogable|floor|ceiling|field;`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AuthorityDecl {
     /// Declared supremacy tier.
     pub tier: AuthorityTier,
-    /// Whether lower tiers are forbidden from overriding or derogating from these provisions.
+    /// Whether lower tiers are forbidden from derogating from these provisions.
     pub non_derogable: bool,
+    /// 3D preemption mode (`None`, `NonDerogable`, `Floor`, `Ceiling`, or `Field`).
+    #[serde(default)]
+    pub preemption: PreemptionMode,
     /// Source span.
     pub span: Span,
 }
@@ -479,6 +535,9 @@ pub struct RuleDecl {
     pub explicitly_pure: bool,
     /// Optional per-rule authority tier and `non_derogable` flag.
     pub authority: Option<(AuthorityTier, bool)>,
+    /// Optional per-rule 3D preemption mode override.
+    #[serde(default)]
+    pub preemption: Option<PreemptionMode>,
     /// Optional per-rule legal domain override.
     pub domain: Option<String>,
     /// Bitemporal effective/enacted/sunset dates.
@@ -490,6 +549,9 @@ pub struct RuleDecl {
     /// Case-law holdings relied upon (`follows`) by this statutory or regulatory rule.
     #[serde(default)]
     pub follows: Vec<String>,
+    /// Statutory delegations or Hohfeldian `power` clauses authorizing this rule (`delegated_by`).
+    #[serde(default)]
+    pub delegated_by: Vec<String>,
     /// Optional runtime predicate preserving the pre-amendment rule.
     pub grandfather_if: Option<Expr>,
     /// Optional explicit integer tie-breaking priority.
@@ -513,6 +575,42 @@ pub enum EffectSpec {
     Deontic,
 }
 
+/// Competing formal interpretation of an ambiguous statutory rule or citation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InterpretationDecl {
+    /// Unique interpretation identifier (e.g., `epa_broad_reading`).
+    pub name: String,
+    /// Target rule name or statutory citation being interpreted (`of <target>`).
+    pub target: String,
+    /// Proponent, agency, party, or interpretive school (`by "EPA"`).
+    pub proponent: Option<String>,
+    /// Judicial holdings relied upon (`follows`).
+    #[serde(default)]
+    pub follows: Vec<String>,
+    /// Statutory delegations authorizing this interpretation (`delegated_by`).
+    #[serde(default)]
+    pub delegated_by: Vec<String>,
+    /// Optional authority override.
+    pub authority: Option<(AuthorityTier, bool)>,
+    /// Optional 3D preemption mode override.
+    #[serde(default)]
+    pub preemption: Option<PreemptionMode>,
+    /// Optional legal domain override.
+    pub domain: Option<String>,
+    /// Formal parameters.
+    pub params: Vec<Param>,
+    /// Declared return type.
+    pub return_type: TypeExpr,
+    /// Executable interpretation body.
+    pub body: Block,
+    /// Statutory or regulatory citation.
+    pub cite: Option<String>,
+    /// Verbatim prose captured from literate `.law.md`.
+    pub prose: Option<String>,
+    /// Source span.
+    pub span: Span,
+}
+
 /// Explicit repeal declaration (`repeals <target> ...;`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RepealDecl {
@@ -524,6 +622,9 @@ pub struct RepealDecl {
     pub grandfather_if: Option<Expr>,
     /// Optional authority override for the repeal.
     pub authority: Option<(AuthorityTier, bool)>,
+    /// Optional 3D preemption mode override.
+    #[serde(default)]
+    pub preemption: Option<PreemptionMode>,
     /// Statutory citation.
     pub cite: Option<String>,
     /// Source span.
@@ -539,8 +640,14 @@ pub struct DeonticDecl {
     pub params: Vec<Param>,
     /// Optional authority override.
     pub authority: Option<(AuthorityTier, bool)>,
+    /// Optional 3D preemption mode override.
+    #[serde(default)]
+    pub preemption: Option<PreemptionMode>,
     /// Optional domain override.
     pub domain: Option<String>,
+    /// Statutory delegations or Hohfeldian `power` clauses authorizing this deontic block (`delegated_by`).
+    #[serde(default)]
+    pub delegated_by: Vec<String>,
     /// Bitemporal effective/enacted dates.
     pub temporal: TemporalSpec,
     /// Top-level normative clauses.
@@ -576,7 +683,7 @@ pub struct DeonticClause {
     pub span: Span,
 }
 
-/// Deontic normative modality.
+/// Deontic and Hohfeldian normative modality.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum NormKind {
     /// Mandatory duty (`must`).
@@ -585,6 +692,10 @@ pub enum NormKind {
     Prohibition,
     /// Permitted right/privilege (`may`).
     Permission,
+    /// Hohfeldian second-order legal power (`power`: competence to create/alter legal relations via `delegates`/`may`).
+    Power,
+    /// Hohfeldian second-order legal immunity (`immunity`: shield against another party's `power` via `immune_from`).
+    Immunity,
 }
 
 /// Action name and arguments (e.g., `Pay(rent)` or `WaiveHabitability`).
@@ -662,6 +773,12 @@ pub enum VerifyKind {
     /// Verify via Z3 that no two live appellate circuits disagree on the same interpreted statutory target.
     NoCircuitSplit {
         /// Optional citation or rule name filter (`on "IRC §162(a)"`).
+        target: Option<String>,
+    },
+    /// Verify via Z3 that every lower-authority override/amendment of a higher-authority `floor`
+    /// or `ceiling` rule respects the preemption bound across all valid inputs.
+    PreemptionSound {
+        /// Optional target rule name filter (`on min_wage`).
         target: Option<String>,
     },
 }

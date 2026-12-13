@@ -532,6 +532,9 @@ impl GraphLoader {
                     Item::Rule(r) => {
                         ex.rules.insert(r.name.clone());
                     }
+                    Item::Interpretation(interp) => {
+                        ex.rules.insert(interp.name.clone());
+                    }
                     Item::Holding(h) => {
                         ex.holdings.insert(h.name.clone());
                     }
@@ -707,6 +710,29 @@ impl AliasResolver<'_> {
                     }
                     self.rewrite_block(&mut r.body);
                 }
+                Item::Interpretation(interp) => {
+                    for p in &mut interp.params {
+                        self.rewrite_type(&mut p.ty);
+                    }
+                    self.rewrite_type(&mut interp.return_type);
+                    if interp.target.contains("::")
+                        && let Some(canon) = self.resolve_qualified_symbol(
+                            &interp.target,
+                            SymbolKind::Rule,
+                            &interp.span,
+                        )
+                    {
+                        interp.target = canon;
+                    }
+                    for fol in &mut interp.follows {
+                        if let Some(canon) =
+                            self.resolve_qualified_symbol(fol, SymbolKind::Holding, &interp.span)
+                        {
+                            *fol = canon;
+                        }
+                    }
+                    self.rewrite_block(&mut interp.body);
+                }
                 Item::Holding(h) => {
                     for p in &mut h.params {
                         self.rewrite_type(&mut p.ty);
@@ -789,7 +815,8 @@ impl AliasResolver<'_> {
                             *target = canon;
                         }
                     }
-                    VerifyKind::NoCircuitSplit { target } => {
+                    VerifyKind::NoCircuitSplit { target }
+                    | VerifyKind::PreemptionSound { target } => {
                         if let Some(t) = target
                             && t.contains("::")
                             && let Some(canon) =

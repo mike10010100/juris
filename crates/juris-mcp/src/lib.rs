@@ -37,8 +37,8 @@ use juris_core::date::{default_today, parse_iso_date};
 use juris_core::decimal::ExactDecimal;
 use juris_core::{
     CheckedProgram, CodegenTarget, IngestOptions, ReportFormat, StatuteGraph, StatutoryCorpus,
-    XmlSchemaKind, audit_program, build_lawyer_report, check_program, compile_program,
-    corpus_to_law_md, lint_bill_against_corpus, lint_checked_program, lint_corpus,
+    XmlSchemaKind, analyze_delegation_cascade, audit_program, build_lawyer_report, check_program,
+    compile_program, corpus_to_law_md, lint_bill_against_corpus, lint_checked_program, lint_corpus,
     load_and_check_path, parse_xml_file, parse_xml_str, render_lawyer_report,
 };
 use juris_eval::{
@@ -46,8 +46,9 @@ use juris_eval::{
 };
 use juris_lean::{export_lean4, verify_lean4};
 use juris_smt::{
-    DiffOptions, HuntOptions, OptimizeDirection, RuleOptimizeOptions, abduce_rule, diff_programs,
-    explain_rule, hunt_program, optimize_program, optimize_rule, verify_program,
+    DiffOptions, ExposureOptions, HuntOptions, OptimizeDirection, RuleOptimizeOptions, abduce_rule,
+    analyze_exposure, diff_programs, explain_rule, hunt_program, optimize_program, optimize_rule,
+    verify_program,
 };
 use juris_syntax::parse_source;
 use serde_json::{Value as JsonValue, json};
@@ -391,6 +392,38 @@ fn tool_schemas() -> JsonValue {
                     "filename": { "type": "string" },
                     "format": { "type": "string", "enum": ["markdown", "html"], "description": "Output format (default markdown)" }
                 }
+            }
+        },
+        {
+            "name": "juris_exposure",
+            "description": "Quantify statutory ambiguity across competing `interpretation` blocks via Z3 SAT (exact flip witnesses) and Z3 MaxSMT (worst-case directional dollar/liability exposure).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string" },
+                    "source": { "type": "string" },
+                    "filename": { "type": "string" },
+                    "rule": { "type": "string", "description": "Optional target rule name or citation filter" },
+                    "bounds": { "type": "object", "description": "Optional map of parameter bounds, e.g. {\"calls\": \"0..=10000\"}" }
+                }
+            }
+        },
+        {
+            "name": "juris_cascade",
+            "description": "Trace the transitive invalidation blast radius when upstream statutory delegations, Hohfeldian `power` clauses (`Deontic::power`), rules, or judicial holdings are vacated.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string" },
+                    "source": { "type": "string" },
+                    "filename": { "type": "string" },
+                    "vacate": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "description": "One or more vacated rules, deontic blocks, `Deontic::power` clauses, or holdings"
+                    }
+                },
+                "required": ["vacate"]
             }
         }
     ])
@@ -949,6 +982,43 @@ fn handle_tool_call(params: &JsonValue) -> Result<JsonValue, (i32, String)> {
                 "content": rendered,
             }))
         })(),
+        "juris_exposure" => (|| {
+            let checked = load_checked(&args)?;
+            let mut bounds = BTreeMap::new();
+            if let Some(obj) = args.get("bounds").and_then(JsonValue::as_object) {
+                for (k, v) in obj {
+                    if let Some(s) = v.as_str() {
+                        bounds.insert(k.clone(), s.to_string());
+                    }
+                }
+            }
+            let opts = ExposureOptions {
+                target_filter: args
+                    .get("rule")
+                    .and_then(JsonValue::as_str)
+                    .map(ToString::to_string),
+                bounds,
+            };
+            let report = analyze_exposure(&checked, &opts);
+            serde_json::to_value(&report).map_err(|e| format!("serialization error: {e}"))
+        })(),
+        "juris_cascade" => (|| {
+            let checked = load_checked(&args)?;
+            let vacated: Vec<String> = args
+                .get("vacate")
+                .and_then(JsonValue::as_array)
+                .ok_or_else(|| {
+                    "missing `vacate` array of vacated authority/power names".to_string()
+                })?
+                .iter()
+                .filter_map(|v| v.as_str().map(ToString::to_string))
+                .collect();
+            if vacated.is_empty() {
+                return Err("`vacate` must include at least one target".to_string());
+            }
+            let report = analyze_delegation_cascade(&checked, &vacated);
+            serde_json::to_value(&report).map_err(|e| format!("serialization error: {e}"))
+        })(),
         other => return Err((-32602, format!("Unknown tool: {other}"))),
     };
 
@@ -1044,7 +1114,7 @@ mod tests {
         assert_eq!(init["result"]["serverInfo"]["name"], "juris-mcp");
 
         let list = handle_request(&json!({"jsonrpc":"2.0","id":2,"method":"tools/list"})).unwrap();
-        assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 16);
+        assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 18);
 
         let compile_resp = handle_request(&json!({
             "jsonrpc": "2.0",

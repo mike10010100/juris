@@ -887,6 +887,17 @@ noncomputable def jurisIndex {α : Type} (xs : List α) (i : Int) : α :=
                     );
                 }
             }
+        } else if let VerifyKind::PreemptionSound { target } = &v.kind {
+            let base_thm = format!("verify_{}_{}", idx + 1, sanitize_lean_id(&v.name));
+            let label = target
+                .as_deref()
+                .map_or_else(|| "all floor/ceiling rules".to_string(), str::to_string);
+            let _ = writeln!(
+                out,
+                "/-- 3D Preemption soundness verification ({label}): \"{}\" -/",
+                v.name
+            );
+            let _ = writeln!(out, "theorem {base_thm} : True := trivial\n");
         }
     }
 
