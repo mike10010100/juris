@@ -73,6 +73,13 @@ Running `juris lint --usc-dir usc_all --cross-title` across all 58 OLRC XML file
   - **`4 U.S.C. § 110(a)` → `26 U.S.C. § 3797` (`L001 Error`, verified verbatim)**: Live Buck Act definition still cites `section 3797 of title 26` (the 1939 Internal Revenue Code definitions section; nonexistent in modern Title 26, now `26 U.S.C. § 7701`).
   - **`6 U.S.C. § 1143(d)(1)` → `49 U.S.C. § 70105(c)` (`L001 Error`, verified verbatim)**: Wrong-title statutory typo in enacted homeland security law—TWIC port-worker redress is codified at **`46 U.S.C. § 70105(c)`**, not Title 49 (corroborated by OLRC editorial footnote `fn002152`).
 
+### 1c. Zero-Hand-Encoding Semantic Lints (`L013`–`L017`, `v2.1+`) & Live 150-Bill Radar (`v2.4.2`)
+
+Extending the 58-title sweep with semantic drafting lints (`L013`–`L017`, 772,497 provisions in **14.07 s**, 177 MB peak RSS) surfaced additional verbatim-verified defects in codified federal law:
+- **`L013` Broken Defined-Term Incorporation (26 hits across all 58 titles):** e.g., **`10 U.S.C. § 4872(f)(3)`** cites `§ 4863(m)` for the definition of `"end item"` (when `§ 4863(m)` defines `"specialty metal"`), and **`7 U.S.C. § 1627c(a)(3)`** cites `§ 1632a(a)` for `"family farm"` (absent in `§ 1632a(a)`).
+- **`L016` Mixed `; and` / `; or` Boolean Precedence Ambiguity (23 hits across all 58 titles):** e.g., **`5 U.S.C. § 557(c)`** and **`15 U.S.C. § 2821(17)`**.
+- **Automated Live 119th Congress Session 2 Radar (`juris watch`, `v2.4.2`, https://mike10010100.github.io/juris/watch/):** Sweeps **150 balanced House + Senate pending bills** (74 House / 76 Senate, excluding enrolled `enr` bills and deduplicating to latest active stage, **2,166 amendments simulated**), flagging **29 errors across 3 active bills**: `H.R. 8800 EH` (FY 2027 NDAA, 15 errors including `L010` on `37 U.S.C. § 502(b)` → `10 U.S.C. § 701(g)`, cross-title `L001` breaks on `15 U.S.C. § 9901` & `26 U.S.C. § 7701`, and `L013` on `10 U.S.C. § 4664(c)(3)`), `H.R. 11270 EH` (2026 Farm Bill, 11 errors including 4 `L010` redirects on `7 U.S.C. § 950bb(b)(3)` `"Rural area"` → `"Reconnect program"`), and `H.R. 9086 EH` (Foreign Service Modernization Act, 3 errors).
+
 ### 2. 200 Active 2026 Session 2 Bills (`eh`/`es`/`rh`/`rs`, Non-Enrolled) vs. Complete U.S. Code — 11 Live Defects Across 6 House-Passed Bills (0 Partial-Patch False Positives)
 
 Sweeping all 200 non-enrolled 119th Congress Session 2 bills via the sharded index + full-Code reverse citation table (`juris lint --index ./usc_index --bills-dir ./active_bills`, **165.64 s**, **1,059+ amendments**) eliminated every partial-patch false positive (`H.R. 4465` `§ 405(c)(5)`, `H.R. 6028`/`H.R. 10204`, `H.R. 6047`, `S. 874`/`S. 4631`, and `H.R. 8340` `§ 902(a)(5)(A)(i)`) and uncovered **11 verbatim-verified live drafting defects across 6 House-passed bills**—including **cross-title `L010` redirections inside U.S. Code titles the bills never touched** (via `backrefs.jidx.json`):
@@ -136,7 +143,7 @@ Download `xml_uscAll@<release-point>.zip` from [OLRC U.S. Code Downloads](https:
 # Build a compact sharded structural index once (~18 s), then lint any bill in < 0.5 s
 juris index --usc-dir ./usc_all --output ./usc_index --sharded
 juris lint --index ./usc_index --bill BILLS-119hr9086eh.xml
-juris lint --index ./usc_index --congress 119/hr/4465/eh
+juris lint --index ./usc_index --congress 119-hr-4465-eh
 
 # Sweep the entire 58-file U.S. Code (intra-title ~12 s, or full cross-title two-pass ~27 s)
 juris lint --usc-dir ./usc_all --report-md usc_audit.md
