@@ -442,6 +442,54 @@ pub fn lint_bill_against_corpus_full(
                         continue;
                     }
                     amendments_applied += 1;
+                    // Handle `<quoted-block>` self-wrappers that re-emit the target's own header
+                    // (e.g., amending `subsection (a)` by inserting `<subsection>(a)<paragraph>(1)...`):
+                    // unwrap and attach the nested children directly under `target_id`.
+                    if matches!(mode, InsertMode::Inline)
+                        && !ins.children.is_empty()
+                        && patched
+                            .provisions
+                            .get(target_id)
+                            .is_some_and(|tn| tn.kind == ins.kind && tn.num == ins.num)
+                    {
+                        for (ckind, cnum) in &ins.children {
+                            let cid = format!("{target_id}/{cnum}");
+                            if let Some(tnode) = patched.provisions.get_mut(target_id) {
+                                if !tnode.children.contains(&cid) {
+                                    tnode.children.push(cid.clone());
+                                }
+                                if !tnode
+                                    .child_designations
+                                    .iter()
+                                    .any(|(k, n, _)| *k == *ckind && n == cnum)
+                                {
+                                    tnode.child_designations.push((
+                                        *ckind,
+                                        cnum.clone(),
+                                        cid.clone(),
+                                    ));
+                                }
+                            }
+                            patched.provisions.entry(cid.clone()).or_insert_with(|| {
+                                ProvisionNode {
+                                    id: cid,
+                                    parent_id: Some(target_id.clone()),
+                                    kind: *ckind,
+                                    num: cnum.clone(),
+                                    heading: None,
+                                    status: ProvisionStatus::InForce,
+                                    text: String::new(),
+                                    continuation_text: String::new(),
+                                    children: Vec::new(),
+                                    child_designations: Vec::new(),
+                                    cross_refs: Vec::new(),
+                                    quoted_insertions: Vec::new(),
+                                    source_file: parsed.source_file.clone(),
+                                }
+                            });
+                        }
+                        continue;
+                    }
                     let new_id = format!("{target_id}/{}", ins.num);
                     let already_enacted = patched.provisions.get(&new_id).is_some_and(|existing| {
                         existing.status.is_in_force()
@@ -497,13 +545,31 @@ pub fn lint_bill_against_corpus_full(
                         }
 
                         if !*has_unresolved_dependency && let Ok(added_n) = ins.num.parse::<u32>() {
-                            let existing_max = tnode
+                            let direct_max = tnode
                                 .child_designations
                                 .iter()
                                 .filter(|(k, _, _)| *k == ins.kind)
                                 .filter_map(|(_, n, _)| n.parse::<u32>().ok())
                                 .max()
                                 .unwrap_or(0);
+                            let single_wrapper_max = if direct_max == 0 && tnode.children.len() == 1
+                            {
+                                patched
+                                    .provisions
+                                    .get(&tnode.children[0])
+                                    .and_then(|only_child| {
+                                        only_child
+                                            .child_designations
+                                            .iter()
+                                            .filter(|(k, _, _)| *k == ins.kind)
+                                            .filter_map(|(_, n, _)| n.parse::<u32>().ok())
+                                            .max()
+                                    })
+                                    .unwrap_or(0)
+                            } else {
+                                0
+                            };
+                            let existing_max = direct_max.max(single_wrapper_max);
                             if added_n > existing_max + 1 {
                                 // Defer `L005` emission until all bill ops finish so later sections
                                 // inserting the intermediate number (e.g., H.R. 6047 adding `(9)` in
