@@ -2556,7 +2556,7 @@ fn run_watch_sweep(
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .collect();
-        let mut candidates: Vec<(u8, String, String)> = Vec::new();
+        let mut raw_entries: Vec<(String, String)> = Vec::new();
         for btype in types {
             let feed_url =
                 format!("https://www.govinfo.gov/bulkdata/json/BILLS/{cong}/{session}/{btype}");
@@ -2571,28 +2571,11 @@ fn run_watch_sweep(
                     let Some(link) = f.get("link").and_then(serde_json::Value::as_str) else {
                         continue;
                     };
-                    let lower = name.to_ascii_lowercase();
-                    if !Path::new(&lower)
-                        .extension()
-                        .is_some_and(|ext| ext.eq_ignore_ascii_case("xml"))
-                        || lower.ends_with("enr.xml")
-                    {
-                        continue;
-                    }
-                    // Prioritize engrossed / reported stages ahead of introduced bills
-                    let prio = if lower.ends_with("eh.xml") || lower.ends_with("es.xml") {
-                        0
-                    } else if lower.ends_with("rh.xml") || lower.ends_with("rs.xml") {
-                        1
-                    } else {
-                        2
-                    };
-                    candidates.push((prio, name.to_string(), link.to_string()));
+                    raw_entries.push((name.to_string(), link.to_string()));
                 }
             }
         }
-        candidates.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| b.1.cmp(&a.1)));
-        for (_, name, link) in candidates.into_iter().take(limit) {
+        for (name, link) in select_active_govinfo_bills(&raw_entries, limit) {
             if let Ok(corpus) = fetch_https_bill_xml(&link) {
                 bills.push((name, Some(link), corpus));
             }
@@ -2688,4 +2671,249 @@ fn run_watch_sweep(
 
     watch.sort_by_severity();
     Ok(watch)
+}
+
+/// Parsed components of a `GovInfo` bulkdata bill XML filename (e.g., `BILLS-119hr9086eh.xml`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ParsedGovInfoBill {
+    stem: String,
+    bill_type: String,
+    bill_num: u32,
+    stage: String,
+}
+
+/// Parses a `GovInfo` bill XML filename (e.g., `BILLS-119s629es.xml` or `BILLS-119hr9086eh.xml`)
+/// into its lowercase stem, bill type (`hr`/`s`), numeric bill number, and stage suffix.
+fn parse_govinfo_bill_stem_and_stage(filename: &str) -> Option<ParsedGovInfoBill> {
+    let lower = filename.trim().to_ascii_lowercase();
+    let body = lower.strip_suffix(".xml")?;
+    let rest = body.strip_prefix("bills-")?;
+    let bytes = rest.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() && bytes[i].is_ascii_digit() {
+        i += 1;
+    }
+    if i == 0 {
+        return None;
+    }
+    let type_start = i;
+    while i < bytes.len() && bytes[i].is_ascii_alphabetic() {
+        i += 1;
+    }
+    if i == type_start {
+        return None;
+    }
+    let num_start = i;
+    while i < bytes.len() && bytes[i].is_ascii_digit() {
+        i += 1;
+    }
+    if i == num_start || i >= bytes.len() {
+        return None;
+    }
+    let bill_num = rest[num_start..i].parse::<u32>().ok()?;
+    Some(ParsedGovInfoBill {
+        stem: rest[..i].to_string(),
+        bill_type: rest[type_start..num_start].to_string(),
+        bill_num,
+        stage: rest[i..].to_string(),
+    })
+}
+
+/// Maps a `GovInfo` bill stage suffix to an active priority rank (lower = further along in the
+/// legislative lifecycle). Returns `None` for enrolled (`enr`) bills that already passed both
+/// chambers and are excluded from pending-bill linting.
+fn govinfo_stage_rank(stage: &str) -> Option<u8> {
+    if stage == "enr" || stage.starts_with("enr") {
+        return None;
+    }
+    let rank = match stage {
+        "eas" | "eas2" | "eah" | "eah2" | "cps" | "cph" | "pp" | "ash" | "ath" | "ats" => 0,
+        "eh" | "es" => 1,
+        "rfs" | "rfh" | "rds" | "rdh" | "pcs" | "pch" => 2,
+        "rh" | "rs" | "rhuc" | "cdh" | "cds" => 3,
+        _ => 4,
+    };
+    Some(rank)
+}
+
+/// Filters raw `GovInfo` bulkdata JSON `(name, link)` entries to unique pending bills:
+/// 1. Drops any bill stem that already has an Enrolled (`enr`) XML file in the feed (preventing
+///    false collisions from stale earlier stages of already-enacted Public Laws).
+/// 2. Deduplicates multi-stage pending bills to their single most-advanced active stage.
+/// 3. Within each stage priority tier, sorts numerically newest-first (`bill_num DESC`) and
+///    interleaves round-robin across bill types (`hr`, `s`, ...) so both chambers are represented
+///    equally, then truncates to `limit`.
+fn select_active_govinfo_bills(
+    raw_entries: &[(String, String)],
+    limit: usize,
+) -> Vec<(String, String)> {
+    type ChamberBillList = Vec<(u32, String, String)>;
+    let mut enrolled_stems: BTreeSet<String> = BTreeSet::new();
+    let mut parsed_entries: Vec<(ParsedGovInfoBill, String, String)> = Vec::new();
+    for (name, link) in raw_entries {
+        if let Some(info) = parse_govinfo_bill_stem_and_stage(name) {
+            if govinfo_stage_rank(&info.stage).is_none() {
+                enrolled_stems.insert(info.stem);
+            } else {
+                parsed_entries.push((info, name.clone(), link.clone()));
+            }
+        }
+    }
+
+    let mut latest_by_stem: BTreeMap<String, (u8, ParsedGovInfoBill, String, String)> =
+        BTreeMap::new();
+    for (info, name, link) in parsed_entries {
+        if enrolled_stems.contains(&info.stem) {
+            continue;
+        }
+        let Some(rank) = govinfo_stage_rank(&info.stage) else {
+            continue;
+        };
+        let stem = info.stem.clone();
+        match latest_by_stem.get(&stem) {
+            Some((existing_rank, _, existing_name, _))
+                if *existing_rank < rank || (*existing_rank == rank && *existing_name >= name) => {}
+            _ => {
+                latest_by_stem.insert(stem, (rank, info, name, link));
+            }
+        }
+    }
+
+    // Group by (stage_rank -> bill_type -> Vec<(bill_num, name, link)>) and interleave round-robin
+    let mut by_rank: BTreeMap<u8, BTreeMap<String, ChamberBillList>> = BTreeMap::new();
+    for (rank, info, name, link) in latest_by_stem.into_values() {
+        by_rank
+            .entry(rank)
+            .or_default()
+            .entry(info.bill_type)
+            .or_default()
+            .push((info.bill_num, name, link));
+    }
+
+    let mut out: Vec<(String, String)> = Vec::with_capacity(limit);
+    for mut chambers in by_rank.into_values() {
+        let mut queues: Vec<std::collections::VecDeque<(String, String)>> = chambers
+            .values_mut()
+            .map(|list| {
+                list.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+                list.drain(..).map(|(_, n, l)| (n, l)).collect()
+            })
+            .collect();
+        while out.len() < limit {
+            let mut progressed = false;
+            for q in &mut queues {
+                if out.len() >= limit {
+                    break;
+                }
+                if let Some(item) = q.pop_front() {
+                    out.push(item);
+                    progressed = true;
+                }
+            }
+            if !progressed {
+                break;
+            }
+        }
+        if out.len() >= limit {
+            break;
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod govinfo_watch_tests {
+    use super::{
+        ParsedGovInfoBill, parse_govinfo_bill_stem_and_stage, select_active_govinfo_bills,
+    };
+
+    #[test]
+    fn excludes_all_stages_of_enrolled_bills_and_deduplicates_to_latest_stage() {
+        assert_eq!(
+            parse_govinfo_bill_stem_and_stage("BILLS-119s629es.xml"),
+            Some(ParsedGovInfoBill {
+                stem: "119s629".to_string(),
+                bill_type: "s".to_string(),
+                bill_num: 629,
+                stage: "es".to_string(),
+            })
+        );
+        assert_eq!(
+            parse_govinfo_bill_stem_and_stage("BILLS-119hr9086eas2.xml"),
+            Some(ParsedGovInfoBill {
+                stem: "119hr9086".to_string(),
+                bill_type: "hr".to_string(),
+                bill_num: 9086,
+                stage: "eas2".to_string(),
+            })
+        );
+        assert_eq!(parse_govinfo_bill_stem_and_stage("BILLS-119-2-s.zip"), None);
+
+        let entries = vec![
+            // S. 629 has both `es` and `enr` -> BOTH must be excluded!
+            (
+                "BILLS-119s629es.xml".to_string(),
+                "https://example.org/s629es.xml".to_string(),
+            ),
+            (
+                "BILLS-119s629enr.xml".to_string(),
+                "https://example.org/s629enr.xml".to_string(),
+            ),
+            // H.R. 9086 has `ih`, `rh`, `eh`, `rfs`, `eas` -> keep ONLY `eas`!
+            (
+                "BILLS-119hr9086ih.xml".to_string(),
+                "https://example.org/hr9086ih.xml".to_string(),
+            ),
+            (
+                "BILLS-119hr9086rh.xml".to_string(),
+                "https://example.org/hr9086rh.xml".to_string(),
+            ),
+            (
+                "BILLS-119hr9086eh.xml".to_string(),
+                "https://example.org/hr9086eh.xml".to_string(),
+            ),
+            (
+                "BILLS-119hr9086rfs.xml".to_string(),
+                "https://example.org/hr9086rfs.xml".to_string(),
+            ),
+            (
+                "BILLS-119hr9086eas.xml".to_string(),
+                "https://example.org/hr9086eas.xml".to_string(),
+            ),
+            // H.R. 4465 vs S. 900 vs S. 1200 in tier 1 -> interleaved hr/s with numeric DESC (1200 > 900)!
+            (
+                "BILLS-119hr4465ih.xml".to_string(),
+                "https://example.org/hr4465ih.xml".to_string(),
+            ),
+            (
+                "BILLS-119hr4465eh.xml".to_string(),
+                "https://example.org/hr4465eh.xml".to_string(),
+            ),
+            (
+                "BILLS-119s900es.xml".to_string(),
+                "https://example.org/s900es.xml".to_string(),
+            ),
+            (
+                "BILLS-119s1200es.xml".to_string(),
+                "https://example.org/s1200es.xml".to_string(),
+            ),
+            // Non-XML archive ignored
+            (
+                "BILLS-119-2-hr.zip".to_string(),
+                "https://example.org/hr.zip".to_string(),
+            ),
+        ];
+
+        let active = select_active_govinfo_bills(&entries, 10);
+        let names: Vec<&str> = active.iter().map(|(n, _)| n.as_str()).collect();
+        assert_eq!(
+            names,
+            vec![
+                "BILLS-119hr9086eas.xml",
+                "BILLS-119hr4465eh.xml",
+                "BILLS-119s1200es.xml",
+                "BILLS-119s900es.xml",
+            ]
+        );
+    }
 }
