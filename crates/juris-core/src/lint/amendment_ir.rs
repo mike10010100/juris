@@ -1,7 +1,7 @@
 //! Pure English-to-IR bill amendment parser and intra-bill topological dependency scheduler.
 //!
 //! Translates pending Congress.gov Bill XML prose instructions into a typed [`BillAmendmentPlan`]
-//! of [`AmendmentOp`] operations before [`super::patch_engine`] mutates any statutory tree.
+//! of [`AmendmentOp`] operations before `patch_engine` mutates any statutory tree.
 
 use super::LintFinding;
 use super::corpus::check_drafting_typos;

@@ -16,6 +16,8 @@ members = [
 version = "2.4.2"
 edition = "2024"
 license = "MIT OR Apache-2.0"
+repository = "https://github.com/mike10010100/juris"
+homepage = "https://mike10010100.github.io/juris/"
 
 [workspace.dependencies]
 serde = { version = "1", features = ["derive"] }

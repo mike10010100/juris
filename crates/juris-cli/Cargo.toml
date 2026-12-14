@@ -3,6 +3,9 @@ name = "juris-cli"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+description = "Command-line interface and HTTP/1.1 contestable decision engine for the juris legislative linter and statutory compiler"
 
 [[bin]]
 name = "juris"
@@ -19,4 +22,3 @@ juris-mcp.workspace = true
 clap.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-thiserror.workspace = true

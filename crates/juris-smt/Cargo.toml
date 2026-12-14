@@ -3,6 +3,9 @@ name = "juris-smt"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+description = "Z3/CVC5 SMT-LIB2 verifier, loophole hunter, MaxSMT optimizer, abduction, counterfactual explainer, and boundary attester for juris"
 
 [dependencies]
 juris-syntax.workspace = true
@@ -10,4 +13,3 @@ juris-core.workspace = true
 juris-eval.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-thiserror.workspace = true

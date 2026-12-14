@@ -3,7 +3,9 @@ name = "juris-wasm"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "WebAssembly bindings for running the juris legal language compiler, Kleene evaluator, deontic simulator, XML linter, and Lean 4 exporter in the browser."
+repository.workspace = true
+homepage.workspace = true
+description = "WebAssembly bindings for running the juris legal language compiler, Kleene adaptive intake, deontic simulator, XML/.docx linter, and Lean 4 exporter in the browser"
 
 [lib]
 crate-type = ["cdylib", "rlib"]

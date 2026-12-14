@@ -3,6 +3,9 @@ name = "juris-core"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+description = "Unified IR, type/effect/authority checker, legislative XML/.docx linter, annotator, SDK codegen, and review packets for juris"
 
 [dependencies]
 juris-syntax.workspace = true

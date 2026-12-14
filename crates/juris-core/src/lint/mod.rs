@@ -1,11 +1,12 @@
 //! Structural statutory corpus linter, bill-amendment IR, and Lean 4 certificate exporter.
 //!
 //! Organized into clean stages:
-//! - [`corpus`]: standalone USLM/eCFR corpus checks (`L001`–`L004`, `L008`) and `.law` AST checks (`L009`, `L012`).
-//! - [`amendment_ir`]: pure English-to-IR bill instruction parser (`parse_bill_amendments`) with intra-bill
+//! - `corpus`: standalone USLM/eCFR corpus checks (`L001`–`L004`, `L008`) and `.law` AST checks (`L009`, `L012`).
+//! - `amendment_ir`: pure English-to-IR bill instruction parser (`parse_bill_amendments`) with intra-bill
 //!   topological dependency ordering for `"as amended by section X"` clauses.
-//! - [`patch_engine`]: side-effect-isolated structural patch executor applying [`AmendmentOp`] plans to a
+//! - `patch_engine`: side-effect-isolated structural patch executor applying [`AmendmentOp`] plans to a
 //!   base [`StatutoryCorpus`], checking `L004`–`L007`, `L010`, `L011`, and baseline-diffed post-patch defects.
+//! - `semantic`: zero-hand-encoding semantic and drafting lints (`L013`–`L017`) over raw XML and `.docx`.
 
 /// Pure bill-amendment English-to-IR parser and intra-bill dependency scheduler.
 pub mod amendment_ir;

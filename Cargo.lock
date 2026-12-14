@@ -297,7 +297,6 @@ dependencies = [
  "juris-syntax",
  "serde",
  "serde_json",
- "thiserror",
 ]
 
 [[package]]
@@ -333,7 +332,6 @@ dependencies = [
  "juris-core",
  "juris-syntax",
  "serde",
- "thiserror",
 ]
 
 [[package]]
@@ -342,7 +340,6 @@ version = "2.4.2"
 dependencies = [
  "juris-core",
  "juris-syntax",
- "serde",
  "serde_json",
 ]
 
@@ -355,9 +352,7 @@ dependencies = [
  "juris-lean",
  "juris-smt",
  "juris-syntax",
- "serde",
  "serde_json",
- "thiserror",
 ]
 
 [[package]]
@@ -369,7 +364,6 @@ dependencies = [
  "juris-syntax",
  "serde",
  "serde_json",
- "thiserror",
 ]
 
 [[package]]
