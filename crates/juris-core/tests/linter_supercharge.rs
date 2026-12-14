@@ -1098,4 +1098,46 @@ fn already_enacted_identical_insertion_suppresses_l004_while_real_collision_stil
         "inline designation of unnumbered prose as (1) followed by adding (2) must not emit L005: {:?}",
         rep_unnum.findings
     );
+
+    // 5. `<quoted-block>` self-wrapper (`in subsection (a)` inserting `<subsection>(a)<paragraph>(1)` then adding `(2)`)
+    //    and `is amended, in subsection (g)—` comma lead-in must not emit fake L005!
+    let wrap_base_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<uscDoc xmlns="http://xml.house.gov/schemas/uslm/1.0"><main><title identifier="/us/usc/t7">
+  <section identifier="/us/usc/t7/s6922"><num value="6922">§ 6922.</num>
+    <subsection identifier="/us/usc/t7/s6922/a"><num value="a">(a)</num>
+      <content>In this section, the Secretary shall administer food defense.</content>
+    </subsection>
+  </section>
+  <section identifier="/us/usc/t7/s7653"><num value="7653">§ 7653.</num>
+    <subsection identifier="/us/usc/t7/s7653/f"><num value="f">(f)</num>
+      <paragraph identifier="/us/usc/t7/s7653/f/1"><num value="1">(1)</num><content>P1.</content></paragraph>
+      <paragraph identifier="/us/usc/t7/s7653/f/2"><num value="2">(2)</num><content>P2.</content></paragraph>
+    </subsection>
+  </section>
+</title></main></uscDoc>"#;
+    let wrap_bill_xml = r#"<bill><form><legis-num>H.R. 11270</legis-num></form><legis-body>
+      <section><enum>12301.</enum><text>Section 221 of the Act (7 U.S.C. 6922) is amended—</text>
+        <paragraph><enum>(1)</enum><text>in subsection (a)—</text>
+          <subparagraph><enum>(A)</enum><text>by striking the subsection designation and inserting the following:
+            <quoted-block><subsection><enum>(a)</enum><header>Definitions</header><paragraph><enum>(1)</enum><text>The</text></paragraph></subsection></quoted-block></text></subparagraph>
+          <subparagraph><enum>(B)</enum><text>by adding at the end the following:
+            <quoted-block><paragraph><enum>(2)</enum><text>Critical infrastructure.</text></paragraph></quoted-block></text></subparagraph>
+        </paragraph>
+      </section>
+      <section><enum>10218.</enum><text>Section 407 of the Act (7 U.S.C. 7653) is amended, in subsection (f)—</text>
+        <paragraph><enum>(1)</enum><text>by adding at the end the following:
+          <quoted-block><paragraph><enum>(3)</enum><text>P3.</text></paragraph></quoted-block></text></paragraph>
+      </section>
+    </legis-body></bill>"#;
+    let wrap_base = parse_xml_str(wrap_base_xml, "usc07.xml", &[]).unwrap();
+    let wrap_bill = parse_xml_str(wrap_bill_xml, "hr11270.xml", &[]).unwrap();
+    let rep_wrap = lint_bill_against_corpus(&wrap_base, &wrap_bill);
+    assert!(
+        !rep_wrap
+            .findings
+            .iter()
+            .any(|f| f.kind == LintKind::DesignationGap),
+        "self-wrapper quoted block and `is amended, in subsection` must not emit L005: {:?}",
+        rep_wrap.findings
+    );
 }

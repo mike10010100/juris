@@ -4,6 +4,13 @@ All notable changes to `juris` are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and `juris` adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html) starting at `1.0.0`.
 
+## [2.4.2] - 2026-12-13
+
+### Fixed
+- **Quoted-Block Self-Wrapper Unwrapping & Comma-Lead Refinement (`crates/juris-core/src/lint/patch_engine.rs`, `crates/juris-core/src/lint/amendment_ir.rs`)**:
+  - When an inline `<quoted-block>` repeats the target's own header (e.g., amending `subsection (a)` by inserting `<subsection>(a)<paragraph>(1)...`), unwraps the self-wrapper and attaches its nested children directly under the target so subsequent `(2)` additions do not trigger false `L005` designation gaps (clearing the Farm Bill `H.R. 11270 EH` self-wrapper `L005`s).
+  - Supports `"is amended, in subsection (...)"` comma lead-ins in `refine_target_from_lead`.
+
 ## [2.4.1] - 2026-12-13
 
 ### Fixed

@@ -598,14 +598,18 @@ fn refine_target_from_lead(current: &str, text: &str) -> Option<String> {
             return Some(out);
         }
     }
+    let lead_trimmed = lower.find("is amended, ").map_or(trimmed, |i| {
+        trimmed[i + "is amended, ".len()..].trim_start()
+    });
+    let lead_lower = lead_trimmed.to_ascii_lowercase();
     for (prefix, kind) in [
         ("in subsection (", SubdivisionKind::Subsection),
         ("in paragraph (", SubdivisionKind::Paragraph),
         ("in subparagraph (", SubdivisionKind::Subparagraph),
         ("in clause (", SubdivisionKind::Clause),
     ] {
-        if lower.starts_with(prefix) {
-            let mut rem = &trimmed[prefix.len() - 1..];
+        if lead_lower.starts_with(prefix) {
+            let mut rem = &lead_trimmed[prefix.len() - 1..];
             let mut segs: Vec<&str> = Vec::new();
             while let Some(after_open) = rem.strip_prefix('(') {
                 let Some(close) = after_open.find(')') else {

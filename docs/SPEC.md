@@ -1,6 +1,6 @@
 # The `juris` Language & Verification Specification (v2.0)
 
-This specification defines the syntax, static semantics, runtime evaluation rules, adaptive intake semantics, contestable HTTP decision engine, production SDK code generation, formal verification encodings, diagnostic codes, and backend soundness boundaries for **`juris` 2.x** (current release: **`2.4.1`**).
+This specification defines the syntax, static semantics, runtime evaluation rules, adaptive intake semantics, contestable HTTP decision engine, production SDK code generation, formal verification encodings, diagnostic codes, and backend soundness boundaries for **`juris` 2.x** (current release: **`2.4.2`**).
 
 ---
 
