@@ -1,4 +1,4 @@
-# The `juris` Language & Verification Specification (v2.0)
+# The `juris` Language & Verification Specification (v2.x)
 
 This specification defines the syntax, static semantics, runtime evaluation rules, adaptive intake semantics, contestable HTTP decision engine, production SDK code generation, formal verification encodings, diagnostic codes, and backend soundness boundaries for **`juris` 2.x** (current release: **`2.4.2`**).
 
@@ -135,7 +135,8 @@ VerifyBody    := "forall" QuantList [ "where" Expr ] "{" Expr "}"
                | "no_conflict" [ "on" Ident ]
                | "deontic_consistent" [ Ident ] [ "steps" IntLit ]
                | "no_zombie_precedent"
-               | "no_circuit_split" [ "on" StringLit ] ;
+               | "no_circuit_split" [ "on" StringLit ]
+               | "preemption_sound" [ "on" Ident ] ;
 
 OptimizeDecl  := "optimize" StringLit "{"
                  ( "maximize" | "minimize" ) "forall" QuantList [ "where" Expr ]
@@ -162,7 +163,7 @@ Stmt          := "let" Ident [ ":" TypeExpr ] "=" Expr ";"
 ```
 
 ### 2.1 Parser Error Recovery
-`parse_source_recovering` parses top-level items sequentially; upon encountering a syntax error, it records the `SyntaxError` span and synchronizes forward to the next top-level item starter (`import`, `authority`, `domain`, `party`, `adjudicator`, `struct`, `enum`, `pure`, `rule`, `fixpoint`, `holding`, `repeals`, `deontic`, `verify`, `optimize`, `test`) so `juris check` and `juris lsp` report all top-level syntax errors in one pass.
+`parse_source_recovering` parses top-level items sequentially; upon encountering a syntax error, it records the `SyntaxError` span and synchronizes forward to the next top-level item starter (`import`, `authority`, `domain`, `party`, `adjudicator`, `struct`, `enum`, `pure`, `rule`, `fixpoint`, `interpretation`, `holding`, `repeals`, `deontic`, `verify`, `optimize`, `test`) so `juris check` and `juris lsp` report all top-level syntax errors in one pass.
 
 ---
 
@@ -277,6 +278,7 @@ Judicial decisions are first-class declarations with a three-tier hierarchy:
 ### Structural Corpus & Bill Linter (`juris lint`)
 - `L001`: Dangling internal or cross-title cross-reference (`Error` for explicit/unresolved broken targets; `Warning` for explicit sibling context-carried shorthands and pre-1950 FDCA numeric-subparagraph conventions)
 - `L002`: Citation to repealed, omitted, or reserved provision (`Error`) or editorially transferred provision (`Warning`)
+- `L003`: Provision directly citing its own canonical identifier (`SelfReference`)
 - `L004` / `L005`: Duplicate or skipped subdivision designation (with Ramseyer Before/After context on bill insertions)
 - `L006`: Wrong statutory level word (e.g., `"section"` vs. `"subsection"`)
 - `L007`: Orphaned `"matter following"` amendment anchor

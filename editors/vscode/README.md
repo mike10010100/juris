@@ -25,7 +25,7 @@ npm install
 code --extensionDevelopmentPath="$PWD"
 # Or package a VSIX archive:
 npx @vscode/vsce package
-code --install-extension juris-lang-1.1.0.vsix
+code --install-extension juris-lang-2.4.2.vsix
 ```
 
 ## Settings

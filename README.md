@@ -42,6 +42,11 @@
 - **Case-Law Precedent, Court Hierarchy & Circuit-Split Verification (`holding`):** First-class `holding` declarations with `SupremeCourt > Appellate(Circuit) > Trial(District)` stare decisis (`E0701`–`E0704`), `overrules`, `follows`, `distinguishes`, and statutory `abrogated_by`; transitive zombie-precedent auditing (`L012` / `verify { no_zombie_precedent }`); Z3 symbolic appellate circuit-split witness synthesis (`verify { no_circuit_split }`); bitemporal forum-aware `juris eval --court`; precedent edges in `juris graph`; and zero-`sorry` Lean 4.36 precedent proofs.
 - **Zero-`sorry` Lean 4 Export, Canonical Formatter, LSP, VS Code, WebAssembly Playground & MCP:** Built-in SMT-LIB2 verifier (`z3`/`cvc5` or `uv` `z3-solver`), zero-`sorry` Lean 4.36+ proof synthesizer & kernel verifier (`juris export --target lean4 --verify`), comment- & Markdown-preserving canonical formatter (`juris fmt`), recovering parser with multi-span cross-file diagnostics, pure-Rust stdio Language Server (`juris lsp`) + VS Code extension ([editors/vscode/](editors/vscode/README.md)), zero-install [WebAssembly Browser Playground](https://mike10010100.github.io/juris/) ([playground/](playground/README.md) + `crates/juris-wasm`), and a 21-tool stdio MCP server (`juris mcp`).
 
+## Install & How-To Guide
+
+- **Step-by-step workflows:** See **[docs/HOWTO.md](docs/HOWTO.md)** for task-oriented walkthroughs covering Word `.docx` margin-comment redlining, building a 58-title sharded U.S. Code index, running your own Congress CI radar, formalizing `.law.md` statutes, deploying `juris serve` + SDKs, and configuring VS Code / MCP.
+- **Pre-built binaries:** Download `linux-x86_64`, `macos-universal`, or `windows-x86_64` archives from [GitHub Releases](https://github.com/mike10010100/juris/releases/latest), or install from source via `cargo install --path crates/juris-cli`.
+
 ## Quick Start
 
 ```bash
@@ -192,7 +197,7 @@ cargo build --release
 # ./target/release/juris index --usc-dir ./usc_all --ecfr-dir ./ecfr --output ./usc_index --sharded
 # ./target/release/juris lint --index ./usc_index --bill BILLS-119hr4465eh.xml
 # ./target/release/juris lint --ecfr-dir ./ecfr --usc-dir ./usc_all
-# ./target/release/juris watch --index ./usc_index --congress 119 --session 2 --limit 40 --output-dir ./congress-ci
+# ./target/release/juris watch --index ./usc_index --congress 119 --session 2 --limit 150 --output-dir ./congress-ci
 # ./target/release/juris lint --usc-dir ./usc_all --cross-title --report-md usc_crosstitle_audit.md
 # ./target/release/juris lint draft_bill.docx --annotate-docx draft_bill_redlined.docx   # Native Word margin comments directly on offending paragraphs!
 
@@ -204,8 +209,9 @@ cargo build --release
 ./target/release/juris mcp
 ```
 
-## Specification, Stability & Licensing
+## Specification, How-To, Stability & Licensing
 
+- **Practical How-To Guide**: [docs/HOWTO.md](docs/HOWTO.md) — copy-pasteable walkthroughs for `.docx`/XML linting, sharded U.S.C. indexing, `juris watch`, `.law.md` formalization + drift sync, `juris serve`, Python/TS/Rust SDK packages, and VS Code / MCP setup.
 - **Language & Soundness Specification**: [docs/SPEC.md](docs/SPEC.md) — full EBNF grammar, static/dynamic semantics, diagnostic/lint/hunt code catalog (`E0101`–`E0707`, `L001`–`L017`, `H001`–`H007`), three-backend soundness & boundedness matrix (`juris-eval` vs. Z3 vs. Lean 4.36), and `2.x` compatibility guarantees.
 - **Real-World Federal XML Audit**: [docs/REAL_CORPORA_AUDIT.md](docs/REAL_CORPORA_AUDIT.md) — benchmarks and verbatim-verified defects across the complete 58-title OLRC U.S. Code (including cross-title sweeps & sharded `< 0.5 s` bill linting), 200 active 119th Congress bills (including H.R. 4465, H.R. 9086, H.R. 7726, H.R. 2406), USLM 2.0 Public Laws, and eCFR Titles 16 & 29.
 - **Editor & Browser Tooling**: [VS Code Extension](editors/vscode/README.md) (`.law` & `.law.md` TextMate + `juris lsp`) and [Live WebAssembly Browser Playground](https://mike10010100.github.io/juris/) ([build docs](playground/README.md), `crates/juris-wasm`).
