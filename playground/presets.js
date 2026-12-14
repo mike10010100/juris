@@ -390,4 +390,288 @@ rule apa_deference_required(statute_ambiguous: Bool, agency_reasonable: Bool) ->
 </akomaNtoso>
 `,
   },
+  {
+    id: "snap_2026",
+    label: "8. 2026 Federal SNAP Eligibility & Adaptive Intake (.law.md)",
+    filename: "snap_2026_eligibility.law.md",
+    rule: "snap_determination_with_good_cause",
+    asOf: "2026-01-01",
+    court: "",
+    facts: "{}",
+    events: "[]",
+    defaultTab: "tab-intake",
+    source: `# Showcase 14: 2026 Federal SNAP Eligibility & Monthly Allotment (7 U.S.C. §§ 2014, 2017)
+
+Try the **Adaptive Intake** tab: leave answers blank or enter \`categorically_eligible = false\`,
+\`has_elderly_or_disabled = false\`, \`countable_assets = $5000.00\` — Kleene 3-valued logic resolves
+\`$0.00\` immediately and skips 7 remaining questions (income, shelter, dependent care, medical, work quit).
+
+\`\`\`juris
+authority Statute(Federal);
+domain PublicBenefits;
+adjudicator StateSnapAgency;
+
+struct SnapHousehold {
+    household_size: Int in 1..=8,
+    categorically_eligible: Bool,
+    has_elderly_or_disabled: Bool,
+    countable_assets: Money<USD> in $0.00..=$50_000.00,
+    earned_income: Money<USD> in $0.00..=$20_000.00,
+    unearned_income: Money<USD> in $0.00..=$20_000.00,
+    dependent_care: Money<USD> in $0.00..=$5_000.00,
+    medical_expenses: Money<USD> in $0.00..=$5_000.00,
+    shelter_costs: Money<USD> in $0.00..=$6_000.00,
+    voluntary_quit_without_good_cause: Bool,
+}
+
+#[cite("7 U.S.C. § 2014(c)(1) — FY 2026 100% Monthly FPL (48 States & D.C.)")]
+#[usc("/us/usc/t7/s2014/c/1")]
+#[provision_hash("e0904ec76b6f55d1")]
+pure rule snap_net_income_limit(size: Int in 1..=8) -> Money<USD> {
+    if size <= 1 { $1_305.00 }
+    else if size == 2 { $1_763.00 }
+    else if size == 3 { $2_221.00 }
+    else if size == 4 { $2_680.00 }
+    else if size == 5 { $3_138.00 }
+    else if size == 6 { $3_596.00 }
+    else if size == 7 { $4_055.00 }
+    else { $4_513.00 }
+}
+
+#[cite("7 U.S.C. § 2014(c)(2) — FY 2026 130% Gross Monthly Income Cap (48 States & D.C.)")]
+#[usc("/us/usc/t7/s2014/c/2")]
+#[provision_hash("8a0820b05a5bdb54")]
+pure rule snap_gross_income_limit(size: Int in 1..=8) -> Money<USD> {
+    if size <= 1 { $1_696.00 }
+    else if size == 2 { $2_292.00 }
+    else if size == 3 { $2_888.00 }
+    else if size == 4 { $3_483.00 }
+    else if size == 5 { $4_079.00 }
+    else if size == 6 { $4_675.00 }
+    else if size == 7 { $5_271.00 }
+    else { $5_867.00 }
+}
+
+#[cite("7 U.S.C. § 2014(g)(1) — FY 2026 Countable Resource Limit")]
+#[usc("/us/usc/t7/s2014/g/1")]
+#[provision_hash("e5abe081f06b5b75")]
+pure rule snap_asset_limit(has_elderly_or_disabled: Bool) -> Money<USD> {
+    if has_elderly_or_disabled { $4_500.00 } else { $3_000.00 }
+}
+
+#[cite("7 U.S.C. § 2014(e)(1) — FY 2026 Standard Deduction (48 States & D.C.)")]
+#[usc("/us/usc/t7/s2014/e/1")]
+#[provision_hash("6a79a6c6eff1adcd")]
+pure rule snap_standard_deduction(size: Int in 1..=8) -> Money<USD> {
+    if size <= 3 { $204.00 }
+    else if size == 4 { $217.00 }
+    else if size == 5 { $254.00 }
+    else { $291.00 }
+}
+
+#[cite("7 U.S.C. § 2014(e)(2) — 20% Earned Income Deduction")]
+#[usc("/us/usc/t7/s2014/e/2")]
+#[provision_hash("142685b5f9ddbc12")]
+pure rule snap_earned_income_deduction(earned: Money<USD> in $0.00..=$20_000.00) -> Money<USD> {
+    earned * 20%
+}
+
+#[cite("7 U.S.C. § 2014(e)(5) — Elderly/Disabled Excess Medical Deduction (over $35/mo)")]
+#[usc("/us/usc/t7/s2014/e/5")]
+#[provision_hash("d02dae50197a94f6")]
+pure rule snap_medical_deduction(
+    has_elderly_or_disabled: Bool,
+    medical_expenses: Money<USD> in $0.00..=$5_000.00,
+) -> Money<USD> {
+    if has_elderly_or_disabled && medical_expenses > $35.00 {
+        medical_expenses - $35.00
+    } else {
+        $0.00
+    }
+}
+
+#[cite("7 U.S.C. § 2014(e)(6) — FY 2026 Excess Shelter Deduction (Capped at $712 unless Elderly/Disabled)")]
+#[usc("/us/usc/t7/s2014/e/6")]
+#[provision_hash("8eaea0d9e1ee24c8")]
+pure rule snap_excess_shelter_deduction(
+    has_elderly_or_disabled: Bool,
+    adjusted_income: Money<USD> in $0.00..=$40_000.00,
+    shelter_costs: Money<USD> in $0.00..=$6_000.00,
+) -> Money<USD> {
+    let half_adj = adjusted_income * 50%;
+    if shelter_costs <= half_adj {
+        $0.00
+    } else {
+        let excess = shelter_costs - half_adj;
+        if has_elderly_or_disabled || excess <= $712.00 { excess } else { $712.00 }
+    }
+}
+
+#[cite("7 U.S.C. § 2017(a) — FY 2026 Maximum Monthly SNAP Allotment (48 States & D.C.)")]
+#[usc("/us/usc/t7/s2017/a")]
+#[provision_hash("bcd8ff86bafbf74f")]
+pure rule snap_max_allotment(size: Int in 1..=8) -> Money<USD> {
+    if size <= 1 { $292.00 }
+    else if size == 2 { $536.00 }
+    else if size == 3 { $768.00 }
+    else if size == 4 { $975.00 }
+    else if size == 5 { $1_158.00 }
+    else if size == 6 { $1_390.00 }
+    else if size == 7 { $1_536.00 }
+    else { $1_756.00 }
+}
+
+#[cite("7 U.S.C. § 2014(e) — Statutory Deductions & Net Monthly Income")]
+#[usc("/us/usc/t7/s2014/e")]
+#[provision_hash("1750b466964693a2")]
+pure rule snap_net_income(h: SnapHousehold) -> Money<USD> {
+    let gross_income = h.earned_income + h.unearned_income;
+    let std_ded = snap_standard_deduction(h.household_size);
+    let earned_ded = snap_earned_income_deduction(h.earned_income);
+    let med_ded = snap_medical_deduction(h.has_elderly_or_disabled, h.medical_expenses);
+    let pre_shelter_deds = std_ded + earned_ded + h.dependent_care + med_ded;
+    let adjusted_income = if gross_income > pre_shelter_deds {
+        gross_income - pre_shelter_deds
+    } else {
+        $0.00
+    };
+    let shelter_ded = snap_excess_shelter_deduction(
+        h.has_elderly_or_disabled,
+        adjusted_income,
+        h.shelter_costs,
+    );
+    if adjusted_income > shelter_ded {
+        adjusted_income - shelter_ded
+    } else {
+        $0.00
+    }
+}
+
+#[cite("7 U.S.C. §§ 2014(a), 2014(c), 2014(e), 2017(a) — Deterministic SNAP Monthly Allotment")]
+#[usc("/us/usc/t7/s2014/a")]
+#[provision_hash("d33db188efb3d555")]
+pure rule snap_monthly_allotment(h: SnapHousehold) -> Money<USD> {
+    require h.categorically_eligible || h.countable_assets <= snap_asset_limit(h.has_elderly_or_disabled)
+        else return $0.00;
+
+    let gross_income = h.earned_income + h.unearned_income;
+    require h.categorically_eligible
+        || h.has_elderly_or_disabled
+        || gross_income <= snap_gross_income_limit(h.household_size)
+        else return $0.00;
+
+    let net_income = snap_net_income(h);
+    require h.categorically_eligible || net_income <= snap_net_income_limit(h.household_size)
+        else return $0.00;
+
+    let max_benefit = snap_max_allotment(h.household_size);
+    let expected_contrib = ceil_dollars(net_income * 30%);
+    let raw_allotment = if max_benefit > expected_contrib {
+        max_benefit - expected_contrib
+    } else {
+        $0.00
+    };
+
+    if h.household_size <= 2 && raw_allotment < $23.00 {
+        $23.00
+    } else {
+        raw_allotment
+    }
+}
+
+#[cite("7 U.S.C. § 2015(d) & 7 C.F.R. § 273.7(i) — SNAP Allotment with Good-Cause Work Discretion")]
+rule snap_determination_with_good_cause(h: SnapHousehold) -> Money<USD> ! Discretionary<StateSnapAgency> {
+    let base_benefit = snap_monthly_allotment(h);
+    require base_benefit > $0.00 else return $0.00;
+
+    let eligible_work = discretionary("7 C.F.R. § 273.7(i) Good Cause for Voluntary Quit")
+        adjudicator StateSnapAgency
+        returns Bool
+        factors [
+            "employer discrimination or unsafe working conditions",
+            "household emergency or lack of adequate child care",
+            "involuntary work schedule change or unreasonable commute"
+        ]
+    {
+        safe_harbor "No Recent Voluntary Quit"
+            when !h.voluntary_quit_without_good_cause
+            => true;
+
+        safe_harbor "Elderly or Disabled Work-Registration Exemption (7 C.F.R. § 273.7(b))"
+            when h.has_elderly_or_disabled
+            => true;
+
+        ask("Did the applicant have statutory good cause under 7 C.F.R. § 273.7(i) for leaving employment?")
+    };
+
+    if eligible_work { base_benefit } else { $0.00 }
+}
+
+test "Working 4-person household receives exact FY 2026 allotment" {
+    let h = SnapHousehold {
+        household_size: 4,
+        categorically_eligible: false,
+        has_elderly_or_disabled: false,
+        countable_assets: $1_200.00,
+        earned_income: $2_800.00,
+        unearned_income: $0.00,
+        dependent_care: $200.00,
+        medical_expenses: $0.00,
+        shelter_costs: $1_400.00,
+        voluntary_quit_without_good_cause: false,
+    };
+    assert_eq(snap_monthly_allotment(h), $574.00);
+}
+
+test "1-person household with high net income still receives $23 statutory minimum" {
+    let h = SnapHousehold {
+        household_size: 1,
+        categorically_eligible: false,
+        has_elderly_or_disabled: false,
+        countable_assets: $500.00,
+        earned_income: $1_500.00,
+        unearned_income: $0.00,
+        dependent_care: $0.00,
+        medical_expenses: $0.00,
+        shelter_costs: $400.00,
+        voluntary_quit_without_good_cause: false,
+    };
+    assert_eq(snap_monthly_allotment(h), $23.00);
+}
+
+test "Elderly household bypasses 130% gross cap and $712 shelter cap" {
+    let h = SnapHousehold {
+        household_size: 1,
+        categorically_eligible: false,
+        has_elderly_or_disabled: true,
+        countable_assets: $4_000.00,
+        earned_income: $0.00,
+        unearned_income: $2_100.00,
+        dependent_care: $0.00,
+        medical_expenses: $235.00,
+        shelter_costs: $1_800.00,
+        voluntary_quit_without_good_cause: false,
+    };
+    assert_eq(snap_monthly_allotment(h), $68.00);
+}
+
+test "Non-elderly voluntary quit suspends for StateSnapAgency good-cause review" {
+    let h = SnapHousehold {
+        household_size: 2,
+        categorically_eligible: false,
+        has_elderly_or_disabled: false,
+        countable_assets: $500.00,
+        earned_income: $0.00,
+        unearned_income: $500.00,
+        dependent_care: $0.00,
+        medical_expenses: $0.00,
+        shelter_costs: $800.00,
+        voluntary_quit_without_good_cause: true,
+    };
+    let r = snap_determination_with_good_cause(h);
+    assert_needs_adjudication(r);
+}
+\`\`\`
+`,
+  },
 ];

@@ -210,6 +210,26 @@ theorem jurisMulScaled_mono {a₁ b₁ a₂ b₂ : Int}
   jurisScaledProd_mono ha₂ hb₂ ha hb
 def jurisFloorDollars (x : ExactNum) : ExactNum := (x / 1000000) * 1000000
 def jurisCeilDollars (x : ExactNum) : ExactNum := ((x + 999999) / 1000000) * 1000000
+theorem jurisFloorDollars_nonneg (x : Int) (hx : 0 ≤ x) :
+    0 ≤ jurisFloorDollars x := by
+  unfold jurisFloorDollars
+  exact Int.mul_nonneg (Int.ediv_nonneg hx (by decide)) (by decide)
+grind_pattern jurisFloorDollars_nonneg => jurisFloorDollars x
+theorem jurisFloorDollars_mono {a b : Int} (h : a ≤ b) :
+    jurisFloorDollars a ≤ jurisFloorDollars b := by
+  unfold jurisFloorDollars
+  exact Int.mul_le_mul_of_nonneg_right (Int.ediv_le_ediv (by decide) h) (by decide)
+grind_pattern jurisFloorDollars_mono => jurisFloorDollars a, jurisFloorDollars b
+theorem jurisCeilDollars_nonneg (x : Int) (hx : 0 ≤ x) :
+    0 ≤ jurisCeilDollars x := by
+  unfold jurisCeilDollars
+  exact Int.mul_nonneg (Int.ediv_nonneg (by omega) (by decide)) (by decide)
+grind_pattern jurisCeilDollars_nonneg => jurisCeilDollars x
+theorem jurisCeilDollars_mono {a b : Int} (h : a ≤ b) :
+    jurisCeilDollars a ≤ jurisCeilDollars b := by
+  unfold jurisCeilDollars
+  exact Int.mul_le_mul_of_nonneg_right (Int.ediv_le_ediv (by decide) (by omega)) (by decide)
+grind_pattern jurisCeilDollars_mono => jurisCeilDollars a, jurisCeilDollars b
 def jurisRoundHalfUp (x : ExactNum) : ExactNum :=
   if 0 ≤ x then ((x + 500000) / 1000000) * 1000000 else -(((-x + 500000) / 1000000) * 1000000)
 def jurisDaysBetween (a b : Int) : Int := b - a
@@ -603,32 +623,16 @@ noncomputable def jurisIndex {α : Type} (xs : List α) (i : Int) : α :=
                     enum_vars.push(vname.clone());
                 }
                 let _ = write!(out, " ({vname} : {ltype})");
-                if let TypeExpr::Bounded {
-                    min,
-                    max,
-                    inclusive,
-                    ..
-                } = &qv.ty
-                {
-                    let lo = emit_expr_lean(
-                        min,
-                        &disc_map,
-                        &mut disc_cursor,
-                        false,
-                        &int_vars,
-                        &verify_ctx,
-                    );
-                    let hi = emit_expr_lean(
-                        max,
-                        &disc_map,
-                        &mut disc_cursor,
-                        false,
-                        &int_vars,
-                        &verify_ctx,
-                    );
-                    let op = if *inclusive { "≤" } else { "<" };
-                    bound_hyps.push(format!("({lo} ≤ {vname} ∧ {vname} {op} {hi})"));
-                }
+                collect_type_bound_hyps(
+                    &qv.ty,
+                    &vname,
+                    program,
+                    &disc_map,
+                    &mut disc_cursor,
+                    &int_vars,
+                    &verify_ctx,
+                    &mut bound_hyps,
+                );
             }
             if let Some(g) = guard {
                 for conjunct in flatten_and_conjuncts(g) {
@@ -669,18 +673,62 @@ noncomputable def jurisIndex {α : Type} (xs : List α) (i : Int) : α :=
                 }
             }
 
-            // Identify earlier verified theorems that characterize strict inner helper rules
-            // (rules transitively called by this theorem but not directly invoked at top level).
+            // Identify earlier verified theorems that characterize helper rules reachable from
+            // this theorem so Lean's `grind` can reuse them modularly without unfolding big tables.
+            let direct_rule_calls: BTreeSet<String> = direct_calls
+                .iter()
+                .filter(|c| rule_map.contains_key(c.as_str()))
+                .cloned()
+                .collect();
             let mut helper_lemmas: Vec<String> = Vec::new();
             let mut abstracted_helpers: BTreeSet<String> = BTreeSet::new();
             for (prior_name, prior_rules) in &prior_theorems {
-                if !prior_rules.is_empty()
-                    && prior_rules
-                        .iter()
-                        .all(|r| transitive_rules.contains(r) && !direct_calls.contains(r))
+                if prior_rules.is_empty()
+                    || !prior_rules.iter().all(|r| transitive_rules.contains(r))
                 {
+                    continue;
+                }
+                let strictly_indirect = prior_rules.iter().all(|r| !direct_rule_calls.contains(r));
+                let auxiliary_direct = prior_rules.len() == 1
+                    && direct_rule_calls.len() > 1
+                    && prior_rules.iter().all(|r| direct_rule_calls.contains(r));
+                if strictly_indirect || auxiliary_direct {
                     helper_lemmas.push(prior_name.clone());
                     abstracted_helpers.extend(prior_rules.iter().cloned());
+                }
+            }
+
+            // Compute compact non-abstracted transitive helpers (<= 2 `if` branches) reachable
+            // without descending through `abstracted_helpers`, avoiding combinatorial explosion
+            // on large statutory lookup tables (e.g., 8-tier FPL/allotment schedules).
+            let mut compact_rules: BTreeSet<String> = direct_rule_calls
+                .iter()
+                .filter(|r| !abstracted_helpers.contains(*r))
+                .cloned()
+                .collect();
+            if compact_rules.is_empty() {
+                compact_rules.clone_from(&direct_rule_calls);
+            }
+            let mut worklist: Vec<String> = compact_rules.iter().cloned().collect();
+            let mut visited: BTreeSet<String> = compact_rules.clone();
+            while let Some(rname) = worklist.pop() {
+                if let Some(rule) = rule_map.get(rname.as_str()) {
+                    let mut inner = BTreeSet::new();
+                    collect_block_calls(&rule.decl.body, &mut inner);
+                    for callee in inner {
+                        if !rule_map.contains_key(callee.as_str())
+                            || abstracted_helpers.contains(&callee)
+                            || !visited.insert(callee.clone())
+                        {
+                            continue;
+                        }
+                        if let Some(callee_rule) = rule_map.get(callee.as_str())
+                            && count_block_ifs(&callee_rule.decl.body) <= 2
+                        {
+                            compact_rules.insert(callee.clone());
+                            worklist.push(callee);
+                        }
+                    }
                 }
             }
 
@@ -742,16 +790,13 @@ noncomputable def jurisIndex {α : Type} (xs : List α) (i : Int) : α :=
                 &mut out,
                 shape,
                 &enum_vars,
+                &direct_rule_calls,
+                &compact_rules,
                 &transitive_rules,
                 &abstracted_helpers,
                 &helper_lemmas,
                 &bound_axioms,
             );
-
-            let direct_rule_calls: BTreeSet<String> = direct_calls
-                .into_iter()
-                .filter(|c| rule_map.contains_key(c.as_str()))
-                .collect();
 
             // If this theorem characterizes a rule applied directly to all quantified variables
             // (e.g., `raw_dependent_credits(deps) <= ...`), register a `grind_pattern` so later
@@ -814,32 +859,16 @@ noncomputable def jurisIndex {α : Type} (xs : List α) (i : Int) : α :=
                         {
                             enum_vars.push(pn.clone());
                         }
-                        if let TypeExpr::Bounded {
-                            min,
-                            max,
-                            inclusive,
-                            ..
-                        } = &p.ty
-                        {
-                            let lo = emit_expr_lean(
-                                min,
-                                &disc_map,
-                                &mut disc_cursor,
-                                false,
-                                &int_vars,
-                                &lean_ctx,
-                            );
-                            let hi = emit_expr_lean(
-                                max,
-                                &disc_map,
-                                &mut disc_cursor,
-                                false,
-                                &int_vars,
-                                &lean_ctx,
-                            );
-                            let op = if *inclusive { "≤" } else { "<" };
-                            bound_hyps.push(format!("({lo} ≤ {pn} ∧ {pn} {op} {hi})"));
-                        }
+                        collect_type_bound_hyps(
+                            &p.ty,
+                            &pn,
+                            program,
+                            &disc_map,
+                            &mut disc_cursor,
+                            &int_vars,
+                            &lean_ctx,
+                            &mut bound_hyps,
+                        );
                         let _ = write!(out, " ({pn} : {lt})");
                         pnames.push(pn);
                     }
@@ -880,6 +909,8 @@ noncomputable def jurisIndex {α : Type} (xs : List α) (i : Int) : α :=
                         &mut out,
                         shape,
                         &enum_vars,
+                        &unfold,
+                        &unfold,
                         &unfold,
                         &BTreeSet::new(),
                         &[],
@@ -1160,10 +1191,13 @@ fn find_lean_binary() -> Option<String> {
     None
 }
 
+#[allow(clippy::too_many_arguments)]
 fn emit_synthesized_proof(
     out: &mut String,
     shape: ProofShape,
     enum_vars: &[String],
+    direct_rules: &BTreeSet<String>,
+    compact_rules: &BTreeSet<String>,
     transitive_rules: &BTreeSet<String>,
     abstracted_helpers: &BTreeSet<String>,
     helper_lemmas: &[String],
@@ -1175,6 +1209,15 @@ fn emit_synthesized_proof(
     for (i, ax) in bound_axioms.iter().enumerate() {
         let _ = writeln!(out, "  have h_disc_bound_{} := {ax}_bounds", i + 1);
     }
+    let opaque_builtins = [
+        "jurisMin",
+        "jurisMax",
+        "jurisClamp",
+        "jurisAbs",
+        "jurisDaysBetween",
+        "jurisPresumed",
+        "ExactNum",
+    ];
     let linear_builtins = [
         "jurisMin",
         "jurisMax",
@@ -1198,6 +1241,22 @@ fn emit_synthesized_proof(
     full_targets.push("jurisMulScaled".to_string());
     full_targets.push("jurisDivScaled".to_string());
     nonneg_targets.extend(linear_builtins.iter().map(|s| (*s).to_string()));
+
+    let mut compact_opaque_targets: Vec<String> =
+        compact_rules.iter().map(|r| sanitize_lean_id(r)).collect();
+    compact_opaque_targets.extend(opaque_builtins.iter().map(|s| (*s).to_string()));
+    let compact_opaque_joined = compact_opaque_targets.join(", ");
+
+    let mut direct_opaque_targets: Vec<String> = direct_rules
+        .iter()
+        .filter(|r| !abstracted_helpers.contains(*r))
+        .map(|r| sanitize_lean_id(r))
+        .collect();
+    if direct_opaque_targets.is_empty() {
+        direct_opaque_targets.extend(direct_rules.iter().map(|r| sanitize_lean_id(r)));
+    }
+    direct_opaque_targets.extend(opaque_builtins.iter().map(|s| (*s).to_string()));
+    let direct_opaque_joined = direct_opaque_targets.join(", ");
 
     let mut open_groups = 0usize;
     for ev in enum_vars {
@@ -1253,6 +1312,16 @@ fn emit_synthesized_proof(
         let helpers_joined = helper_lemmas.join(", ");
         let _ = writeln!(out, "{indent}first");
         let _ = writeln!(out, "{indent}| rfl");
+        let _ = writeln!(
+            out,
+            "{indent}| (dsimp only [{direct_opaque_joined}] at *; grind [{helpers_joined}])"
+        );
+        if compact_opaque_joined != direct_opaque_joined {
+            let _ = writeln!(
+                out,
+                "{indent}| (dsimp only [{compact_opaque_joined}] at *; grind [{helpers_joined}])"
+            );
+        }
         let _ = writeln!(
             out,
             "{indent}| (dsimp only [{mod_joined}] at *; grind [{helpers_joined}])"
@@ -1316,6 +1385,18 @@ fn emit_synthesized_proof(
     } else {
         let _ = writeln!(out, "{indent}first");
         let _ = writeln!(out, "{indent}| rfl");
+        if compact_rules.len() < transitive_rules.len() {
+            let _ = writeln!(
+                out,
+                "{indent}| (dsimp only [{direct_opaque_joined}] at *; grind)"
+            );
+            if compact_opaque_joined != direct_opaque_joined {
+                let _ = writeln!(
+                    out,
+                    "{indent}| (dsimp only [{compact_opaque_joined}] at *; grind)"
+                );
+            }
+        }
         let _ = writeln!(out, "{indent}| (dsimp only [{full_joined}] at *; grind)");
         let _ = writeln!(out, "{indent}| (dsimp only [{nonneg_joined}] at *; grind)");
         let _ = writeln!(
@@ -1337,6 +1418,33 @@ fn emit_synthesized_proof(
     out.push('\n');
 }
 
+fn emit_grind_pattern_arg<'a>(
+    arg: &'a Expr,
+    qvars: &BTreeSet<&str>,
+    seen: &mut BTreeSet<&'a str>,
+) -> Option<String> {
+    match &arg.kind {
+        ExprKind::Ident(v) if qvars.contains(v.as_str()) => {
+            seen.insert(v.as_str());
+            Some(sanitize_lean_id(v))
+        }
+        ExprKind::BoolLit(b) => Some(if *b { "true" } else { "false" }.to_string()),
+        ExprKind::StructLit { name, fields } if !fields.is_empty() => {
+            let mut parts = Vec::with_capacity(fields.len());
+            for (k, v) in fields {
+                let val_str = emit_grind_pattern_arg(v, qvars, seen)?;
+                parts.push(format!("{} := {val_str}", sanitize_lean_id(k)));
+            }
+            Some(format!(
+                "({{ {} }} : {})",
+                parts.join(", "),
+                sanitize_lean_id(name)
+            ))
+        }
+        _ => None,
+    }
+}
+
 fn find_grind_pattern_call(
     expr: &Expr,
     qvars: &BTreeSet<&str>,
@@ -1353,19 +1461,16 @@ fn find_grind_pattern_call(
             {
                 let mut seen = BTreeSet::new();
                 let mut arg_ids = Vec::with_capacity(args.len());
-                let mut all_vars = true;
+                let mut all_ok = true;
                 for a in args {
-                    if let ExprKind::Ident(v) = &a.kind
-                        && qvars.contains(v.as_str())
-                    {
-                        seen.insert(v.as_str());
-                        arg_ids.push(sanitize_lean_id(v));
+                    if let Some(s) = emit_grind_pattern_arg(a, qvars, &mut seen) {
+                        arg_ids.push(s);
                     } else {
-                        all_vars = false;
+                        all_ok = false;
                         break;
                     }
                 }
-                if all_vars && seen.len() == qvars.len() {
+                if all_ok && seen.len() == qvars.len() {
                     return Some(format!("{} {}", sanitize_lean_id(fname), arg_ids.join(" ")));
                 }
             }
@@ -1376,6 +1481,109 @@ fn find_grind_pattern_call(
             .or_else(|| find_grind_pattern_call(right, qvars, rule_map)),
         ExprKind::Unary { expr: inner, .. } => find_grind_pattern_call(inner, qvars, rule_map),
         _ => None,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn collect_type_bound_hyps(
+    ty: &TypeExpr,
+    expr_path: &str,
+    program: &CheckedProgram,
+    disc_map: &[DiscAxiomInfo],
+    disc_cursor: &mut usize,
+    int_vars: &BTreeSet<String>,
+    lean_ctx: &LeanEmitCtx,
+    out: &mut Vec<String>,
+) {
+    match ty {
+        TypeExpr::Bounded {
+            min,
+            max,
+            inclusive,
+            ..
+        } => {
+            let lo = emit_expr_lean(min, disc_map, disc_cursor, false, int_vars, lean_ctx);
+            let hi = emit_expr_lean(max, disc_map, disc_cursor, false, int_vars, lean_ctx);
+            let op = if *inclusive { "≤" } else { "<" };
+            out.push(format!("({lo} ≤ {expr_path} ∧ {expr_path} {op} {hi})"));
+        }
+        TypeExpr::Named(sname, _) => {
+            if let Some(sinfo) = program.structs.get(sname) {
+                for field in &sinfo.decl.fields {
+                    let fpath = format!("{expr_path}.{}", sanitize_lean_id(&field.name));
+                    collect_type_bound_hyps(
+                        &field.ty,
+                        &fpath,
+                        program,
+                        disc_map,
+                        disc_cursor,
+                        int_vars,
+                        lean_ctx,
+                        out,
+                    );
+                }
+            }
+        }
+        TypeExpr::Proven { inner, .. } => {
+            collect_type_bound_hyps(
+                inner,
+                &format!("{expr_path}.val"),
+                program,
+                disc_map,
+                disc_cursor,
+                int_vars,
+                lean_ctx,
+                out,
+            );
+        }
+        _ => {}
+    }
+}
+
+fn count_block_ifs(block: &Block) -> usize {
+    let mut n = 0usize;
+    for stmt in &block.stmts {
+        match stmt {
+            Stmt::Let { value, .. } | Stmt::Return { value, .. } => {
+                n += count_expr_ifs(value);
+            }
+            Stmt::Require {
+                cond, else_expr, ..
+            } => {
+                n += 1 + count_expr_ifs(cond) + count_expr_ifs(else_expr);
+            }
+            Stmt::Expr { expr, .. } => n += count_expr_ifs(expr),
+        }
+    }
+    if let Some(tail) = &block.tail {
+        n += count_expr_ifs(tail);
+    }
+    n
+}
+
+fn count_expr_ifs(expr: &Expr) -> usize {
+    match &expr.kind {
+        ExprKind::If {
+            cond,
+            then_branch,
+            else_branch,
+        } => {
+            1 + count_expr_ifs(cond)
+                + count_block_ifs(then_branch)
+                + else_branch.as_deref().map_or(0, count_expr_ifs)
+        }
+        ExprKind::Block(b) => count_block_ifs(b),
+        ExprKind::Binary { left, right, .. } => count_expr_ifs(left) + count_expr_ifs(right),
+        ExprKind::Unary { expr: inner, .. } => count_expr_ifs(inner),
+        ExprKind::Call { args, .. } => args.iter().map(count_expr_ifs).sum(),
+        ExprKind::Match { scrutinee, arms } => {
+            count_expr_ifs(scrutinee)
+                + arms
+                    .iter()
+                    .map(|a| 1 + count_expr_ifs(&a.body))
+                    .sum::<usize>()
+        }
+        _ => 0,
     }
 }
 

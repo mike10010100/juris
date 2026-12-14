@@ -604,7 +604,12 @@ pub fn attest_program(program: &CheckedProgram, opts: &AttestOptions) -> AttestR
                         let cites: Vec<String> = out.trace.citations_touched.clone();
                         match out.result {
                             EvalVal::Known { value, .. } => {
-                                let formatted = value.to_string();
+                                let formatted = match &value {
+                                    Value::Money { currency, amount } => {
+                                        amount.format_money_exact(currency)
+                                    }
+                                    _ => value.to_string(),
+                                };
                                 let juris_lit = value_to_juris_literal(&value);
                                 ("Resolved".to_string(), formatted, juris_lit, cites)
                             }
@@ -1184,7 +1189,7 @@ fn value_to_juris_literal(val: &Value) -> Option<String> {
         Value::Decimal(d) => Some(d.to_string()),
         Value::Money { currency, amount } => {
             if currency == "USD" {
-                Some(amount.format_money("USD"))
+                Some(amount.format_money_exact("USD"))
             } else {
                 None
             }

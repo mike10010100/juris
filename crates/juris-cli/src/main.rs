@@ -2035,28 +2035,40 @@ fn parse_legislative_file(path: &Path, sections: &[String]) -> Result<StatutoryC
 }
 
 fn fetch_https_text(url: &str) -> Result<String, String> {
+    fetch_https_with_accept(url, None)
+}
+
+fn fetch_https_json(url: &str) -> Result<String, String> {
+    fetch_https_with_accept(url, Some("application/json"))
+}
+
+fn fetch_https_with_accept(url: &str, accept: Option<&str>) -> Result<String, String> {
     let trimmed = url.trim();
     if !trimmed.starts_with("https://") {
         return Err(format!(
             "refusing non-HTTPS URL `{trimmed}` (only `https://` URLs are allowed)"
         ));
     }
-    let out = std::process::Command::new("curl")
-        .args([
-            "--fail",
-            "--silent",
-            "--show-error",
-            "--location",
-            "--proto",
-            "=https",
-            "--proto-redir",
-            "=https",
-            "--max-filesize",
-            "67108864",
-            "--max-time",
-            "30",
-            trimmed,
-        ])
+    let mut cmd = std::process::Command::new("curl");
+    cmd.args([
+        "--fail",
+        "--silent",
+        "--show-error",
+        "--location",
+        "--proto",
+        "=https",
+        "--proto-redir",
+        "=https",
+        "--max-filesize",
+        "67108864",
+        "--max-time",
+        "30",
+    ]);
+    if let Some(hdr) = accept {
+        cmd.args(["--header", &format!("Accept: {hdr}")]);
+    }
+    let out = cmd
+        .arg(trimmed)
         .output()
         .map_err(|e| format!("failed to invoke `curl` to fetch `{trimmed}`: {e}"))?;
     if !out.status.success() {
@@ -2548,7 +2560,7 @@ fn run_watch_sweep(
         for btype in types {
             let feed_url =
                 format!("https://www.govinfo.gov/bulkdata/json/BILLS/{cong}/{session}/{btype}");
-            let raw_json = fetch_https_text(&feed_url)?;
+            let raw_json = fetch_https_json(&feed_url)?;
             let parsed: serde_json::Value = serde_json::from_str(&raw_json)
                 .map_err(|e| format!("invalid GovInfo JSON from `{feed_url}`: {e}"))?;
             if let Some(files) = parsed.get("files").and_then(serde_json::Value::as_array) {

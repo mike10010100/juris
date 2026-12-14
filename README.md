@@ -160,6 +160,13 @@ cargo build --release
 ./target/release/juris cascade examples/13_preemption_ambiguity_and_hohfeldian/preemption_ambiguity_delegation.law.md \
   --vacate CleanAirActDelegation::emissions_rulemaking
 
+# Showcase 14: Flagship 2026 Federal SNAP Eligibility Crucible (7 U.S.C. §§ 2014, 2017 — 10 OLRC-pinned rules, Z3 + Lean 4.36, Hunt, Attest, Adaptive Intake, SDKs)
+./target/release/juris test examples/14_federal_snap_eligibility/snap_2026_eligibility.law.md
+./target/release/juris verify examples/14_federal_snap_eligibility/snap_2026_eligibility.law.md
+./target/release/juris export examples/14_federal_snap_eligibility/snap_2026_eligibility.law.md --target lean4 --verify
+./target/release/juris hunt examples/14_federal_snap_eligibility/snap_2026_eligibility.law.md --rule snap_monthly_allotment --max-domain 10000
+./target/release/juris attest examples/14_federal_snap_eligibility/snap_2026_eligibility.law.md --rule snap_monthly_allotment --format html --output snap_attestation.html
+
 # Export to Lean 4 with zero-sorry synthesized proofs and kernel-verify via `lean`
 ./target/release/juris export examples/01_us_tax_code/irc_tax_showcase.law.md --target lean4 --verify
 ./target/release/juris export examples/06_symbolic_deontic_and_lean/escrow_and_rounding.law.md --target lean4 --verify
@@ -203,6 +210,6 @@ cargo build --release
 - **Real-World Federal XML Audit**: [docs/REAL_CORPORA_AUDIT.md](docs/REAL_CORPORA_AUDIT.md) — benchmarks and verbatim-verified defects across the complete 58-title OLRC U.S. Code (including cross-title sweeps & sharded `< 0.5 s` bill linting), 200 active 119th Congress bills (including H.R. 4465, H.R. 9086, H.R. 7726, H.R. 2406), USLM 2.0 Public Laws, and eCFR Titles 16 & 29.
 - **Editor & Browser Tooling**: [VS Code Extension](editors/vscode/README.md) (`.law` & `.law.md` TextMate + `juris lsp`) and [Live WebAssembly Browser Playground](https://mike10010100.github.io/juris/) ([build docs](playground/README.md), `crates/juris-wasm`).
 - **Changelog**: [CHANGELOG.md](CHANGELOG.md)
-- **Engineering Standards & Verification**: `juris` follows the production Rust stability standards documented in [AGENTS.md](AGENTS.md) (`#![forbid(unsafe_code)]`, zero production `.unwrap()`/`.expect()`/`panic!`, `clippy::pedantic` + `clippy::nursery`, `missing_docs`, `proptest`, `cargo-nextest`, `cargo-deny`, `cargo-audit`, `cargo-llvm-cov`, and parallel `cargo-mutants` across `date.rs`, `decimal.rs`, `bitemporal.rs`, and `precedent.rs`), plus three-way differential verification (`juris-eval` == Z3 == Lean 4.36 kernel), CLI/HTTP/SDK/MCP/LSP contract tests, and CI Lean 4.36 kernel verification across all 13 showcases.
+- **Engineering Standards & Verification**: `juris` follows the production Rust stability standards documented in [AGENTS.md](AGENTS.md) (`#![forbid(unsafe_code)]`, zero production `.unwrap()`/`.expect()`/`panic!`, `clippy::pedantic` + `clippy::nursery`, `missing_docs`, `proptest`, `cargo-nextest`, `cargo-deny`, `cargo-audit`, `cargo-llvm-cov`, and parallel `cargo-mutants` across `date.rs`, `decimal.rs`, `bitemporal.rs`, and `precedent.rs`), plus three-way differential verification (`juris-eval` == Z3 == Lean 4.36 kernel), CLI/HTTP/SDK/MCP/LSP contract tests, and CI Lean 4.36 kernel verification across all 14 showcases.
 - **License**: Dual-licensed under [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE), at your option.
 

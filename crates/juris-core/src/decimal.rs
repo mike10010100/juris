@@ -151,6 +151,29 @@ impl ExactDecimal {
         }
     }
 
+    /// Format as exact currency preserving sub-cent fractional precision when present
+    /// (at least 2 decimal places, up to 6 without trailing zeros beyond cents).
+    pub fn format_money_exact(self, currency: &str) -> String {
+        let neg = self.0 < 0;
+        let abs = self.0.saturating_abs();
+        let whole = abs / Self::SCALE;
+        let frac = abs % Self::SCALE;
+        let mut frac_s = format!("{frac:06}");
+        while frac_s.len() > 2 && frac_s.ends_with('0') {
+            frac_s.pop();
+        }
+        let prefix = if currency == "USD" {
+            "$".to_string()
+        } else {
+            format!("{currency} ")
+        };
+        if neg {
+            format!("-{prefix}{whole}.{frac_s}")
+        } else {
+            format!("{prefix}{whole}.{frac_s}")
+        }
+    }
+
     /// Format as percentage (e.g., `0.05` -> `"5%"`, `0.125` -> `"12.5%"`).
     pub fn format_percent(self) -> String {
         let pct = Self(self.0.saturating_mul(100));
@@ -365,6 +388,51 @@ mod tests {
         assert_eq!(
             ExactDecimal::parse("-0.05").unwrap().format_money("EUR"),
             "-EUR 0.05"
+        );
+
+        // format_money_exact: preserves 2dp for cent-exact values and exact sub-cent digits otherwise
+        assert_eq!(ExactDecimal::ZERO.format_money_exact("USD"), "$0.00");
+        assert_eq!(
+            ExactDecimal::parse("12.30")
+                .unwrap()
+                .format_money_exact("USD"),
+            "$12.30"
+        );
+        assert_eq!(
+            ExactDecimal::parse("-12.34")
+                .unwrap()
+                .format_money_exact("USD"),
+            "-$12.34"
+        );
+        assert_eq!(
+            ExactDecimal::parse("0.504")
+                .unwrap()
+                .format_money_exact("USD"),
+            "$0.504"
+        );
+        assert_eq!(
+            ExactDecimal::parse("-0.504")
+                .unwrap()
+                .format_money_exact("USD"),
+            "-$0.504"
+        );
+        assert_eq!(
+            ExactDecimal::parse("0.504")
+                .unwrap()
+                .format_money_exact("EUR"),
+            "EUR 0.504"
+        );
+        assert_eq!(
+            ExactDecimal::parse("-0.000001")
+                .unwrap()
+                .format_money_exact("USD"),
+            "-$0.000001"
+        );
+        assert_eq!(
+            ExactDecimal::parse("1.504000")
+                .unwrap()
+                .format_money_exact("USD"),
+            "$1.504"
         );
 
         // format_percent & Display

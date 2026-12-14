@@ -6,8 +6,8 @@ Zero-install, 100% client-side interactive browser playground powered by `crates
 
 ## Features
 
-- **Adaptive Intake** tab (`intake_source`) running strong Kleene 3-valued minimal-fact questioning in the browser—automatically short-circuiting and skipping legally irrelevant questions once facts are decisive
-- Live syntax/type/authority/precedent checking + structural lint (`L001`–`L012`) with **Ramseyer Before/After redline diff cards**
+- **Adaptive Intake** tab (`intake_source`) running strong Kleene 3-valued minimal-fact questioning in the browser (including **Preset 8: 2026 Federal SNAP Eligibility**, skipping 7 of 10 fields on asset over-limit)
+- Live syntax/type/authority/precedent checking + structural & semantic lint (`L001`–`L017`) with **Ramseyer Before/After redline diff cards** and on-demand 58-title gzipped U.S. Code shard fetching (`/shards/`)
 - **Plain-English Lawyer Brief** tab (`juris report`) with rule-by-rule decision tables and statutory citations
 - **Production Code Compiler** tab (`juris compile`) targeting zero-dependency exact-decimal **Python**, **TypeScript**, and **Rust** (with one-click copy)
 - Canonical comment- and Markdown-preserving formatter (`juris fmt`)
