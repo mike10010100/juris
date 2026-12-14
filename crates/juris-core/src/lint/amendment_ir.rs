@@ -275,6 +275,28 @@ pub fn parse_bill_amendments_with_crosswalk(
                 push_op(&mut ops, op);
             }
 
+            // 6b. Inline prose designation of an initial subdivision (`(1)` / `(a)` / `(A)`)
+            // e.g. `by designating the existing text as paragraph (1)` or
+            // `by striking "The Secretary" and inserting "(1) The Secretary"`.
+            if bnode.quoted_insertions.is_empty()
+                && let Some((dkind, dnum)) = parse_inline_initial_designation(&bnode.text)
+            {
+                push_op(
+                    &mut ops,
+                    AmendmentOp::InsertSubdivisions {
+                        mode: InsertMode::Inline,
+                        insertions: vec![crate::xml_ingest::QuotedInsertion {
+                            kind: dkind,
+                            num: dnum,
+                            heading: None,
+                            text: String::new(),
+                            children: Vec::new(),
+                        }],
+                        has_unresolved_dependency: false,
+                    },
+                );
+            }
+
             // 7. `"the matter following <level> (<desig>)"` check (`L007`)
             if let Some((level, desig)) = parse_matter_following(&bnode.text) {
                 push_op(&mut ops, AmendmentOp::CheckMatterFollowing { level, desig });
@@ -713,7 +735,7 @@ fn parse_redesignation(text: &str) -> Option<AmendmentOp> {
 
     let (from_kind, from_nums) = parse_level_and_desig_list(lhs)?;
     let (to_kind, to_nums) = if rhs.starts_with('(') {
-        (from_kind, parse_desig_list_only(rhs))
+        (from_kind, parse_desig_list_only(rhs, from_kind))
     } else {
         parse_level_and_desig_list(rhs)?
     };
@@ -737,10 +759,10 @@ fn parse_level_and_desig_list(phrase: &str) -> Option<(SubdivisionKind, Vec<Stri
         .map_or(trimmed, |pos| &trimmed[pos + "designated as ".len()..]);
     let (level_word, rest) = effective.trim().split_once(char::is_whitespace)?;
     let kind = SubdivisionKind::from_level_word(level_word)?;
-    Some((kind, parse_desig_list_only(rest)))
+    Some((kind, parse_desig_list_only(rest, kind)))
 }
 
-fn parse_desig_list_only(rest: &str) -> Vec<String> {
+fn parse_desig_list_only(rest: &str, kind: SubdivisionKind) -> Vec<String> {
     let mut nums: Vec<String> = Vec::new();
     let mut rem = rest;
     let mut first = true;
@@ -760,7 +782,7 @@ fn parse_desig_list_only(rest: &str) -> Vec<String> {
                 last.push_str(d);
             } else if is_through
                 && let Some(start) = nums.last().cloned()
-                && let Some(expanded) = expand_desig_range(&start, d)
+                && let Some(expanded) = expand_desig_range(&start, d, kind)
             {
                 nums.extend(expanded);
             } else {
@@ -772,7 +794,7 @@ fn parse_desig_list_only(rest: &str) -> Vec<String> {
     nums
 }
 
-fn expand_desig_range(start: &str, end: &str) -> Option<Vec<String>> {
+fn expand_desig_range(start: &str, end: &str, kind: SubdivisionKind) -> Option<Vec<String>> {
     const ROMAN_LOWER: [&str; 20] = [
         "i", "ii", "iii", "iv", "v", "vi", "vii", "viii", "ix", "x", "xi", "xii", "xiii", "xiv",
         "xv", "xvi", "xvii", "xviii", "xix", "xx",
@@ -787,7 +809,7 @@ fn expand_desig_range(start: &str, end: &str) -> Option<Vec<String>> {
     {
         return Some(((s + 1)..=e).map(|n| n.to_string()).collect());
     }
-    if (start.len() > 1 || end.len() > 1)
+    if (kind == SubdivisionKind::Clause || start.len() > 1 || end.len() > 1)
         && let (Some(si), Some(ei)) = (
             ROMAN_LOWER.iter().position(|&r| r == start),
             ROMAN_LOWER.iter().position(|&r| r == end),
@@ -801,7 +823,7 @@ fn expand_desig_range(start: &str, end: &str) -> Option<Vec<String>> {
                 .collect(),
         );
     }
-    if (start.len() > 1 || end.len() > 1)
+    if (kind == SubdivisionKind::Subclause || start.len() > 1 || end.len() > 1)
         && let (Some(si), Some(ei)) = (
             ROMAN_UPPER.iter().position(|&r| r == start),
             ROMAN_UPPER.iter().position(|&r| r == end),
@@ -823,6 +845,36 @@ fn expand_desig_range(start: &str, end: &str) -> Option<Vec<String>> {
             && eb > sb
         {
             return Some(((sb + 1)..=eb).map(|b| (b as char).to_string()).collect());
+        }
+    }
+    None
+}
+
+fn parse_inline_initial_designation(text: &str) -> Option<(SubdivisionKind, String)> {
+    let lower = text.to_ascii_lowercase();
+    // Pattern A: `"by designating ... as <level> (<num>)"`
+    if let Some(idx) = lower.find("by designating ") {
+        let rest = &text[idx + "by designating ".len()..];
+        let rest_lower = rest.to_ascii_lowercase();
+        if let Some(as_idx) = rest_lower.find(" as ") {
+            let rhs = &rest[as_idx + " as ".len()..];
+            if let Some((kind, nums)) = parse_level_and_desig_list(rhs)
+                && nums.len() == 1
+                && let Some(first) = nums.into_iter().next()
+            {
+                return Some((kind, first));
+            }
+        }
+    }
+    // Pattern B: `"by inserting \"(1)"` / `"and inserting (1)"` (splitting unnumbered prose into `(1)` + `(2)`)
+    for marker in ["and inserting ", "by inserting "] {
+        if let Some(idx) = lower.find(marker) {
+            let after = text[idx + marker.len()..]
+                .trim_start()
+                .trim_start_matches(['"', '\u{201C}', '\'']);
+            if after.starts_with("(1)") {
+                return Some((SubdivisionKind::Paragraph, "1".to_string()));
+            }
         }
     }
     None

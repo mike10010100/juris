@@ -16,7 +16,7 @@ on:
         required: true
       limit:
         description: "Maximum bills to lint"
-        default: "80"
+        default: "150"
         required: true
 
 permissions:
@@ -61,7 +61,7 @@ jobs:
           set -euo pipefail
           CONGRESS="${{ github.event.inputs.congress || '119' }}"
           SESSION="${{ github.event.inputs.session || '2' }}"
-          LIMIT="${{ github.event.inputs.limit || '80' }}"
+          LIMIT="${{ github.event.inputs.limit || '150' }}"
           ./target/release/juris watch \
             --index /tmp/juris_idx \
             --congress "$CONGRESS" \

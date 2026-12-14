@@ -4,6 +4,16 @@ All notable changes to `juris` are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and `juris` adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html) starting at `1.0.0`.
 
+## [2.4.1] - 2026-12-13
+
+### Fixed
+- **Live Congressional Drafting Radar Precision & Chamber Balance (`crates/juris-cli/src/main.rs`, `crates/juris-core/src/lint/patch_engine.rs`, `crates/juris-core/src/lint/amendment_ir.rs`, `.github/workflows/congress-ci.yml`)**:
+  - **Enrolled-bill stem exclusion & stage deduplication (`select_active_govinfo_bills`):** Groups GovInfo bulkdata entries by bill stem (e.g., `119s629`), drops *all* earlier stages (`is`, `rs`, `es`, `ih`, `rh`, `eh`) of any bill that already has an Enrolled (`enr`) XML file in the feed (eliminating false collisions from already-enacted Public Laws like `S. 629` / `Pub. L. 119–102`), and keeps only the single most-advanced active stage per pending bill.
+  - **Balanced House/Senate numeric selection:** Sorts bills numerically newest-first (`bill_num DESC`) within each stage tier and interleaves round-robin across chambers (`hr`, `s`) so both chambers are equally represented on the live Radar (default raised to 150 active bills).
+  - **Already-enacted verbatim provision guard (`insertion_matches_existing_node`):** Suppresses `L004` (`DuplicateDesignation`) when a companion/pending bill adds a subdivision whose normalized heading and prose already exist verbatim at that exact U.S.C. URI.
+  - **Cross-level Roman numeral ranges (`expand_desig_range`):** Uses `SubdivisionKind` (`Clause` → lowercase Roman, `Subclause` → uppercase Roman) so 1-character endpoints like `clauses (i) through (v)` expand to 5 Roman numerals (`i..v`) rather than 14 alphabetic letters (`i..v`), eliminating false collisions on cross-level margin redesignations (e.g., `S. 3923 ES`).
+  - **Inline initial subdivision designation (`parse_inline_initial_designation`):** Models inline prose designations (`by designating ... as paragraph (1)` and `by striking "..." and inserting "(1) ..."`) as inserting child `(1)` before subsequent `(2)` additions, eliminating false `L005` designation gaps (e.g., `H.R. 9613 EH`) while preserving real `L005` findings (such as `H.R. 930`).
+
 ## [2.4.0] - 2026-12-13
 
 ### Added

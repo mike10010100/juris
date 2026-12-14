@@ -971,3 +971,131 @@ fn build_multi_entry_stored_zip(entries: &[(&str, &[u8])]) -> Vec<u8> {
     out.extend_from_slice(&0_u16.to_le_bytes());
     out
 }
+
+#[test]
+fn already_enacted_identical_insertion_suppresses_l004_while_real_collision_still_fires() {
+    let base_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<uscDoc xmlns="http://xml.house.gov/schemas/uslm/1.0"><main><title identifier="/us/usc/t16">
+  <section identifier="/us/usc/t16/s2201"><num value="2201">§ 2201.</num><heading>Emergency conservation program</heading>
+    <subsection identifier="/us/usc/t16/s2201/c"><num value="c">(c)</num><heading>Wildfire determination</heading>
+      <chapeau>A wildfire that causes damage eligible for a payment under subsection (a) includes—</chapeau>
+      <paragraph identifier="/us/usc/t16/s2201/c/1"><num value="1">(1)</num><content>a wildfire that is not caused naturally, if the damage is caused by the spread of the wildfire due to natural causes; and</content></paragraph>
+      <paragraph identifier="/us/usc/t16/s2201/c/2"><num value="2">(2)</num><content>a wildfire that is caused by the Federal Government.</content></paragraph>
+    </subsection>
+  </section>
+  <section identifier="/us/usc/t16/s2202"><num value="2202">§ 2202.</num><heading>Payments to agricultural producers</heading>
+    <subsection identifier="/us/usc/t16/s2202/d"><num value="d">(d)</num><heading>Existing program rules</heading>
+      <content>The Secretary shall administer emergency conservation grants under existing program criteria.</content>
+    </subsection>
+  </section>
+</title></main></uscDoc>"#;
+
+    // 1. Companion bill inserting identical already-enacted § 2201(c) -> 0 L004 errors!
+    let enacted_bill_xml = r#"<bill><form><legis-num>S. 629</legis-num></form><legis-body>
+      <section><enum>2.</enum><text>Section 2201 of title 16, United States Code, is amended by adding at the end the following:
+        <quoted-block>
+          <subsection><enum>(c)</enum><header>Wildfire determination</header>
+            <text>A wildfire that causes damage eligible for a payment under subsection (a) includes—</text>
+            <paragraph><enum>(1)</enum><text>a wildfire that is not caused naturally, if the damage is caused by the spread of the wildfire due to natural causes; and</text></paragraph>
+            <paragraph><enum>(2)</enum><text>a wildfire that is caused by the Federal Government.</text></paragraph>
+          </subsection>
+        </quoted-block></text></section>
+    </legis-body></bill>"#;
+
+    // 2. Genuine L004 collision inserting a DIFFERENT § 2202(d) -> MUST still fire L004!
+    let colliding_bill_xml = r#"<bill><form><legis-num>H.R. 9999</legis-num></form><legis-body>
+      <section><enum>2.</enum><text>Section 2202 of title 16, United States Code, is amended by adding at the end the following:
+        <quoted-block>
+          <subsection><enum>(d)</enum><header>Unrelated flood relief</header>
+            <text>The Secretary shall establish a separate flood mitigation fund for coastal levees.</text>
+          </subsection>
+        </quoted-block></text></section>
+    </legis-body></bill>"#;
+
+    let base = parse_xml_str(base_xml, "usc16.xml", &[]).unwrap();
+
+    let enacted_bill = parse_xml_str(enacted_bill_xml, "s629.xml", &[]).unwrap();
+    let rep_enacted = lint_bill_against_corpus(&base, &enacted_bill);
+    assert!(
+        !rep_enacted
+            .findings
+            .iter()
+            .any(|f| f.kind == LintKind::DuplicateDesignation),
+        "already-enacted verbatim provision should not raise L004: {:?}",
+        rep_enacted.findings
+    );
+
+    let colliding_bill = parse_xml_str(colliding_bill_xml, "hr9999.xml", &[]).unwrap();
+    let rep_colliding = lint_bill_against_corpus(&base, &colliding_bill);
+    assert!(
+        rep_colliding
+            .findings
+            .iter()
+            .any(|f| f.kind == LintKind::DuplicateDesignation
+                && f.target.as_deref() == Some("/us/usc/t16/s2202/d")),
+        "genuine L004 collision must still fire: {:?}",
+        rep_colliding.findings
+    );
+
+    // 3. Cross-level Roman range `clauses (i) through (v)` (1-char start/end!) must expand to 5 Roman numerals, not 14 letters!
+    let roman_base_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<uscDoc xmlns="http://xml.house.gov/schemas/uslm/1.0"><main><title identifier="/us/usc/t33">
+  <section identifier="/us/usc/t33/s3203"><num value="3203">§ 3203.</num>
+    <subsection identifier="/us/usc/t33/s3203/d"><num value="d">(d)</num>
+      <paragraph identifier="/us/usc/t33/s3203/d/5"><num value="5">(5)</num>
+        <subparagraph identifier="/us/usc/t33/s3203/d/5/A"><num value="A">(A)</num><content>A.</content></subparagraph>
+        <subparagraph identifier="/us/usc/t33/s3203/d/5/B"><num value="B">(B)</num><content>B.</content></subparagraph>
+        <subparagraph identifier="/us/usc/t33/s3203/d/5/C"><num value="C">(C)</num><content>C.</content></subparagraph>
+        <subparagraph identifier="/us/usc/t33/s3203/d/5/D"><num value="D">(D)</num><content>D.</content></subparagraph>
+        <subparagraph identifier="/us/usc/t33/s3203/d/5/E"><num value="E">(E)</num><content>E.</content></subparagraph>
+      </paragraph>
+    </subsection>
+  </section>
+</title></main></uscDoc>"#;
+    let roman_bill_xml = r#"<bill><form><legis-num>S. 3923</legis-num></form><legis-body>
+      <section><enum>105.</enum><text>Section 3203(d)(5) of title 33, United States Code, is amended—</text>
+        <clause><enum>(i)</enum><text>by redesignating subparagraphs (A) through (E) as clauses (i) through (v), respectively;</text></clause>
+        <clause><enum>(ii)</enum><text>by adding at the end the following:
+          <quoted-block><subparagraph><enum>(B)</enum><header>Regional differences</header><text>Allow regional differences.</text></subparagraph></quoted-block></text></clause>
+      </section>
+    </legis-body></bill>"#;
+    let roman_base = parse_xml_str(roman_base_xml, "usc33.xml", &[]).unwrap();
+    let roman_bill = parse_xml_str(roman_bill_xml, "s3923.xml", &[]).unwrap();
+    let rep_roman = lint_bill_against_corpus(&roman_base, &roman_bill);
+    assert!(
+        !rep_roman
+            .findings
+            .iter()
+            .any(|f| f.kind == LintKind::DuplicateDesignation),
+        "redesignating subparagraphs (A)-(E) as clauses (i)-(v) frees subparagraph (B): {:?}",
+        rep_roman.findings
+    );
+
+    // 4. Splitting an unnumbered subsection inline into `(1)` + adding `(2)` must not emit fake L005
+    let unnum_base_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<uscDoc xmlns="http://xml.house.gov/schemas/uslm/1.0"><main><title identifier="/us/usc/t42">
+  <section identifier="/us/usc/t42/s2232"><num value="2232">§ 2232.</num>
+    <subsection identifier="/us/usc/t42/s2232/b"><num value="b">(b)</num>
+      <content>The Advisory Committee on Reactor Safeguards shall review each application.</content>
+    </subsection>
+  </section>
+</title></main></uscDoc>"#;
+    let unnum_bill_xml = r#"<bill><form><legis-num>H.R. 9613</legis-num></form><legis-body>
+      <section><enum>2.</enum><text>Section 2232(b) of title 42, United States Code, is amended—</text>
+        <paragraph><enum>(1)</enum><text>by striking "The Advisory Committee" and inserting "(1) Except as provided in paragraph (2), the Advisory Committee"; and</text></paragraph>
+        <paragraph><enum>(2)</enum><text>by adding at the end the following:
+          <quoted-block><paragraph><enum>(2)</enum><text>The Committee may decline review.</text></paragraph></quoted-block></text></paragraph>
+      </section>
+    </legis-body></bill>"#;
+    let unnum_base = parse_xml_str(unnum_base_xml, "usc42.xml", &[]).unwrap();
+    let unnum_bill = parse_xml_str(unnum_bill_xml, "hr9613.xml", &[]).unwrap();
+    let rep_unnum = lint_bill_against_corpus(&unnum_base, &unnum_bill);
+    assert!(
+        !rep_unnum
+            .findings
+            .iter()
+            .any(|f| f.kind == LintKind::DesignationGap),
+        "inline designation of unnumbered prose as (1) followed by adding (2) must not emit L005: {:?}",
+        rep_unnum.findings
+    );
+}

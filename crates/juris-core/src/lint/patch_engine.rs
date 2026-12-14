@@ -443,6 +443,13 @@ pub fn lint_bill_against_corpus_full(
                     }
                     amendments_applied += 1;
                     let new_id = format!("{target_id}/{}", ins.num);
+                    let already_enacted = patched.provisions.get(&new_id).is_some_and(|existing| {
+                        existing.status.is_in_force()
+                            && insertion_matches_existing_node(existing, ins)
+                    });
+                    if already_enacted {
+                        continue;
+                    }
                     if is_add_at_end && let Some(tnode) = patched.provisions.get(target_id) {
                         let existing_active = patched
                             .provisions
@@ -1201,4 +1208,39 @@ fn format_insertion_summary(ins: &crate::xml_ingest::QuotedInsertion) -> String 
         _ if !snippet.is_empty() => format!("bill inserts \"{snippet}\""),
         _ => format!("bill inserts {} ({})", ins.kind.level_word(), ins.num),
     }
+}
+
+fn normalize_alnum_lower(s: &str) -> String {
+    s.chars()
+        .filter(char::is_ascii_alphanumeric)
+        .map(|c| c.to_ascii_lowercase())
+        .collect()
+}
+
+/// Returns `true` when a bill's `AddChild` insertion matches an already in-force U.S.C. node
+/// at the exact same URI (for example, when a pending companion bill's text was already enacted
+/// via another Public Law in the current U.S.C. release point).
+fn insertion_matches_existing_node(
+    existing: &ProvisionNode,
+    ins: &crate::xml_ingest::QuotedInsertion,
+) -> bool {
+    let eh = existing
+        .heading
+        .as_deref()
+        .map_or_default(normalize_alnum_lower);
+    let ih = ins.heading.as_deref().map_or_default(normalize_alnum_lower);
+    let headings_both_present = !eh.is_empty() && !ih.is_empty();
+    if headings_both_present && eh != ih {
+        return false;
+    }
+
+    let et = normalize_alnum_lower(&existing.text);
+    let it = normalize_alnum_lower(&ins.text);
+    if et.is_empty() || it.is_empty() {
+        return headings_both_present && eh.len() >= 12;
+    }
+
+    let min_match_len = if headings_both_present { 24 } else { 48 };
+    let shorter = et.len().min(it.len());
+    shorter >= min_match_len && (et == it || it.starts_with(&et) || et.starts_with(&it))
 }
