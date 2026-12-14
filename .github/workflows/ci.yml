@@ -69,8 +69,12 @@ jobs:
           JURIS_REQUIRE_LEAN: "1"
         run: cargo nextest run --all-features
 
-      - name: Run Documentation Tests
-        run: cargo test --doc --all-features
+      - name: Run Documentation Tests & Zero-Warning Rustdoc Check
+        env:
+          RUSTDOCFLAGS: "-D warnings"
+        run: |
+          cargo test --doc --all-features
+          cargo doc --workspace --no-deps --all-features
 
       - name: Verify WebAssembly Build (juris-wasm)
         run: cargo build --release --target wasm32-unknown-unknown -p juris-wasm
@@ -91,6 +95,7 @@ jobs:
             examples/10_gdpr_ccpa_cross_border_privacy \
             examples/11_hr930_bill_lint_and_uslm/hr930_revised.law.md \
             examples/12_case_law_precedent_and_loophole_hunt \
+            examples/13_preemption_ambiguity_and_hohfeldian/preemption_ambiguity_delegation.law.md \
             examples/14_federal_snap_eligibility/snap_2026_eligibility.law.md; do
             ./target/release/juris check "$f"
             ./target/release/juris audit "$f"
@@ -123,6 +128,10 @@ jobs:
           ./target/release/juris test examples/11_hr930_bill_lint_and_uslm/current_ssa_223.law.md
           ./target/release/juris test examples/11_hr930_bill_lint_and_uslm/hr930_revised.law.md
           ./target/release/juris test examples/12_case_law_precedent_and_loophole_hunt
+          ./target/release/juris test examples/13_preemption_ambiguity_and_hohfeldian/preemption_ambiguity_delegation.law.md
+          ./target/release/juris exposure examples/13_preemption_ambiguity_and_hohfeldian/preemption_ambiguity_delegation.law.md
+          ./target/release/juris cascade examples/13_preemption_ambiguity_and_hohfeldian/preemption_ambiguity_delegation.law.md \
+            --vacate CleanAirActDelegation::emissions_rulemaking
           ./target/release/juris test examples/14_federal_snap_eligibility/snap_2026_eligibility.law.md
           ./target/release/juris graph examples/12_case_law_precedent_and_loophole_hunt
           ./target/release/juris hunt examples/12_case_law_precedent_and_loophole_hunt/loophole_hunt_crucible.law.md --max-domain 500000

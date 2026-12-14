@@ -3,6 +3,9 @@ name = "juris-mcp"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+description = "Stdio JSON-RPC 2.0 Model Context Protocol (MCP) server exposing 21 deterministic juris legal tools"
 
 [dependencies]
 juris-syntax.workspace = true
@@ -10,6 +13,4 @@ juris-core.workspace = true
 juris-eval.workspace = true
 juris-smt.workspace = true
 juris-lean.workspace = true
-serde.workspace = true
 serde_json.workspace = true
-thiserror.workspace = true

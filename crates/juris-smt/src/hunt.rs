@@ -1,6 +1,6 @@
 //! Automated zero-config statutory loophole, cliff, arbitrage, and dead-law hunter (`juris hunt`).
 //!
-//! Sweeps all rules in a [`CheckedProgram`] without requiring hand-written `verify` or `optimize`
+//! Sweeps all rules in a [`juris_core::ir::CheckedProgram`] without requiring hand-written `verify` or `optimize`
 //! blocks, using batched Z3 SAT and `MaxSMT` (`Optimize`) queries to prove:
 //!
 //! - **`H001` (`DeadBranch`)**: Unreachable `if` branches, `match` arms, or post-`require` code (`unsat`).

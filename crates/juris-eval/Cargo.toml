@@ -3,6 +3,9 @@ name = "juris-eval"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+description = "Kleene 3-valued evaluator, minimal-fact adaptive intake solver, fixpoint engine, and deontic timeline simulator for juris"
 
 [dependencies]
 juris-syntax.workspace = true

@@ -320,7 +320,7 @@ fn cli_json_output_schemas_are_stable_across_all_commands() {
 }
 
 #[test]
-fn mcp_server_contract_and_14_tool_schemas_are_stable() {
+fn mcp_server_contract_and_21_tool_schemas_are_stable() {
     let mut child = Command::new(juris_bin())
         .arg("mcp")
         .current_dir(workspace_root())
