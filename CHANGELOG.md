@@ -4,6 +4,22 @@ All notable changes to `juris` are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and `juris` adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html) starting at `1.0.0`.
 
+## [2.4.0] - 2026-12-13
+
+### Added
+- **Showcase 14 — Flagship Civic/Policy Deployment: 2026 Federal SNAP Eligibility Crucible (`examples/14_federal_snap_eligibility/`, `7 U.S.C. §§ 2014, 2017`)**:
+  - Complete closed-loop literate specification (`snap_2026_eligibility.law.md`) encoding FY 2026 48-State/D.C. Federal SNAP financial eligibility, statutory deductions (`snap_net_income`), benefit formula (`snap_monthly_allotment` with `$23` 1–2 person statutory minimum), and `7 C.F.R. § 273.7(i)` voluntary-quit good-cause discretion (`StateSnapAgency`).
+  - All 10 statutory rules are hash-pinned directly to official OLRC Title 7 XML (`10/10 IN_SYNC` via `juris sync --corpus usc07.xml`), verified with **6/6 Z3 SMT proofs**, **0-error / 0-`sorry` Lean 4.36 kernel proofs**, **4/4 concrete regression tests**, automated `juris hunt` cliff discovery (18 findings including the 130% FPL gross-income cliff), `juris attest` HTML/test synthesis, `juris serve` adaptive intake (short-circuiting 7 of 10 fields on asset ineligibility), and live Python/TypeScript/Rust SDK packages executing all 59 Z3 boundary tests.
+  - Added **Preset 8 (`2026 Federal SNAP Eligibility & Adaptive Intake`)** to the WebAssembly Browser Playground (`playground/presets.js`) defaulting directly to the interactive **Adaptive Intake** wizard, plus end-to-end flagship integration suite (`crates/juris-cli/tests/v24_snap_flagship.rs`) and CI Lean 4.36 verification.
+- **Modular Lean 4.36 Proof Synthesis & Struct-Field Domain Hypotheses (`crates/juris-lean/src/lib.rs`)**:
+  - `forall x: MyStruct` theorems now emit field-level `in lo..=hi` domain hypotheses matching Z3 (`juris-smt`), added proven `jurisCeilDollars_nonneg`/`jurisCeilDollars_mono`/`jurisFloorDollars_nonneg`/`jurisFloorDollars_mono` `grind_pattern` lemmas, added struct-literal `grind_pattern` extraction, and added compact-helper unfolding tiers so statutory lookup tables do not explode `grind` case splits.
+
+### Fixed
+- **Live Congressional Drafting Radar OLRC & GovInfo Feed Reliability (`.github/workflows/congress-ci.yml`, `crates/juris-cli/src/main.rs`)**:
+  - Updated OLRC U.S. Code bulk XML discovery to `https://uscode.house.gov/download.html` (avoiding OLRC's deprecated `.shtml` 404 and `pipefail` SIGPIPE) and added `Accept: application/json` (`fetch_https_json`) for GovInfo's `/bulkdata/json/BILLS/...` feed endpoint so `juris watch --congress 119 --session 2` runs cleanly end-to-end in GitHub Actions.
+- **Sub-Cent Money Precision in Z3 Boundary Attestation & Generated SDK Tests (`crates/juris-core/src/decimal.rs`, `crates/juris-smt/src/attest.rs`)**:
+  - Added `ExactDecimal::format_money_exact` preserving exact fractional precision beyond cents (e.g., `$0.504`) in `juris attest` outcomes, `--format tests`, and compiled Python/TypeScript/Rust SDK boundary assertions instead of rounding to 2 decimal places (`$0.50`).
+
 ## [2.3.0] - 2026-12-13
 
 ### Added
