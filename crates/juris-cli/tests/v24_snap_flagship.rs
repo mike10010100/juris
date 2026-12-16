@@ -82,11 +82,11 @@ fn snap_flagship_check_test_verify_lean_hunt_attest_and_report() {
     );
     let test_stdout = String::from_utf8_lossy(&test_out.stdout);
     assert!(
-        test_stdout.contains("4/4 passed"),
-        "expected 4/4 SNAP tests passed: {test_stdout}"
+        test_stdout.contains("6/6 passed"),
+        "expected 6/6 SNAP tests passed: {test_stdout}"
     );
 
-    // 2. juris verify (Z3 SMT: 6/6 proved)
+    // 2. juris verify (Z3 SMT: 7/7 proved)
     let verify_out = Command::new(juris_bin())
         .args(["verify", snap_str])
         .output()
@@ -99,8 +99,8 @@ fn snap_flagship_check_test_verify_lean_hunt_attest_and_report() {
     );
     let verify_stdout = String::from_utf8_lossy(&verify_out.stdout);
     assert!(
-        verify_stdout.contains("6/6 proved"),
-        "expected 6/6 Z3 SNAP proofs: {verify_stdout}"
+        verify_stdout.contains("7/7 proved"),
+        "expected 7/7 Z3 SNAP proofs: {verify_stdout}"
     );
 
     // 3. juris export --target lean4 --verify (when lean available or JURIS_REQUIRE_LEAN=1)
@@ -169,7 +169,7 @@ fn snap_flagship_check_test_verify_lean_hunt_attest_and_report() {
     );
     let html_body = std::fs::read_to_string(&attest_html).unwrap();
     assert!(html_body.contains("snap_monthly_allotment"));
-    assert!(html_body.contains("$23.00") || html_body.contains("23.00"));
+    assert!(html_body.contains("$24.00") || html_body.contains("24.00"));
 
     let attest_tests_out = Command::new(juris_bin())
         .args([
@@ -239,8 +239,8 @@ fn snap_flagship_kleene_adaptive_intake_skips_seven_irrelevant_fields() {
     assert!(
         !q_paths.contains(&"h.shelter_costs")
             && !q_paths.contains(&"h.dependent_care")
-            && !q_paths.contains(&"h.medical_expenses")
-            && !q_paths.contains(&"h.voluntary_quit_without_good_cause"),
+            && !q_paths.contains(&"h.elderly_or_disabled_medical_expenses")
+            && !q_paths.contains(&"h.recent_voluntary_quit"),
         "Kleene should not ask deduction/work-quit questions before asset gate: {q_paths:?}"
     );
 
@@ -281,10 +281,13 @@ fn snap_flagship_kleene_adaptive_intake_skips_seven_irrelevant_fields() {
             "countable_assets": "$500.00",
             "earned_income": "$0.00",
             "unearned_income": "$500.00",
+            "legally_obligated_child_support": "$0.00",
             "dependent_care": "$0.00",
-            "medical_expenses": "$0.00",
+            "elderly_or_disabled_medical_expenses": "$0.00",
+            "is_homeless": false,
             "shelter_costs": "$800.00",
-            "voluntary_quit_without_good_cause": true
+            "recent_voluntary_quit": true,
+            "has_work_registration_exemption": false
         }),
     );
     let step3 = next_questions(
@@ -351,18 +354,18 @@ fn snap_flagship_serve_http_and_executable_sdks() {
             >= 7
     );
 
-    // Full determination of working 4-person family -> $574.00 with 7 U.S.C. citations
+    // Full determination of working 4-person family -> $641.00 with 7 U.S.C. citations
     let (st, decide) = http_request(
         port,
         "POST",
         "/decide",
         Some(
-            r#"{"rule":"snap_monthly_allotment","inputs":{"h":{"household_size":4,"categorically_eligible":false,"has_elderly_or_disabled":false,"countable_assets":"$1200.00","earned_income":"$2800.00","unearned_income":"$0.00","dependent_care":"$200.00","medical_expenses":"$0.00","shelter_costs":"$1400.00","voluntary_quit_without_good_cause":false}}}"#,
+            r#"{"rule":"snap_monthly_allotment","inputs":{"h":{"household_size":4,"categorically_eligible":false,"has_elderly_or_disabled":false,"countable_assets":"$1200.00","earned_income":"$2800.00","unearned_income":"$0.00","legally_obligated_child_support":"$100.00","dependent_care":"$200.00","elderly_or_disabled_medical_expenses":"$0.00","is_homeless":false,"shelter_costs":"$1400.00","recent_voluntary_quit":false,"has_work_registration_exemption":false}}}"#,
         ),
     );
     assert_eq!(st, 200);
     assert_eq!(decide["status"], "Resolved");
-    assert_eq!(decide["value"], "$574.00");
+    assert_eq!(decide["value"], "$641.00");
     assert!(
         decide["controlling_citations"]
             .as_array()

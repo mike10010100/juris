@@ -1,17 +1,17 @@
-# Showcase 14: 2026 Federal SNAP Eligibility Crucible (`7 U.S.C. §§ 2014, 2017`)
+# Showcase 14: FY 2026 Federal SNAP Eligibility Crucible (`7 U.S.C. §§ 2014, 2017`)
 
-End-to-end flagship civic/policy deployment proving the closed-loop **XML → Formalized `.law.md` → Z3/Lean4 Verification → Attorney Attestation → Contestable API & SDKs** pipeline on authentic FY 2026 Federal SNAP eligibility and allotment rules (48 contiguous States & D.C.).
+End-to-end flagship civic/policy deployment proving the **XML → Formalized `.law.md` → Z3/Lean4 Verification → Attorney Attestation → Contestable API & SDKs** pipeline on official **FY 2026 USDA FNS SNAP COLA parameters** (48 contiguous States & D.C., `effective 2025-10-01..2026-10-01`: `$209`–`$299` standard deductions, `$744` excess shelter cap, `$198.99` homeless shelter deduction, `$298`–`$1,789` maximum allotments, `$24` 1–2 person minimum allotment, child-support deduction under `§ 2014(e)(4)`, and `200% FPL` BBCE gross ceiling under `7 C.F.R. § 273.2(j)(2)`).
 
 ## Closed-Loop Statute Formalization Workflow
 
-1. **Ingest & Hash-Pin Official Title 7 U.S. Code XML:**
+1. **Ingest & Hash-Pin Official Title 7 U.S. Code XML (with Bitemporal COLA Expiration):**
    ```bash
    juris ingest usc07.xml --section 2014 --domain PublicBenefits
    juris sync examples/14_federal_snap_eligibility/snap_2026_eligibility.law.md --corpus usc07.xml
    ```
-   Every statutory rule (10/10 OLRC-bound rules) in `snap_2026_eligibility.law.md` carries exact `#[usc("/us/usc/t7/...")]` and 64-bit FNV-1a `#[provision_hash("...")]` pins so Congress amending `7 U.S.C. § 2014` or `§ 2017` triggers an immediate CI drift alert (`TextDrifted` / `BillImpacted`).
+   All 10 statutory formula rules carry `#[usc("/us/usc/t7/...")]` and 64-bit FNV-1a `#[provision_hash("...")]` pins so congressional edits to `7 U.S.C. § 2014` or `§ 2017` trigger immediate CI drift alerts. Because annual FY dollar tables are issued administratively by USDA FNS COLA memos every October 1 without modifying Title 7 XML, every FY 2026 table rule carries an explicit bitemporal `effective 2025-10-01..2026-10-01` expiration window so expired parameters cannot silently execute past FY 2026.
 
-2. **Formal Proofs (6/6 Z3 SMT + Zero-`sorry` Lean 4.36 Kernel) & Automated Cliff Hunting:**
+2. **Formal Proofs (7/7 Z3 SMT + Zero-`sorry` Lean 4 Kernel) & Automated Cliff Hunting:**
    ```bash
    juris test examples/14_federal_snap_eligibility/snap_2026_eligibility.law.md
    juris verify examples/14_federal_snap_eligibility/snap_2026_eligibility.law.md
@@ -34,5 +34,5 @@ End-to-end flagship civic/policy deployment proving the closed-loop **XML → Fo
    juris compile examples/14_federal_snap_eligibility/snap_2026_eligibility.law.md --target rust --package ./sdk/snap-rs
    ```
 
-## Scope Notice
-Models core federal 48-State/D.C. FY 2026 SNAP financial eligibility and benefit math (`7 U.S.C. §§ 2014, 2017`) plus `7 C.F.R. § 273.7(i)` voluntary-quit good-cause discretion. State-specific Broad-Based Categorical Eligibility (BBCE) waivers, Alaska/Hawaii/Guam/USVI tables, ABAWD time limits, and citizenship/student exemptions are intentionally out of scope of this standalone showcase.
+## Upstream Classification & Scope Notice
+Models post-classification federal 48-State/D.C. FY 2026 SNAP benefit math (`7 U.S.C. §§ 2014, 2017`) plus the head-of-household voluntary-quit sanction election (`7 C.F.R. § 273.7(f)(2)(ii), (i)`). Upstream household-composition determinations (`7 C.F.R. § 273.1`), statutory income/asset exclusions (`7 U.S.C. § 2014(d)`), state-specific BBCE thresholds below 200% FPL, individual-only vs. household voluntary-quit sanctions, Alaska/Hawaii/Guam/USVI tables, families of 9+, ABAWD time limits (`7 U.S.C. § 2015(o)`), and citizenship/student exemptions remain outside this standalone worksheet model.

@@ -31,33 +31,41 @@ fn showcase_13_checks_verifies_tests_exposes_and_cascades() {
         vrep.render_pretty()
     );
 
-    // 3. Z3 ambiguity exposure quantifies TCPA statutory damages divergence (`$14,998,500.00`)
+    // 3. Z3 ambiguity exposure quantifies FDCPA statutory damages cap divergence (`$999,000.00`)
     let erep = analyze_exposure(&ws.program, &ExposureOptions::default());
     assert!(
         erep.divergent_pairs >= 1,
-        "expected divergent TCPA pair:\n{}",
+        "expected divergent FDCPA pair:\n{}",
         erep.render_pretty()
     );
-    let tcpa_pair = erep
+    let fdcpa_pair = erep
         .pairs
         .iter()
         .find(|p| {
-            p.target == "tcpa_statutory_damages"
-                && ((p.interp_a.name == "tcpa_per_call" && p.interp_b.name == "tcpa_per_action")
-                    || (p.interp_a.name == "tcpa_per_action" && p.interp_b.name == "tcpa_per_call"))
+            p.target == "fdcpa_statutory_damages_cap"
+                && ((p.interp_a.name == "fdcpa_per_action"
+                    && p.interp_b.name == "fdcpa_per_violation")
+                    || (p.interp_a.name == "fdcpa_per_violation"
+                        && p.interp_b.name == "fdcpa_per_action"))
         })
-        .expect("TCPA per-call vs per-action pair present");
-    assert_eq!(tcpa_pair.status, ExposureStatus::Divergent);
-    assert!(tcpa_pair.divergence_witness.is_some());
-    let max_a = tcpa_pair
+        .expect("FDCPA per-action vs per-violation pair present");
+    assert_eq!(fdcpa_pair.status, ExposureStatus::Divergent);
+    assert!(fdcpa_pair.divergence_witness.is_some());
+    let max_b = fdcpa_pair
+        .max_b_over_a
+        .as_ref()
+        .or(fdcpa_pair.max_a_over_b.as_ref())
+        .expect("numeric exposure solved");
+    let max_a = fdcpa_pair
         .max_a_over_b
         .as_ref()
         .expect("numeric exposure solved");
     assert_eq!(max_a.outcome, OptimizeOutcome::Optimal);
-    let delta_str = max_a.max_delta.as_deref().unwrap_or("");
+    let max_delta_a = max_a.max_delta.as_deref().unwrap_or("");
+    let max_delta_b = max_b.max_delta.as_deref().unwrap_or("");
     assert!(
-        delta_str.contains("14998500"),
-        "expected $14,998,500 max TCPA exposure, got {delta_str:?}"
+        max_delta_a.contains("999000") || max_delta_b.contains("999000"),
+        "expected $999,000 max FDCPA cap exposure, got a={max_delta_a:?}, b={max_delta_b:?}"
     );
 
     // 4. Transitive delegation cascade traces multi-hop vacatur from CleanAirActDelegation::emissions_rulemaking
@@ -68,14 +76,15 @@ fn showcase_13_checks_verifies_tests_exposes_and_cascades() {
     assert_eq!(cascade.unknown_roots.len(), 0);
     assert_eq!(
         cascade.total_invalidated,
-        3,
-        "expected 3 invalidated downstream provisions:\n{}",
+        4,
+        "expected 4 invalidated downstream provisions:\n{}",
         cascade.render_pretty()
     );
     let names: Vec<&str> = cascade.impacts.iter().map(|i| i.name.as_str()).collect();
     assert!(names.contains(&"epa_carbon_standard"));
-    assert!(names.contains(&"ca_delegated_enforcement"));
+    assert!(names.contains(&"state_sip_111d_plan"));
     assert!(names.contains(&"epa_broad_emissions"));
+    assert!(names.contains(&"epa_narrow_textualist_emissions"));
 }
 
 #[test]

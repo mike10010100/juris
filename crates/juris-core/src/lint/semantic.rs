@@ -9,7 +9,7 @@
 //! - **`L015`** (`OrphanDefinedTerm`): locally scoped defined term (`"In this section..."`,
 //!   `"For purposes of this subsection..."`, or `.docx` draft) never used outside its own definition.
 //! - **`L016`** (`MixedConjunctiveDisjunctiveList`): sibling subdivisions at the same list level
-//!   mixing `; and` and `; or` connectors without explicit grouping (*Pulsifer*/*Duguid* trap).
+//!   mixing `; and` and `; or` connectors without explicit grouping (syntactic boolean-precedence ambiguity).
 //! - **`L017`** (`NumericBoundaryGapOrDateInversion`): effective date strictly after sunset/termination
 //!   date, or sibling numeric thresholds leaving an exact boundary gap (`< V` vs `> V`) or double-inclusive
 //!   overlap (`<= V` vs `>= V`).

@@ -1,9 +1,9 @@
 # Showcase 13: 3D Preemption, Statutory Ambiguity Exposure & Hohfeldian Delegation Cascades
 
-This literate `.law.md` specification encodes three foundational constitutional and administrative-law structures:
-1. **3D Preemption** (`floor`, `ceiling`, `field`) proved sound by Z3,
-2. **Competing Statutory Interpretations** quantified by Z3 `MaxSMT` (`juris exposure`), and
-3. **Hohfeldian `power` / `immunity` delegation chains** with transitive vacatur analysis (`juris cascade`).
+This literate `.law.md` specification demonstrates three structural modeling primitives in `juris`:
+1. **3D Preemption (`floor`, `ceiling`, `field`)** checked statically (`E0304`/`E0305`) and via Z3 `preemption_sound` (modeling express numeric floors/ceilings and occupied regulatory fields—not implied obstacle/impossibility preemption),
+2. **Competing Statutory Interpretations (`interpretation`)** quantified by Z3 SAT + `MaxSMT` (`juris exposure`), using the real Fair Debt Collection Practices Act (`15 U.S.C. § 1692k(a)(2)(A)`) per-action vs. per-violation statutory-damages cap litigation (*Harper*, 961 F.2d 1561; *Wright*, 22 F.3d 647), and
+3. **Hohfeldian `power` / `immunity` delegation chains** with structural reachability tracing (`juris cascade`, which computes dependency reachability rather than judicial severability or remand-without-vacatur remedies under *Allied-Signal v. NRC*).
 
 ---
 
@@ -12,89 +12,95 @@ This literate `.law.md` specification encodes three foundational constitutional 
 ```juris
 party Congress, EPA, StateAgency, Citizen;
 
-#[cite("467 U.S. 837 (1984)")]
+#[cite("Chevron U.S.A. Inc. v. NRDC, 467 U.S. 837 (1984)")]
 holding chevron_1984
   court SupremeCourt
   decided 1984-06-25
   interprets "5 U.S.C. § 706";
 
-#[cite("603 U.S. 369 (2024)")]
+#[cite("Loper Bright Enterprises v. Raimondo, 603 U.S. 369 (2024)")]
 holding loper_bright_2024
   court SupremeCourt
   decided 2024-06-28
   overrules chevron_1984
   interprets "5 U.S.C. § 706";
 
-#[cite("9th Cir. 2021")]
-holding ca9_per_call_damages
-  court Appellate(CA9)
-  decided 2021-05-14
-  interprets tcpa_statutory_damages;
-
-#[cite("11th Cir. 2022")]
-holding ca11_per_action_damages
+#[cite("Harper v. Better Business Services, Inc., 961 F.2d 1561 (11th Cir. 1992)")]
+holding harper_1992
   court Appellate(CA11)
-  decided 2022-03-09
-  interprets tcpa_statutory_damages;
+  decided 1992-06-05
+  interprets fdcpa_statutory_damages_cap;
+
+#[cite("Wright v. Finance Service of Norwalk, Inc., 22 F.3d 647 (6th Cir. 1994) (en banc)")]
+holding wright_1994
+  court Appellate(CA6)
+  decided 1994-04-14
+  interprets fdcpa_statutory_damages_cap;
 ```
 
 ---
 
 ## 2. 3D Federal Preemption (`floor`, `ceiling`, `field`)
 
-### 2.1 Floor Preemption: Federal Minimum Wage (29 U.S.C. § 206)
+### 2.1 Floor Preemption: Federal Minimum Wage (`29 U.S.C. § 206`)
 
-States may set a **higher** minimum wage, never a lower one.
+For covered, non-exempt employees, states may set a **higher** minimum wage, never a lower one (assuming upstream FLSA coverage and exemption classification under `29 U.S.C. §§ 203, 213`).
 
 ```juris
 domain Labor;
 authority Statute(Federal) floor;
 
-#[cite("29 U.S.C. § 206(a)(1)(C)")]
+#[cite("29 U.S.C. § 206(a)(1)(C) — FLSA Minimum Wage Floor (Post-Classification Model)")]
 pure rule minimum_wage(tipped: Bool) -> Money<USD> {
     if tipped { $2.13 } else { $7.25 }
 }
 
 authority Statute(State: CA);
 
-#[cite("Cal. Lab. Code § 1182.12")]
+#[cite("Cal. Lab. Code § 1182.12 — California Minimum Wage Override")]
 pure rule ca_minimum_wage(tipped: Bool) -> Money<USD> overrides minimum_wage {
     // California eliminates the tip credit and exceeds the federal floor in every case.
     $16.50
 }
 ```
 
-### 2.2 Ceiling Preemption: Federal Statutory Fee Cap
+### 2.2 Ceiling Preemption: Federal Airport Passenger Facility Charge Cap (`49 U.S.C. § 40117`)
 
-States may impose a **lower** fee, never a higher one.
+Under `49 U.S.C. § 40117(b)(4)`, Congress caps local commercial-service airport Passenger Facility
+Charges (PFCs) at **`$4.50` per enplaned flight segment** (maximum 4 segments / `$18.00` per round
+trip). Local airport authorities may charge a **lower** fee, never a higher one.
 
 ```juris
-domain Banking;
+domain AviationFees;
 authority Statute(Federal) ceiling;
 
-#[cite("12 U.S.C. § 85 (model ceiling)")]
-pure rule max_origination_fee(loan: Money<USD> in $0.00..=$100_000.00) -> Money<USD> {
-    $500.00
+#[cite("49 U.S.C. § 40117(b)(4) — Federal Passenger Facility Charge Ceiling ($4.50/segment, max 4)")]
+pure rule federal_max_pfc(segments: Int in 1..=4) -> Money<USD> {
+    $4.50 * segments
 }
 
-authority Statute(State: NY);
+authority Local;
 
-#[cite("N.Y. Banking Law § 14-a (model)")]
-pure rule ny_origination_fee(loan: Money<USD> in $0.00..=$100_000.00) -> Money<USD> overrides max_origination_fee {
-    let pct_fee = loan * 5%;
-    if pct_fee > $250.00 { $250.00 } else { pct_fee }
+#[cite("Local Airport Authority PFC Schedule — $3.00/segment")]
+pure rule regional_airport_pfc(segments: Int in 1..=4) -> Money<USD> overrides federal_max_pfc {
+    $3.00 * segments
 }
 ```
 
-### 2.3 Field Preemption: Federal Nuclear Safety Occupation (42 U.S.C. § 2011)
+### 2.3 Field Preemption: Federal Radiological Reactor Safety Occupation (`42 U.S.C. § 2021`)
 
-Any lower-authority rule or deontic declaration in `domain NuclearSafety` is rejected at compile time with `E0304`.
+Under the Atomic Energy Act, federal law occupies the field of **radiological safety construction and
+licensing** (`domain RadiologicalReactorSafety`), statically rejecting any lower-authority rule in
+that domain with `E0304`. Note that real constitutional field-preemption disputes turn on where the
+field boundary lies: *Pacific Gas & Electric Co. v. State Energy Resources Conservation & Development
+Commission*, 461 U.S. 190 (1983) preserved state economic moratoriums, and *Silkwood v. Kerr-McGee
+Corp.*, 464 U.S. 238 (1984) preserved state tort remedies.
 
 ```juris
-domain NuclearSafety;
+domain RadiologicalReactorSafety;
 authority Statute(Federal) field;
 
-#[cite("42 U.S.C. § 2021")]
+#[cite("42 U.S.C. § 2021 — Atomic Energy Act Radiological Safety Licensing")]
 pure rule reactor_licensing_required(thermal_mw: Int in 0..=5_000) -> Bool {
     thermal_mw > 0
 }
@@ -104,53 +110,63 @@ pure rule reactor_licensing_required(thermal_mw: Int in 0..=5_000) -> Bool {
 
 ## 3. First-Class Statutory Ambiguity (`interpretation`) & Z3 `juris exposure`
 
-Section 227(b)(3) of the Telephone Consumer Protection Act creates a massive statutory damages ambiguity: does "$500 in damages for each such violation" scale per robocall or per consolidated action?
+Under the Fair Debt Collection Practices Act (`15 U.S.C. § 1692k(a)(2)(A)`), an individual plaintiff
+may recover *"such additional damages as the court may allow, but not exceeding `$1,000`."* Note that
+the actual award is discretionary up to that statutory ceiling; the litigation question in *Harper v.
+Better Business Services, Inc.*, 961 F.2d 1561 (11th Cir. 1992) and *Wright v. Finance Service of
+Norwalk, Inc.*, 22 F.3d 647 (6th Cir. 1994) (en banc) was whether the `$1,000` **statutory cap**
+applies once **per action** or multiplies **per individual violation**.
 
 ```juris
-domain Telecom;
+domain ConsumerProtection;
 authority Statute(Federal);
 
-#[cite("47 U.S.C. § 227(b)(3)(B)")]
-pure rule tcpa_statutory_damages(calls: Int in 0..=10_000, willful: Bool) -> Money<USD> {
-    let base = $500.00 * calls;
-    if willful { base * 3 } else { base }
-}
-
-#[cite("47 U.S.C. § 227(b)(3)(B) — Per-Call Reading")]
-interpretation tcpa_per_call of tcpa_statutory_damages
-  by "Plaintiff / CA9"
-  follows ca9_per_call_damages
-(calls: Int in 0..=10_000, willful: Bool) -> Money<USD>
-{
-    let base = $500.00 * calls;
-    if willful { base * 3 } else { base }
-}
-
-#[cite("47 U.S.C. § 227(b)(3)(B) — Per-Action Reading")]
-interpretation tcpa_per_action of tcpa_statutory_damages
-  by "Defendant / CA11"
-  follows ca11_per_action_damages
-(calls: Int in 0..=10_000, willful: Bool) -> Money<USD>
-{
-    if calls == 0 {
+#[cite("15 U.S.C. § 1692k(a)(2)(A) — FDCPA Additional Statutory Damages Ceiling (Per-Action Baseline)")]
+pure rule fdcpa_statutory_damages_cap(violations: Int in 0..=1_000) -> Money<USD> {
+    if violations == 0 {
         $0.00
-    } else if willful {
-        $1_500.00
     } else {
-        $500.00
+        $1_000.00
     }
+}
+
+#[cite("15 U.S.C. § 1692k(a)(2)(A) — Per-Action Cap (Harper / Wright Controlling Reading)")]
+interpretation fdcpa_per_action of fdcpa_statutory_damages_cap
+  by "11th & 6th Circuits (Harper / Wright)"
+  follows harper_1992, wright_1994
+(violations: Int in 0..=1_000) -> Money<USD>
+{
+    if violations == 0 {
+        $0.00
+    } else {
+        $1_000.00
+    }
+}
+
+#[cite("15 U.S.C. § 1692k(a)(2)(A) — Plaintiff Per-Violation Reading (Rejected in Harper / Wright)")]
+interpretation fdcpa_per_violation of fdcpa_statutory_damages_cap
+  by "Plaintiff Per-Violation Litigant Reading"
+(violations: Int in 0..=1_000) -> Money<USD>
+{
+    $1_000.00 * violations
 }
 ```
 
 ---
 
-## 4. Hohfeldian `power` / `immunity` & Transitive Delegation Cascades
+## 4. Hohfeldian `power` / `immunity` & Structural Delegation Reachability
+
+`FourthAmendmentShield` models the **baseline warrant requirement** (absent recognized judicial
+exceptions such as exigent circumstances, consent, search incident to arrest, or the automobile
+exception). In `domain Environmental`, `state_sip_111d_plan` models a state implementation plan
+enacted specifically to carry out an EPA Clean Air Act § 111(d) federal emission guideline (`42 U.S.C.
+§ 7411(d)`), distinct from independent state-law climate programs grounded in state police power.
 
 ```juris
 domain ConstitutionalRights;
 authority Constitution non_derogable;
 
-#[cite("U.S. Const. amend. IV")]
+#[cite("U.S. Const. amend. IV — Baseline Warrant Requirement (Absent Recognized Exceptions)")]
 deontic FourthAmendmentShield(citizen: Party) {
     immunity warrantless_search_shield:
         bearer citizen
@@ -160,7 +176,7 @@ deontic FourthAmendmentShield(citizen: Party) {
 domain Environmental;
 authority Statute(Federal) floor;
 
-#[cite("42 U.S.C. § 7411")]
+#[cite("42 U.S.C. § 7411(d) — Clean Air Act Section 111(d) Delegation")]
 deontic CleanAirActDelegation(epa: Party, citizen: Party) {
     power emissions_rulemaking:
         bearer epa
@@ -170,27 +186,36 @@ deontic CleanAirActDelegation(epa: Party, citizen: Party) {
 
 authority Regulation(Federal: EPA);
 
-#[cite("40 C.F.R. § 60.5700")]
+#[cite("40 C.F.R. pt. 60, subpt. UUUUa (model § 111(d) guideline)")]
 pure rule epa_carbon_standard(tons: Int in 0..=1_000_000) -> Money<USD>
   delegated_by CleanAirActDelegation::emissions_rulemaking
 {
     if tons > 10_000 { $50.00 * (tons - 10_000) } else { $0.00 }
 }
 
-#[cite("40 C.F.R. § 60.5700 — Broad Agency Reading")]
+#[cite("40 C.F.R. pt. 60 — Broad Agency Reading")]
 interpretation epa_broad_emissions of epa_carbon_standard
-  by "EPA"
-  follows loper_bright_2024
+  by "EPA (Broad Statutory Reading)"
   delegated_by epa_carbon_standard
 (tons: Int in 0..=1_000_000) -> Money<USD>
 {
     $50.00 * tons
 }
 
+#[cite("40 C.F.R. pt. 60 — Narrow Post-Loper Bright Textualist Reading")]
+interpretation epa_narrow_textualist_emissions of epa_carbon_standard
+  by "Challenger (Post-Loper Bright Textualist)"
+  follows loper_bright_2024
+  delegated_by epa_carbon_standard
+(tons: Int in 0..=1_000_000) -> Money<USD>
+{
+    if tons > 10_000 { $50.00 * (tons - 10_000) } else { $0.00 }
+}
+
 authority Regulation(State: CA);
 
-#[cite("Cal. Code Regs. tit. 17")]
-pure rule ca_delegated_enforcement(tons: Int in 0..=1_000_000) -> Money<USD>
+#[cite("42 U.S.C. § 7411(d) — State Section 111(d) Implementation Plan (Federal Delegation Only)")]
+pure rule state_sip_111d_plan(tons: Int in 0..=1_000_000) -> Money<USD>
   delegated_by epa_carbon_standard
 {
     epa_carbon_standard(tons)
@@ -214,11 +239,11 @@ verify "CleanAirActDelegation has no Catch-22 or constitutional immunity conflic
     deontic_consistent CleanAirActDelegation
 }
 
-test "3D preemption overrides and competing TCPA interpretations evaluate exactly" {
+test "3D preemption overrides and competing FDCPA cap readings evaluate exactly" {
     assert_eq(ca_minimum_wage(true), $16.50);
-    assert_eq(ny_origination_fee($10_000.00), $250.00);
-    assert_eq(tcpa_per_call(100, true), $150_000.00);
-    assert_eq(tcpa_per_action(100, true), $1_500.00);
-    assert_eq(ca_delegated_enforcement(10_500), $25_000.00);
+    assert_eq(regional_airport_pfc(4), $12.00);
+    assert_eq(fdcpa_per_action(100), $1_000.00);
+    assert_eq(fdcpa_per_violation(100), $100_000.00);
+    assert_eq(state_sip_111d_plan(10_500), $25_000.00);
 }
 ```
