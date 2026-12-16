@@ -733,7 +733,10 @@ impl<'a> Evaluator<'a> {
             match stmt {
                 Stmt::Let { name, value, .. } => {
                     let inferred_ty = self.infer_expr_ty(value);
-                    let v = self.eval_expr(value, &mut local)?;
+                    let v = match self.eval_expr_cf(value, &mut local)? {
+                        ControlFlow::Return(rv) => return Ok(ControlFlow::Return(rv)),
+                        ControlFlow::Value(v) => v,
+                    };
                     if let EvalVal::NeedsAdjudication(_) = &v {
                         return Ok(ControlFlow::Return(v));
                     }
@@ -775,21 +778,140 @@ impl<'a> Evaluator<'a> {
                     let v = self.eval_expr(value, &mut local)?;
                     return Ok(ControlFlow::Return(v));
                 }
-                Stmt::Expr { expr, .. } => {
-                    let v = self.eval_expr(expr, &mut local)?;
-                    if let EvalVal::NeedsAdjudication(_) = &v {
-                        return Ok(ControlFlow::Return(v));
+                Stmt::Expr { expr, .. } => match self.eval_expr_cf(expr, &mut local)? {
+                    ControlFlow::Return(rv) => return Ok(ControlFlow::Return(rv)),
+                    ControlFlow::Value(v) => {
+                        if let EvalVal::NeedsAdjudication(_) = &v {
+                            return Ok(ControlFlow::Return(v));
+                        }
+                        last = v;
                     }
-                    last = v;
-                }
+                },
             }
         }
 
-        if let Some(tail) = &block.tail {
-            let v = self.eval_expr(tail, &mut local)?;
-            Ok(ControlFlow::Value(v))
-        } else {
-            Ok(ControlFlow::Value(last))
+        block.tail.as_ref().map_or_else(
+            || Ok(ControlFlow::Value(last)),
+            |tail| self.eval_expr_cf(tail, &mut local),
+        )
+    }
+
+    fn eval_expr_cf(
+        &mut self,
+        expr: &Expr,
+        env: &mut BTreeMap<String, EvalVal>,
+    ) -> Result<ControlFlow, EvalError> {
+        match &expr.kind {
+            ExprKind::If {
+                cond,
+                then_branch,
+                else_branch,
+            } => {
+                let cv = self.eval_expr(cond, env)?;
+                match cv {
+                    EvalVal::Known {
+                        value: Value::Bool(true),
+                        evidence: cond_ev,
+                    } => match self.eval_block(then_branch, env)? {
+                        ControlFlow::Return(v) => {
+                            Ok(ControlFlow::Return(weaken_evidence(v, cond_ev)))
+                        }
+                        ControlFlow::Value(v) => {
+                            Ok(ControlFlow::Value(weaken_evidence(v, cond_ev)))
+                        }
+                    },
+                    EvalVal::Known {
+                        value: Value::Bool(false),
+                        evidence: cond_ev,
+                    } => {
+                        if let Some(eb) = else_branch {
+                            match self.eval_expr_cf(eb, env)? {
+                                ControlFlow::Return(v) => {
+                                    Ok(ControlFlow::Return(weaken_evidence(v, cond_ev)))
+                                }
+                                ControlFlow::Value(v) => {
+                                    Ok(ControlFlow::Value(weaken_evidence(v, cond_ev)))
+                                }
+                            }
+                        } else {
+                            Ok(ControlFlow::Value(EvalVal::known(Value::Unit)))
+                        }
+                    }
+                    EvalVal::Unknown { missing_facts } => {
+                        // Kleene branch equivalence check: if both branches produce the exact same
+                        // Known value regardless of the unknown condition, the condition is irrelevant.
+                        if let Some(eb) = else_branch {
+                            let saved_trace = self.trace.clone();
+                            let t_res = self.eval_block(then_branch, env);
+                            let e_res = self.eval_expr_cf(eb, env);
+                            self.trace = saved_trace;
+                            if let (Ok(t_cf), Ok(e_cf)) = (t_res, e_res) {
+                                let (then_returned, tv) = match t_cf {
+                                    ControlFlow::Return(v) => (true, v),
+                                    ControlFlow::Value(v) => (false, v),
+                                };
+                                let (else_returned, ev) = match e_cf {
+                                    ControlFlow::Return(v) => (true, v),
+                                    ControlFlow::Value(v) => (false, v),
+                                };
+                                if tv.is_known() && tv == ev && then_returned == else_returned {
+                                    return Ok(if then_returned {
+                                        ControlFlow::Return(tv)
+                                    } else {
+                                        ControlFlow::Value(tv)
+                                    });
+                                }
+                            }
+                        }
+                        if expr_has_return(expr) {
+                            Ok(ControlFlow::Return(EvalVal::Unknown { missing_facts }))
+                        } else {
+                            Ok(ControlFlow::Value(EvalVal::Unknown { missing_facts }))
+                        }
+                    }
+                    EvalVal::NeedsAdjudication(req) => {
+                        Ok(ControlFlow::Return(EvalVal::NeedsAdjudication(req)))
+                    }
+                    other @ EvalVal::Known { .. } => Err(EvalError::Runtime(format!(
+                        "`if` condition must be Bool, got {other}"
+                    ))),
+                }
+            }
+            ExprKind::Match { scrutinee, arms } => {
+                let sv = self.eval_expr(scrutinee, env)?;
+                match sv {
+                    EvalVal::Unknown { missing_facts } => {
+                        if expr_has_return(expr) {
+                            Ok(ControlFlow::Return(EvalVal::Unknown { missing_facts }))
+                        } else {
+                            Ok(ControlFlow::Value(EvalVal::Unknown { missing_facts }))
+                        }
+                    }
+                    EvalVal::NeedsAdjudication(req) => {
+                        Ok(ControlFlow::Return(EvalVal::NeedsAdjudication(req)))
+                    }
+                    EvalVal::Known { value, evidence } => {
+                        for arm in arms {
+                            let mut arm_env = env.clone();
+                            if pattern_matches(&arm.pattern, &value, evidence, &mut arm_env) {
+                                return match self.eval_expr_cf(&arm.body, &mut arm_env)? {
+                                    ControlFlow::Return(v) => {
+                                        Ok(ControlFlow::Return(weaken_evidence(v, evidence)))
+                                    }
+                                    ControlFlow::Value(v) => {
+                                        Ok(ControlFlow::Value(weaken_evidence(v, evidence)))
+                                    }
+                                };
+                            }
+                        }
+                        Err(EvalError::Runtime(format!(
+                            "non-exhaustive match for value {value}"
+                        )))
+                    }
+                }
+            }
+            ExprKind::Block(b) => self.eval_block(b, env),
+            _ => self.eval_expr(expr, env).map(ControlFlow::Value),
         }
     }
 
@@ -1090,79 +1212,11 @@ impl<'a> Evaluator<'a> {
                     (a, b) => Err(EvalError::Runtime(format!("cannot evaluate `{a} in {b}`"))),
                 }
             }
-            ExprKind::If {
-                cond,
-                then_branch,
-                else_branch,
-            } => {
-                let cv = self.eval_expr(cond, env)?;
-                match cv {
-                    EvalVal::Known {
-                        value: Value::Bool(true),
-                        evidence: cond_ev,
-                    } => {
-                        let res = match self.eval_block(then_branch, env)? {
-                            ControlFlow::Value(v) | ControlFlow::Return(v) => v,
-                        };
-                        Ok(weaken_evidence(res, cond_ev))
-                    }
-                    EvalVal::Known {
-                        value: Value::Bool(false),
-                        evidence: cond_ev,
-                    } => {
-                        if let Some(eb) = else_branch {
-                            let res = self.eval_expr(eb, env)?;
-                            Ok(weaken_evidence(res, cond_ev))
-                        } else {
-                            Ok(EvalVal::known(Value::Unit))
-                        }
-                    }
-                    EvalVal::Unknown { missing_facts } => {
-                        // Kleene branch equivalence check: if both branches produce the exact same Known value
-                        // regardless of the unknown condition, the condition is irrelevant!
-                        if let Some(eb) = else_branch {
-                            let saved_trace = self.trace.clone();
-                            let t_res = self.eval_block(then_branch, env);
-                            let e_res = self.eval_expr(eb, env);
-                            self.trace = saved_trace;
-                            if let (Ok(ControlFlow::Value(tv) | ControlFlow::Return(tv)), Ok(ev)) =
-                                (t_res, e_res)
-                                && tv.is_known()
-                                && tv == ev
-                            {
-                                return Ok(tv);
-                            }
-                        }
-                        Ok(EvalVal::Unknown { missing_facts })
-                    }
-                    EvalVal::NeedsAdjudication(req) => Ok(EvalVal::NeedsAdjudication(req)),
-                    other @ EvalVal::Known { .. } => Err(EvalError::Runtime(format!(
-                        "`if` condition must be Bool, got {other}"
-                    ))),
+            ExprKind::If { .. } | ExprKind::Match { .. } | ExprKind::Block(_) => {
+                match self.eval_expr_cf(expr, env)? {
+                    ControlFlow::Value(v) | ControlFlow::Return(v) => Ok(v),
                 }
             }
-            ExprKind::Match { scrutinee, arms } => {
-                let sv = self.eval_expr(scrutinee, env)?;
-                match sv {
-                    EvalVal::Unknown { missing_facts } => Ok(EvalVal::Unknown { missing_facts }),
-                    EvalVal::NeedsAdjudication(req) => Ok(EvalVal::NeedsAdjudication(req)),
-                    EvalVal::Known { value, evidence } => {
-                        for arm in arms {
-                            let mut arm_env = env.clone();
-                            if pattern_matches(&arm.pattern, &value, evidence, &mut arm_env) {
-                                let res = self.eval_expr(&arm.body, &mut arm_env)?;
-                                return Ok(weaken_evidence(res, evidence));
-                            }
-                        }
-                        Err(EvalError::Runtime(format!(
-                            "non-exhaustive match for value {value}"
-                        )))
-                    }
-                }
-            }
-            ExprKind::Block(b) => match self.eval_block(b, env)? {
-                ControlFlow::Value(v) | ControlFlow::Return(v) => Ok(v),
-            },
             ExprKind::Lambda { .. } => Err(EvalError::Runtime(
                 "bare lambda expression can only be passed to higher-order combinators".to_string(),
             )),
@@ -2655,4 +2709,25 @@ fn make_call_key(rule_name: &str, args: &[EvalVal]) -> String {
     }
     s.push(')');
     s
+}
+
+fn block_has_return(block: &Block) -> bool {
+    block.stmts.iter().any(|s| match s {
+        Stmt::Return { .. } | Stmt::Require { .. } => true,
+        Stmt::Let { value, .. } => expr_has_return(value),
+        Stmt::Expr { expr, .. } => expr_has_return(expr),
+    }) || block.tail.as_deref().is_some_and(expr_has_return)
+}
+
+fn expr_has_return(expr: &Expr) -> bool {
+    match &expr.kind {
+        ExprKind::Block(b) => block_has_return(b),
+        ExprKind::If {
+            then_branch,
+            else_branch,
+            ..
+        } => block_has_return(then_branch) || else_branch.as_deref().is_some_and(expr_has_return),
+        ExprKind::Match { arms, .. } => arms.iter().any(|a| expr_has_return(&a.body)),
+        _ => false,
+    }
 }

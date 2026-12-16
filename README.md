@@ -172,6 +172,12 @@ cargo build --release
 ./target/release/juris hunt examples/14_federal_snap_eligibility/snap_2026_eligibility.law.md --rule snap_monthly_allotment --max-domain 10000
 ./target/release/juris attest examples/14_federal_snap_eligibility/snap_2026_eligibility.law.md --rule snap_monthly_allotment --format html --output snap_attestation.html
 
+# Showcase 15: TTB Malt Beverage COLA Pre-Flight Compliance & Specialist Review (27 C.F.R. Parts 7 & 16 — 16 eCFR-pinned rules, Specialist Interpretations, LLM Flag Surface)
+./target/release/juris test examples/15_ttb_cola_label_approval/ttb_cola_malt_beverage.law.md
+./target/release/juris verify examples/15_ttb_cola_label_approval/ttb_cola_malt_beverage.law.md
+./target/release/juris exposure examples/15_ttb_cola_label_approval/ttb_cola_malt_beverage.law.md
+./target/release/juris export examples/15_ttb_cola_label_approval/ttb_cola_malt_beverage.law.md --target lean4 --verify
+
 # Export to Lean 4 with zero-sorry synthesized proofs and kernel-verify via `lean`
 ./target/release/juris export examples/01_us_tax_code/irc_tax_showcase.law.md --target lean4 --verify
 ./target/release/juris export examples/06_symbolic_deontic_and_lean/escrow_and_rounding.law.md --target lean4 --verify

@@ -658,6 +658,8 @@ async function maybeLintUploadedAgainstLiveShards(fname, xmlText, docxBytes) {
 
 function loadPreset(presetId) {
   const preset = PRESETS.find((p) => p.id === presetId) || PRESETS[0];
+  el.presetSelect.value = preset.id;
+  intakeFacts = {};
   activeBaseXml = preset.baseXml || null;
   activeDocxBytes = null;
   lastDocxFindings = null;
@@ -800,7 +802,9 @@ el.filename.addEventListener("input", () => {
 });
 
 async function boot() {
-  loadPreset(PRESETS[0].id);
+  const requestedPreset = new URLSearchParams(window.location.search).get("preset");
+  const initialPreset = PRESETS.some((p) => p.id === requestedPreset) ? requestedPreset : PRESETS[0].id;
+  loadPreset(initialPreset);
   try {
     const mod = await import("./pkg/juris_wasm.js");
     await mod.default();

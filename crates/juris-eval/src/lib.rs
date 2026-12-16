@@ -815,4 +815,73 @@ holding ca9_broad
         .unwrap();
         assert!(r_ca5.result.is_needs_adjudication());
     }
+
+    #[test]
+    fn early_return_inside_if_statement_unwinds_and_preserves_kleene_unknown() {
+        let src = r#"
+adjudicator Specialist;
+enum Outcome { Exempt, Clear, Rejected }
+
+rule early_check(exempt: Bool, flagged: Bool) -> Outcome ! Discretionary<Specialist> {
+    if exempt {
+        return Outcome::Exempt;
+    }
+    discretionary("Review") adjudicator Specialist returns Outcome {
+        safe_harbor "Unflagged" when !flagged => Outcome::Clear;
+        ask("Review flagged?")
+    }
+}
+"#;
+        let checked = check_program(&parse_source(src, "early_ret.law").unwrap()).unwrap();
+
+        // exempt == true must return Outcome::Exempt immediately without hitting discretionary.
+        let r_exempt = eval_rule(
+            &checked,
+            "early_check",
+            vec![
+                EvalVal::known(Value::Bool(true)),
+                EvalVal::known(Value::Bool(true)),
+            ],
+            EvalOptions::default(),
+        )
+        .unwrap();
+        assert_eq!(
+            r_exempt.result,
+            EvalVal::known(Value::Enum {
+                enum_name: "Outcome".to_string(),
+                variant: "Exempt".to_string(),
+                payload: None,
+            })
+        );
+
+        // exempt == false, flagged == true must fall through to discretionary suspension.
+        let r_flagged = eval_rule(
+            &checked,
+            "early_check",
+            vec![
+                EvalVal::known(Value::Bool(false)),
+                EvalVal::known(Value::Bool(true)),
+            ],
+            EvalOptions::default(),
+        )
+        .unwrap();
+        assert!(r_flagged.result.is_needs_adjudication());
+
+        // exempt == Unknown must not silently skip the guard when flagged == false.
+        let r_unknown = eval_rule(
+            &checked,
+            "early_check",
+            vec![
+                EvalVal::unknown_fact("exempt"),
+                EvalVal::known(Value::Bool(false)),
+            ],
+            EvalOptions::default(),
+        )
+        .unwrap();
+        assert!(
+            matches!(r_unknown.result, EvalVal::Unknown { ref missing_facts } if missing_facts.contains("exempt")),
+            "expected Unknown(exempt), got {:?}",
+            r_unknown.result
+        );
+    }
 }

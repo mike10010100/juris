@@ -420,7 +420,7 @@ noncomputable def jurisIndex {α : Type} (xs : List α) (i : Int) : α :=
             sanitize_lean_id(&site.adjudicator),
             disc_index
         );
-        let ret_lean = lean_type_from_str(&site.return_type);
+        let ret_lean = lean_type_from_str(&site.return_type, program);
         let _ = writeln!(
             out,
             "/-- Discretionary boundary [{}] adjudicated by `{}`.\n    Prompt: \"{}\"\n    Safe harbors: {} -/",
@@ -2098,6 +2098,20 @@ fn emit_stmts_lean(
             emit_expr_lean(value, disc_map, disc_cursor, as_prop, int_vars, ctx)
         }
         Stmt::Expr { expr, .. } => {
+            if (!rest.is_empty() || tail.is_some())
+                && let Some(early) = emit_early_return_if_lean(
+                    expr,
+                    rest,
+                    tail,
+                    disc_map,
+                    disc_cursor,
+                    as_prop,
+                    int_vars,
+                    ctx,
+                )
+            {
+                return early;
+            }
             let v = emit_expr_lean(
                 expr,
                 disc_map,
@@ -2115,6 +2129,79 @@ fn emit_stmts_lean(
             }
         }
     }
+}
+
+fn block_returns_early_lean(block: &Block) -> bool {
+    block.stmts.iter().any(|s| match s {
+        Stmt::Return { .. } => true,
+        Stmt::Expr { expr, .. } => expr_returns_early_lean(expr),
+        _ => false,
+    })
+}
+
+fn expr_returns_early_lean(expr: &Expr) -> bool {
+    match &expr.kind {
+        ExprKind::Block(b) => block_returns_early_lean(b),
+        ExprKind::If {
+            then_branch,
+            else_branch,
+            ..
+        } => {
+            block_returns_early_lean(then_branch)
+                || else_branch.as_deref().is_some_and(expr_returns_early_lean)
+        }
+        _ => false,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_early_return_if_lean(
+    expr: &Expr,
+    rest: &[Stmt],
+    tail: Option<&Expr>,
+    disc_map: &[DiscAxiomInfo],
+    disc_cursor: &mut usize,
+    as_prop: bool,
+    int_vars: &BTreeSet<String>,
+    ctx: &LeanEmitCtx,
+) -> Option<String> {
+    let ExprKind::If {
+        cond,
+        then_branch,
+        else_branch,
+    } = &expr.kind
+    else {
+        return None;
+    };
+    if !block_returns_early_lean(then_branch) {
+        return None;
+    }
+    let c = emit_expr_lean(cond, disc_map, disc_cursor, false, int_vars, ctx);
+    let then_v = emit_block_lean(then_branch, disc_map, disc_cursor, as_prop, int_vars, ctx);
+    let else_v = match else_branch {
+        None => emit_stmts_lean(rest, tail, disc_map, disc_cursor, as_prop, int_vars, ctx),
+        Some(eb) => emit_early_return_if_lean(
+            eb,
+            rest,
+            tail,
+            disc_map,
+            disc_cursor,
+            as_prop,
+            int_vars,
+            ctx,
+        )
+        .unwrap_or_else(|| {
+            if expr_returns_early_lean(eb) {
+                emit_expr_lean(eb, disc_map, disc_cursor, as_prop, int_vars, ctx)
+            } else {
+                let v = emit_expr_lean(eb, disc_map, disc_cursor, false, int_vars, ctx);
+                let cont =
+                    emit_stmts_lean(rest, tail, disc_map, disc_cursor, as_prop, int_vars, ctx);
+                format!("let _ := {v}\n{cont}")
+            }
+        }),
+    };
+    Some(format!("if ({c}) then ({then_v}) else\n{else_v}"))
 }
 
 fn is_unscaled_int_expr(expr: &Expr, int_vars: &BTreeSet<String>, ctx: &LeanEmitCtx) -> bool {
@@ -2710,13 +2797,17 @@ fn type_expr_to_lean(te: &TypeExpr) -> String {
     }
 }
 
-fn lean_type_from_str(s: &str) -> &'static str {
+fn lean_type_from_str(s: &str, program: &CheckedProgram) -> String {
     let base = s.split(" in ").next().unwrap_or(s).trim();
     match base {
-        "Bool" => "Bool",
-        "Int" => "Int",
-        "String" => "String",
-        _ => "ExactNum",
+        "Bool" => "Bool".to_string(),
+        "Int" | "Date" | "Duration" => "Int".to_string(),
+        "String" | "Party" => "String".to_string(),
+        "Unit" => "Unit".to_string(),
+        other if program.enums.contains_key(other) || program.structs.contains_key(other) => {
+            sanitize_lean_id(other)
+        }
+        _ => "ExactNum".to_string(),
     }
 }
 
@@ -3121,6 +3212,44 @@ verify "CA2 and CA9 harmonized" { no_circuit_split on "IRC §162(a)" }
             assert!(
                 report.verified,
                 "Lean 4 Phase 8 precedent verification failed: errors={:?}",
+                report.errors
+            );
+            assert_eq!(report.sorry_count, 0);
+        }
+    }
+
+    #[test]
+    fn lean4_verifies_enum_returning_discretionary_axiom() {
+        let src = r#"
+adjudicator Specialist;
+enum Outcome { Approved, Rejected }
+
+rule review(ok: Bool, flagged: Bool) -> Outcome ! Discretionary<Specialist> {
+    require ok else return Outcome::Rejected;
+    discretionary("Specialist Risk Screen")
+        adjudicator Specialist
+        returns Outcome
+        factors ["prior agency rulings"]
+    {
+        safe_harbor "Unflagged" when !flagged => Outcome::Approved;
+        ask("Does the submission pass discretionary review?")
+    }
+}
+"#;
+        let prog = parse_source(src, "enum_disc.law").unwrap();
+        let checked = check_program(&prog).unwrap();
+        let lean = export_lean4(&checked);
+        assert!(
+            lean.contains("axiom discretionary_Specialist_1 : Outcome"),
+            "expected enum-typed discretionary axiom:\n{lean}"
+        );
+        assert!(!lean.contains("sorry"));
+
+        let report = verify_lean4(&lean);
+        if report.lean_available {
+            assert!(
+                report.verified,
+                "Lean 4 enum discretionary verification failed: errors={:?}",
                 report.errors
             );
             assert_eq!(report.sorry_count, 0);
