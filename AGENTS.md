@@ -104,6 +104,7 @@ If adding async runtimes, network servers, or concurrent evaluators (e.g., LSP o
 12. `examples/12_case_law_precedent_and_loophole_hunt/` — 3-module federal case-law precedent package modeling APA `5 U.S.C. § 706` (*Chevron* 1984 → *Loper Bright* 2024 overruling), RFRA statutory abrogation of *Smith* (1990), and IRC `26 U.S.C. § 162(a)` appellate holdings—proving zero zombie precedent & CA2/CA9 semantic harmonization in Z3 and Lean 4.36 (0 `sorry`s), exposing transitive zombie citations (`L012`) & Z3-synthesized circuit splits in `cases/circuit_split_and_zombie.law.md`, exercising bitemporal `juris eval --court`, and running zero-config `juris hunt` (`H001`–`H007`) on `loophole_hunt_crucible.law.md`.
 13. `examples/13_preemption_ambiguity_and_hohfeldian/` — 3D federal/state preemption (`floor`, `ceiling`, `field` + `verify { preemption_sound }`), competing `interpretation` ambiguity blocks quantified via Z3 `MaxSMT` (`juris exposure`), and Hohfeldian `power`/`immunity`/`delegated_by` vacatur blast-radius tracing (`juris cascade`).
 14. `examples/14_federal_snap_eligibility/` — Flagship 2026 Federal SNAP eligibility & monthly allotment crucible (`7 U.S.C. §§ 2014, 2017`, `7 C.F.R. § 273.7(i)`): 10/10 OLRC Title 7 hash-pinned rules (`juris sync`), 6/6 Z3 SMT + 0-`sorry` Lean 4.36 proofs, 4/4 tests, automated `juris hunt` cliff discovery, `juris attest`, Kleene 7-field short-circuiting Adaptive Intake (`juris serve`), and executable Python/TypeScript/Rust SDK packages running 59 Z3 boundary tests.
+15. `examples/15_ttb_cola_label_approval/` — TTB Malt Beverage COLA pre-flight compliance & specialist review (`27 C.F.R. Parts 7 & 16`): 16/16 live Title 27 eCFR hash-pinned declarations (`juris sync`), 8/8 Z3 SMT + 0-`sorry` Lean 4 kernel proofs, 6/6 tests, 2 competing TTB ALFD specialist `interpretation` divergences (`juris exposure`), Kleene 19-field intrastate short-circuiting Adaptive Intake, `discretionary` LLM COLA Registry precedent risk screen, Z3 `/recourse` label-fix synthesis, and 60-test Python/TypeScript/Rust SDKs.
 
 ---
 
@@ -161,7 +162,8 @@ for f in \
   examples/11_hr930_bill_lint_and_uslm/hr930_revised.law.md \
   examples/12_case_law_precedent_and_loophole_hunt \
   examples/13_preemption_ambiguity_and_hohfeldian/preemption_ambiguity_delegation.law.md \
-  examples/14_federal_snap_eligibility/snap_2026_eligibility.law.md; do
+  examples/14_federal_snap_eligibility/snap_2026_eligibility.law.md \
+  examples/15_ttb_cola_label_approval/ttb_cola_malt_beverage.law.md; do
   ./target/release/juris check "$f"
   ./target/release/juris audit "$f"
   ./target/release/juris verify "$f"
@@ -193,6 +195,8 @@ done
 ./target/release/juris test examples/11_hr930_bill_lint_and_uslm/hr930_revised.law.md
 ./target/release/juris test examples/12_case_law_precedent_and_loophole_hunt
 ./target/release/juris test examples/14_federal_snap_eligibility/snap_2026_eligibility.law.md
+./target/release/juris test examples/15_ttb_cola_label_approval/ttb_cola_malt_beverage.law.md
+./target/release/juris exposure examples/15_ttb_cola_label_approval/ttb_cola_malt_beverage.law.md
 
 # 8. Coverage & mutation smoke check (when modifying core logic)
 cargo llvm-cov --all-features --workspace --summary-only

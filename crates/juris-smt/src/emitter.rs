@@ -2000,6 +2000,11 @@ impl<'a> SmtEmitter<'a> {
             }
             Stmt::Return { value, .. } => self.emit_expr(value, env),
             Stmt::Expr { expr, .. } => {
+                if (!rest.is_empty() || tail.is_some())
+                    && let Some(val) = self.try_emit_early_return_if(expr, rest, tail, env)?
+                {
+                    return Ok(val);
+                }
                 let v = self.emit_expr(expr, env)?;
                 if rest.is_empty() && tail.is_none() {
                     Ok(v)
@@ -2008,6 +2013,59 @@ impl<'a> SmtEmitter<'a> {
                 }
             }
         }
+    }
+
+    fn try_emit_early_return_if(
+        &mut self,
+        expr: &Expr,
+        rest: &[Stmt],
+        tail: Option<&Expr>,
+        env: &BTreeMap<String, SmtVal>,
+    ) -> Result<Option<SmtVal>, String> {
+        let ExprKind::If {
+            cond,
+            then_branch,
+            else_branch,
+        } = &expr.kind
+        else {
+            return Ok(None);
+        };
+        if !block_returns_early(then_branch) {
+            return Ok(None);
+        }
+        let c = self.emit_expr(cond, env)?.as_atom()?;
+        let not_c = format!("(not {c})");
+        self.push_probe(
+            ProbeKind::IfThen,
+            "if then-branch".to_string(),
+            expr.span.clone(),
+            std::slice::from_ref(&c),
+        );
+        self.push_probe(
+            ProbeKind::IfElse,
+            "if else-branch".to_string(),
+            expr.span.clone(),
+            std::slice::from_ref(&not_c),
+        );
+        self.path_cond.push(c.clone());
+        let then_v = self.emit_block(then_branch, env)?;
+        self.path_cond.pop();
+        self.path_cond.push(not_c);
+        let else_v = match else_branch {
+            None => self.emit_stmts(rest, tail, env)?,
+            Some(eb) => {
+                if let Some(chained) = self.try_emit_early_return_if(eb, rest, tail, env)? {
+                    chained
+                } else if expr_returns_early(eb) {
+                    self.emit_expr(eb, env)?
+                } else {
+                    let _ = self.emit_expr(eb, env)?;
+                    self.emit_stmts(rest, tail, env)?
+                }
+            }
+        };
+        self.path_cond.pop();
+        ite_smt_val(&c, then_v, else_v).map(Some)
     }
 
     fn emit_match_arms(
@@ -2748,5 +2806,28 @@ fn bound_expr_str(e: &Expr) -> String {
             expr,
         } => format!("-{}", bound_expr_str(expr)),
         _ => "0".to_string(),
+    }
+}
+
+fn block_returns_early(block: &Block) -> bool {
+    block.stmts.iter().any(|s| match s {
+        Stmt::Return { .. } => true,
+        Stmt::Expr { expr, .. } => expr_returns_early(expr),
+        _ => false,
+    })
+}
+
+fn expr_returns_early(expr: &Expr) -> bool {
+    match &expr.kind {
+        ExprKind::Block(b) => block_returns_early(b),
+        ExprKind::If {
+            then_branch,
+            else_branch,
+            ..
+        } => {
+            block_returns_early(then_branch)
+                || else_branch.as_deref().is_some_and(expr_returns_early)
+        }
+        _ => false,
     }
 }

@@ -355,6 +355,13 @@ button:hover {
   grid-area: 1 / 1;
   min-inline-size: 0;
   min-block-size: 0;
+  position: relative;
+  z-index: 1;
+}
+
+.panels-stack > [role="tabpanel"][hidden] {
+  pointer-events: none;
+  z-index: 0;
 }
 
 .panel-body {

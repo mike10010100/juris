@@ -6,7 +6,7 @@ Zero-install, 100% client-side interactive browser playground powered by `crates
 
 ## Features
 
-- **Adaptive Intake** tab (`intake_source`) running strong Kleene 3-valued minimal-fact questioning in the browser (including **Preset 8: 2026 Federal SNAP Eligibility**, skipping 7 of 10 fields on asset over-limit)
+- **Adaptive Intake** tab (`intake_source`) running strong Kleene 3-valued minimal-fact questioning in the browser (including **Preset 8: 2026 Federal SNAP Eligibility**, skipping 7 of 10 fields on asset over-limit, and **Preset 9: TTB Malt Beverage COLA Pre-Flight**, skipping 19 of 21 fields for intrastate `< 0.5%` products; deep-link any preset via `?preset=ttb_cola`)
 - Live syntax/type/authority/precedent checking + structural & semantic lint (`L001`–`L017`) with **Ramseyer Before/After redline diff cards** and on-demand 58-title gzipped U.S. Code shard fetching (`/shards/`)
 - **Plain-English Lawyer Brief** tab (`juris report`) with rule-by-rule decision tables and statutory citations
 - **Production Code Compiler** tab (`juris compile`) targeting zero-dependency exact-decimal **Python**, **TypeScript**, and **Rust** (with one-click copy)

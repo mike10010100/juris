@@ -67,6 +67,16 @@ pure rule bracket_math(f: Filing, rate: Percent, cap: Money<USD>) -> Money<USD> 
     round_half_up(clamped)
 }
 
+pure rule early_return_guard(a: Bool, b: Bool, x: Money<USD>) -> Money<USD> {
+    if a {
+        return $10.00;
+    }
+    if b {
+        return $20.00;
+    }
+    x + $5.00
+}
+
 pure rule verdict_score(v: Verdict, bonus: Money<USD>) -> Money<USD> {
     match v {
         Verdict::Approve => bonus,
@@ -446,6 +456,37 @@ fn three_way_differential_eval_z3_and_lean4_agree_across_all_constructs() {
                 ("f", filing("5000.00", "12000.00", false)),
                 ("rate", pct("10")),
                 ("cap", usd("1000.00")),
+            ],
+            lean_uses_simp: false,
+        },
+        // 2b. Early return inside standalone `if` statements
+        DiffCase {
+            label: "early_return_first_if",
+            rule: "early_return_guard",
+            args: vec![
+                ("a", Value::Bool(true)),
+                ("b", Value::Bool(true)),
+                ("x", usd("100.00")),
+            ],
+            lean_uses_simp: false,
+        },
+        DiffCase {
+            label: "early_return_second_if",
+            rule: "early_return_guard",
+            args: vec![
+                ("a", Value::Bool(false)),
+                ("b", Value::Bool(true)),
+                ("x", usd("100.00")),
+            ],
+            lean_uses_simp: false,
+        },
+        DiffCase {
+            label: "early_return_fallthrough",
+            rule: "early_return_guard",
+            args: vec![
+                ("a", Value::Bool(false)),
+                ("b", Value::Bool(false)),
+                ("x", usd("100.00")),
             ],
             lean_uses_simp: false,
         },
