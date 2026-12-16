@@ -14,6 +14,7 @@
   - `holding` tracks *already-encoded* precedential rules, court hierarchy (`E0701`–`E0705`), citation hygiene (`L012` zombie precedents), and Z3 circuit-split witnesses over shared signatures—it does **not** parse judicial opinions or perform open-ended analogical common-law reasoning.
   - `deontic` verifies *mechanical* obligation, deadline, and remedy state machines (e.g., SLA clocks, lease/escrow payment schedules, non-derogable statutory floors)—not open-ended equitable contract interpretation (good faith, impracticability, material breach).
   - Formal proofs verify the *encoded* model, not its legal fidelity to English prose; `juris report` generates plain-English decision tables so attorneys can audit every branch directly.
+- **How this fits into the U.S. legal system:** See [docs/LEGAL_SYSTEM.md](docs/LEGAL_SYSTEM.md) for the full jurisprudential and constitutional design rationale (Hart's *open texture*, Kaplow's *Rules vs. Standards*, why doctrines like `35 U.S.C. § 101` are explicit non-goals, the judge-in-the-loop codification architecture, and Article I / Article III / APA / Due Process boundaries).
 
 ## Core Capabilities
 
