@@ -1,24 +1,17 @@
 # Showcase 15: TTB Malt Beverage COLA Pre-Flight Compliance & Specialist Review (27 C.F.R. Parts 7 & 16)
 
-This literate `.law.md` specification encodes federal Alcohol and Tobacco Tax and Trade Bureau (TTB)
-Certificate of Label Approval (COLA) compliance rules for malt beverages under **27 C.F.R. Part 7**
-(T.D. TTB-176 Modernization) and the Alcoholic Beverage Labeling Act Health Warning rules under
-**27 C.F.R. Part 16** (`27 U.S.C. §§ 205(e), 215`).
+This literate `.law.md` specification encodes a **post-classification pre-flight screening model** for
+federal Alcohol and Tobacco Tax and Trade Bureau (TTB) Certificate of Label Approval (COLA) rules
+governing malt beverages under **27 C.F.R. Part 7** (T.D. TTB-176 Modernization) and the Alcoholic
+Beverage Labeling Act Health Warning rules under **27 C.F.R. Part 16** (`27 U.S.C. §§ 205(e), 215`).
 
-It demonstrates the three-layer architecture for alcohol label pre-flight tooling:
-1. **Deterministic Regulatory Rules (`pure rule`)**: Exact statutory/regulatory requirements pinned to
-   live Title 27 eCFR XML via `#[cfr("...")]` and `#[provision_hash("...")]` (`juris sync`), including
-   hard-to-remember traps like bold-only `"GOVERNMENT WARNING:"` headers (`§ 16.22(a)(2)`), **maximum**
-   ABV font size caps (`§ 7.53(b)`), the asymmetric `0.5%` ABV tolerance cliff (`§ 7.65(c)`), `< 0.5%`
-   `"beer"`/`"ale"` naming bans (`§ 7.145(c)`), sulfites at `>= 10 ppm` (`§ 7.63(b)(3)`), formula +
-   statement-of-composition triggers (`§§ 7.28, 7.144, 7.147`), and the U.S. `"Pilsner"` proviso (`§ 7.146(a)`).
-2. **Known TTB Specialist Interpretations (`interpretation` + `juris exposure`)**: Models real-world
-   divergences between literal 27 C.F.R. text and stricter TTB ALFD specialist Needs Correction practice
-   (e.g., implied wellness copy & Serving Facts panels under `§ 7.129` / TTB Rulings 2004-1 & 2013-2,
-   and distilled-spirits term prominence under `§ 7.128` / BAM Ch. 4).
-3. **LLM COLA Registry Flag Surface (`discretionary`)**: Separates guaranteed statutory rejections from
-   probabilistic `"hey, you might have an issue"` warnings fed by a vision/text LLM inspecting artwork
-   against approved/rejected labels in the TTB Public COLA Registry.
+> **Upstream Classification & Non-Authoritative Scope Notice:**
+> Input booleans and enums (e.g., `has_mandatory_core_info`, `ingredient_profile`, `geo_claim`,
+> `has_explicit_disease_claim`, `implies_contains_spirits`) represent **pre-classified facts** supplied
+> by a compliance reviewer, lab report, or PDF/vision extractor. `juris` verifies downstream numeric
+> thresholds, tolerances, and structural requirements over those inputs—it cannot inspect artwork
+> legibility/contrast or grant legal safe harbor with TTB. A `PreFlightPassedNoFlags` outcome is an
+> advisory pre-flight pass only, **not** TTB COLA approval.
 
 ---
 
@@ -43,13 +36,14 @@ enum GeoOriginClaim {
 }
 
 enum ColaOutcome {
-    ApprovedClear,
-    ExemptIntrastate,
-    HardRejection,
+    PreFlightPassedNoFlags,
+    NoFederalColaRequired,
+    DeterministicViolation,
 }
 
 struct MaltBeverageLabel {
     interstate_commerce: Bool,
+    destination_state_requires_cola: Bool,
     container_ml: Int in 50..=50_000,
     has_mandatory_core_info: Bool,
     mandatory_font_mm: Decimal in 0.0..=20.0,
@@ -66,9 +60,18 @@ struct MaltBeverageLabel {
     sulfites_ppm: Int in 0..=500,
     declares_sulfites: Bool,
     ingredient_profile: IngredientProfile,
-    has_formula_and_composition: Bool,
+    has_adjunct_modifier: Bool,
+    has_approved_formula: Bool,
+    has_statement_of_composition: Bool,
     geo_claim: GeoOriginClaim,
     has_geo_qualifier_or_origin: Bool,
+    has_explicit_disease_claim: Bool,
+    has_implied_wellness_claim: Bool,
+    has_calorie_or_carb_claim: Bool,
+    has_serving_facts_panel: Bool,
+    implies_contains_spirits: Bool,
+    references_barrel_or_cocktail: Bool,
+    spirits_term_overshadows_class: Bool,
     llm_cola_precedent_flag: Bool,
 }
 ```
@@ -79,7 +82,7 @@ struct MaltBeverageLabel {
 
 Under the Alcoholic Beverage Labeling Act (`27 U.S.C. § 215` and `27 C.F.R. §§ 16.10, 16.21, 16.22`),
 **every** domestic or imported beverage with `actual_abv >= 0.5%` must display the verbatim Surgeon
-General warning—even if sold purely intrastate. A notorious COLA rejection trap in `§ 16.22(a)(2)`:
+General warning—even if no federal Part 7 COLA is required. Under `§ 16.22(a)(2)`,
 `"GOVERNMENT WARNING:"` must be ALL CAPS and **bold**, while the remainder of the warning text
 **may not** appear in bold type.
 
@@ -131,10 +134,6 @@ pure rule health_warning_compliant(label: MaltBeverageLabel) -> Bool {
 
 ### 3.1 Minimum Mandatory Type Size & Maximum ABV Type Size (`27 C.F.R. § 7.53`)
 
-Section `7.53(a)` sets minimum mandatory type heights (`1 mm` for `<= 237 mL` / 8 fl oz; `2 mm` above).
-Section `7.53(b)` sets a **maximum** type height for alcohol content statements (whether mandatory or
-optional): `3 mm` for containers `<= 40 fl oz` (`1,183 mL`) and `4 mm` for larger containers.
-
 ```juris
 #[cite("27 C.F.R. § 7.53(a) — Minimum Type Size for Mandatory Label Information")]
 #[cfr("/us/cfr/t27/s7.53")]
@@ -160,14 +159,6 @@ pure rule abv_max_font_mm(container_ml: Int in 50..=50_000) -> Decimal {
 ```
 
 ### 3.2 Alcohol Content Statements, Asymmetric Tolerances & `< 0.5%` Class Ban (`27 C.F.R. §§ 7.65, 7.145`)
-
-- Under `§ 7.63(a)(3)`, alcohol content is **mandatory** if any alcohol comes from added nonbeverage
-  flavors or ingredients (other than hops extract).
-- Under `§ 7.65(c)`, malt beverages `>= 0.5% ABV` get a `±0.3%` tolerance, **except** a product labeled
-  `>= 0.5% ABV` may never actually contain `< 0.5% ABV` regardless of tolerance.
-- Under `§ 7.65(b)(2)` & `(e)`, malt beverages `< 0.5% ABV` get **zero tolerance**.
-- Under `§ 7.145(c)`, products `< 0.5% ABV` may **not** use `"beer"`, `"ale"`, `"lager"`, `"porter"`,
-  or `"stout"` as their class designation (they must use `"malt beverage"`, `"cereal beverage"`, or `"near beer"`).
 
 ```juris
 #[cite("27 C.F.R. § 7.65(b)-(c) — Alcohol Content Statement & Asymmetric Tolerance Rules")]
@@ -203,7 +194,13 @@ pure rule sub_half_percent_class_compliant(label: MaltBeverageLabel) -> Bool {
 }
 ```
 
-### 3.3 Mandatory Core Info, Sulfites, Formulas & Geographical Names (`27 C.F.R. §§ 7.28, 7.63, 7.144, 7.146, 7.147`)
+### 3.3 Mandatory Core Info, Sulfites, Exempt Adjuncts vs. Specialty Formulas & Geo Names
+
+Under **TTB Ruling 2015-1** and `27 C.F.R. § 7.144`, malt beverages fermented or flavored *only* with
+exempt traditional ingredients (such as whole fruit, honey, or listed spices) do **not** require a
+TTB formula—only a descriptive ingredient modifier (`has_adjunct_modifier`, e.g., `"Cherry Ale"`).
+Only **`NonExemptSpecialty`** products require both an approved formula (`§ 7.28` / `27 C.F.R. § 25.55`)
+and a statement of composition (`§ 7.147`).
 
 ```juris
 #[cite("27 C.F.R. § 7.63(a)-(b) — Mandatory Core Info & Sulfite Disclosure (>= 10 ppm)")]
@@ -215,14 +212,16 @@ pure rule mandatory_disclosures_compliant(label: MaltBeverageLabel) -> Bool {
         && (label.sulfites_ppm < 10 || label.declares_sulfites)
 }
 
-#[cite("27 C.F.R. §§ 7.28, 7.144, 7.147 — Traditional Adjunct Modifiers vs. Specialty Formula & Composition")]
+#[cite("27 C.F.R. §§ 7.28, 7.144, 7.147 — Exempt Adjunct Modifiers vs. Specialty Formula & Composition")]
 #[cfr("/us/cfr/t27/s7.147")]
 #[provision_hash("e6528e8099a8e33f")]
 pure rule formula_and_composition_compliant(label: MaltBeverageLabel) -> Bool {
     match label.ingredient_profile {
         IngredientProfile::Traditional => true,
-        IngredientProfile::ExemptAdjunct => label.has_formula_and_composition,
-        IngredientProfile::NonExemptSpecialty => label.has_formula_and_composition,
+        IngredientProfile::ExemptAdjunct => label.has_adjunct_modifier,
+        IngredientProfile::NonExemptSpecialty => {
+            label.has_approved_formula && label.has_statement_of_composition
+        }
     }
 }
 
@@ -241,66 +240,13 @@ pure rule geographical_claim_compliant(label: MaltBeverageLabel) -> Bool {
 
 ---
 
-## 4. Master Deterministic Gate & Hybrid LLM/Specialist Review (`27 C.F.R. § 7.21`)
+## 4. Health & Spirits Claims + Competing TTB Specialist Interpretations (`juris exposure`)
 
-Notice the `require` ordering for **Kleene 3-valued Adaptive Intake**:
-1. Check Part 16 Health Warning first (applies to every beverage `>= 0.5% ABV`).
-2. If `interstate_commerce == false`, short-circuit immediately under `27 C.F.R. § 7.21(c)`—no federal
-   COLA is required, so Part 7 questions (`abv_font_mm`, `sulfites_ppm`, `geo_claim`, etc.) are never asked.
-3. For interstate shipments, enforce all deterministic Part 7 rules, then pass clean labels through the
-   `discretionary` screen so an LLM-generated COLA Registry precedent risk flag surfaces a `"hey, you might
-   have an issue"` warning without fabricating a hard statutory violation.
-
-```juris
-#[cite("27 C.F.R. § 7.21 & Part 16 — Deterministic Federal Label Compliance Gate")]
-#[cfr("/us/cfr/t27/s7.21")]
-#[provision_hash("6c7ffebd9c6c0003")]
-pure rule cola_deterministic_compliant(label: MaltBeverageLabel) -> Bool {
-    require health_warning_compliant(label) else return false;
-    if !label.interstate_commerce {
-        true
-    } else {
-        mandatory_disclosures_compliant(label)
-            && abv_statement_compliant(label)
-            && sub_half_percent_class_compliant(label)
-            && formula_and_composition_compliant(label)
-            && geographical_claim_compliant(label)
-    }
-}
-
-#[cite("27 C.F.R. §§ 7.21, 7.28, 7.122 — Pre-Flight COLA Review with LLM Precedent Risk Screen")]
-#[cfr("/us/cfr/t27/s7.28")]
-#[provision_hash("0c2c17f1ad91b0ba")]
-rule cola_preflight_review(label: MaltBeverageLabel) -> ColaOutcome ! Discretionary<TtbAlfdSpecialist> {
-    require cola_deterministic_compliant(label) else return ColaOutcome::HardRejection;
-    require label.interstate_commerce else return ColaOutcome::ExemptIntrastate;
-
-    discretionary("TTB ALFD Specialist & LLM COLA Registry Risk Screen (27 C.F.R. § 7.122)")
-        adjudicator TtbAlfdSpecialist
-        returns ColaOutcome
-        factors [
-            "LLM comparison against approved/rejected labels in the TTB Public COLA Registry",
-            "implied health/wellness or misleading consumer impression under 27 C.F.R. § 7.122",
-            "fanciful name or artwork prominence relative to mandatory class designation"
-        ]
-    {
-        safe_harbor "No LLM Precedent Risk Flag"
-            when !label.llm_cola_precedent_flag
-            => ColaOutcome::ApprovedClear;
-
-        ask("LLM COLA Registry scan flagged a potential specialist issue—does this label pass TTB ALFD discretionary review?")
-    }
-}
-```
-
----
-
-## 5. Known TTB Specialist Interpretations (`interpretation` & `juris exposure`)
-
-These two rules model the exact gap CB described: copy that looks compliant on a literal read of
-`27 C.F.R. Part 7`, yet routinely triggers a **TTB Needs Correction** notice from ALFD specialists.
-Run `juris exposure` to extract concrete divergence flip witnesses between literal CFR text and
-strict TTB specialist practice.
+Both `health_claim_compliant` (`27 C.F.R. § 7.129`) and `spirits_reference_compliant` (`27 C.F.R. § 7.128`)
+are wired directly into `cola_deterministic_compliant` below. Their paired `interpretation` blocks model
+stricter TTB ALFD specialist Needs Correction practice (TTB Rulings 2004-1 / 2013-2 and BAM Ch. 4) so
+`juris exposure` quantifies exact fact patterns where literal regulatory text diverges from known
+specialist pushback.
 
 ```juris
 #[cite("27 C.F.R. § 7.129 — Health-Related Statements (Literal Regulatory Baseline)")]
@@ -365,7 +311,75 @@ interpretation ttb_specialist_barrel_review of spirits_reference_compliant
 
 ---
 
-## 6. Formal Verification Properties (Z3 + Zero-`sorry` Lean 4.36)
+## 5. Master Deterministic Gate & Advisory Pre-Flight Screen (`27 C.F.R. §§ 7.4, 7.21`)
+
+Under the penultimate paragraph of `27 U.S.C. § 205(e)` (codified at `27 C.F.R. §§ 7.4, 7.21(b)-(c)`),
+federal Part 7 COLA requirements apply to domestically bottled malt beverages **only** when shipped in
+interstate commerce **and** the destination state imposes identical-in-effect labeling requirements
+(`label.interstate_commerce && label.destination_state_requires_cola`). Part 16 Health Warnings still
+apply to all beverages `>= 0.5% ABV` regardless of state law.
+
+Notice that `!label.llm_cola_precedent_flag` yields **`ColaOutcome::PreFlightPassedNoFlags`**—explicitly
+an advisory pre-flight signal (NOT TTB approval), because an LLM false negative never confers legal
+safe harbor with TTB.
+
+```juris
+#[cite("27 C.F.R. §§ 7.4, 7.21 & Part 16 — Deterministic Federal Label Compliance Gate")]
+#[cfr("/us/cfr/t27/s7.21")]
+#[provision_hash("6c7ffebd9c6c0003")]
+pure rule cola_deterministic_compliant(label: MaltBeverageLabel) -> Bool {
+    require health_warning_compliant(label) else return false;
+    if !label.interstate_commerce || !label.destination_state_requires_cola {
+        true
+    } else {
+        mandatory_disclosures_compliant(label)
+            && abv_statement_compliant(label)
+            && sub_half_percent_class_compliant(label)
+            && formula_and_composition_compliant(label)
+            && geographical_claim_compliant(label)
+            && health_claim_compliant(
+                label.has_explicit_disease_claim,
+                label.has_implied_wellness_claim,
+                label.has_calorie_or_carb_claim,
+                label.has_serving_facts_panel,
+            )
+            && spirits_reference_compliant(
+                label.implies_contains_spirits,
+                label.references_barrel_or_cocktail,
+                label.spirits_term_overshadows_class,
+            )
+    }
+}
+
+#[cite("27 C.F.R. §§ 7.21, 7.28, 7.122 — Advisory Pre-Flight COLA Screen with Specialist Escalation")]
+#[cfr("/us/cfr/t27/s7.28")]
+#[provision_hash("0c2c17f1ad91b0ba")]
+rule cola_preflight_review(label: MaltBeverageLabel) -> ColaOutcome ! Discretionary<TtbAlfdSpecialist> {
+    require cola_deterministic_compliant(label) else return ColaOutcome::DeterministicViolation;
+    require label.interstate_commerce && label.destination_state_requires_cola
+        else return ColaOutcome::NoFederalColaRequired;
+
+    discretionary("TTB ALFD Specialist & LLM COLA Registry Risk Screen (27 C.F.R. § 7.122)")
+        adjudicator TtbAlfdSpecialist
+        returns ColaOutcome
+        factors [
+            "LLM comparison against approved/rejected labels in the TTB Public COLA Registry",
+            "implied health/wellness or misleading consumer impression under 27 C.F.R. § 7.122",
+            "fanciful name or artwork prominence relative to mandatory class designation"
+        ]
+    {
+        safe_harbor "No LLM Precedent Warning Fired (Advisory Pre-Flight Only — Not Legal Approval)"
+            when !label.llm_cola_precedent_flag
+            => ColaOutcome::PreFlightPassedNoFlags;
+
+        ask("LLM COLA Registry scan flagged a potential specialist issue—does this label pass TTB ALFD discretionary review?")
+    }
+}
+```
+
+---
+
+## 6. Formal Verification Properties (Z3 + Zero-`sorry` Lean 4)
 
 ```juris
 verify "Health Warning minimum type size is monotonic across container volumes" {
@@ -390,9 +404,10 @@ verify "Every compliant alcoholic beverage (>= 0.5% ABV) carries a valid Part 16
     }
 }
 
-verify "No interstate malt beverage with >= 10 ppm sulfites passes without declaring sulfites" {
+verify "No COLA-subject malt beverage with >= 10 ppm sulfites passes without declaring sulfites" {
     forall label: MaltBeverageLabel
         where label.interstate_commerce
+            && label.destination_state_requires_cola
             && label.sulfites_ppm >= 10
             && !label.declares_sulfites
     {
@@ -400,9 +415,10 @@ verify "No interstate malt beverage with >= 10 ppm sulfites passes without decla
     }
 }
 
-verify "No interstate malt beverage labeled >= 0.5% ABV passes if actual ABV is below 0.5%" {
+verify "No COLA-subject malt beverage labeled >= 0.5% ABV passes if actual ABV is below 0.5%" {
     forall label: MaltBeverageLabel
         where label.interstate_commerce
+            && label.destination_state_requires_cola
             && label.abv_stated
             && label.stated_abv >= 0.5%
             && label.actual_abv < 0.5%
@@ -411,9 +427,10 @@ verify "No interstate malt beverage labeled >= 0.5% ABV passes if actual ABV is 
     }
 }
 
-verify "No interstate malt beverage below 0.5% ABV passes while using a beer/ale/lager class name" {
+verify "No COLA-subject malt beverage below 0.5% ABV passes while using a beer/ale/lager class name" {
     forall label: MaltBeverageLabel
         where label.interstate_commerce
+            && label.destination_state_requires_cola
             && label.actual_abv < 0.5%
             && label.uses_beer_class_name
     {
@@ -421,19 +438,31 @@ verify "No interstate malt beverage below 0.5% ABV passes while using a beer/ale
     }
 }
 
-verify "No interstate specialty malt beverage passes without approved formula and composition statement" {
+verify "Exempt traditional adjuncts (TTB Ruling 2015-1) do not require pre-COLA formula approval when modified" {
+    forall label: MaltBeverageLabel
+        where label.ingredient_profile == IngredientProfile::ExemptAdjunct
+            && label.has_adjunct_modifier
+            && !label.has_approved_formula
+    {
+        formula_and_composition_compliant(label)
+    }
+}
+
+verify "No COLA-subject specialty malt beverage passes without both approved formula and statement of composition" {
     forall label: MaltBeverageLabel
         where label.interstate_commerce
+            && label.destination_state_requires_cola
             && label.ingredient_profile == IngredientProfile::NonExemptSpecialty
-            && !label.has_formula_and_composition
+            && (!label.has_approved_formula || !label.has_statement_of_composition)
     {
         !cola_deterministic_compliant(label)
     }
 }
 
-verify "No interstate malt beverage with stated ABV exceeds the 27 CFR 7.53(b) maximum font ceiling" {
+verify "No COLA-subject malt beverage with stated ABV exceeds the 27 CFR 7.53(b) maximum font ceiling" {
     forall label: MaltBeverageLabel
         where label.interstate_commerce
+            && label.destination_state_requires_cola
             && label.abv_stated
             && label.abv_font_mm > abv_max_font_mm(label.container_ml)
     {
@@ -447,9 +476,10 @@ verify "No interstate malt beverage with stated ABV exceeds the 27 CFR 7.53(b) m
 ## 7. Concrete TTB COLA Regression Tests
 
 ```juris
-test "Compliant 16 oz (473 mL) U.S. craft Pilsner clears deterministic and pre-flight review" {
+test "Compliant 16 oz (473 mL) U.S. craft Pilsner clears deterministic and advisory pre-flight screen" {
     let label = MaltBeverageLabel {
         interstate_commerce: true,
+        destination_state_requires_cola: true,
         container_ml: 473,
         has_mandatory_core_info: true,
         mandatory_font_mm: 2.5,
@@ -466,18 +496,66 @@ test "Compliant 16 oz (473 mL) U.S. craft Pilsner clears deterministic and pre-f
         sulfites_ppm: 4,
         declares_sulfites: false,
         ingredient_profile: IngredientProfile::Traditional,
-        has_formula_and_composition: false,
+        has_adjunct_modifier: false,
+        has_approved_formula: false,
+        has_statement_of_composition: false,
         geo_claim: GeoOriginClaim::UsPilsnerException,
         has_geo_qualifier_or_origin: false,
+        has_explicit_disease_claim: false,
+        has_implied_wellness_claim: false,
+        has_calorie_or_carb_claim: false,
+        has_serving_facts_panel: false,
+        implies_contains_spirits: false,
+        references_barrel_or_cocktail: false,
+        spirits_term_overshadows_class: false,
         llm_cola_precedent_flag: false,
     };
     assert_eq(cola_deterministic_compliant(label), true);
-    assert_eq(cola_preflight_review(label), ColaOutcome::ApprovedClear);
+    assert_eq(cola_preflight_review(label), ColaOutcome::PreFlightPassedNoFlags);
+}
+
+test "TTB Ruling 2015-1 exempt cherry ale clears without a TTB formula when ingredient modifier is stated" {
+    let label = MaltBeverageLabel {
+        interstate_commerce: true,
+        destination_state_requires_cola: true,
+        container_ml: 355,
+        has_mandatory_core_info: true,
+        mandatory_font_mm: 2.0,
+        actual_abv: 5.4%,
+        abv_stated: true,
+        stated_abv: 5.5%,
+        abv_font_mm: 2.5,
+        has_nonbeverage_flavor_alcohol: false,
+        uses_beer_class_name: true,
+        has_verbatim_health_warning: true,
+        warning_header_bold_only: true,
+        warning_font_mm: 2.0,
+        warning_chars_per_inch: 20,
+        sulfites_ppm: 0,
+        declares_sulfites: false,
+        ingredient_profile: IngredientProfile::ExemptAdjunct,
+        has_adjunct_modifier: true,
+        has_approved_formula: false,
+        has_statement_of_composition: false,
+        geo_claim: GeoOriginClaim::NoGeoClaim,
+        has_geo_qualifier_or_origin: false,
+        has_explicit_disease_claim: false,
+        has_implied_wellness_claim: false,
+        has_calorie_or_carb_claim: false,
+        has_serving_facts_panel: false,
+        implies_contains_spirits: false,
+        references_barrel_or_cocktail: false,
+        spirits_term_overshadows_class: false,
+        llm_cola_precedent_flag: false,
+    };
+    assert_eq(cola_deterministic_compliant(label), true);
+    assert_eq(cola_preflight_review(label), ColaOutcome::PreFlightPassedNoFlags);
 }
 
 test "Bold health warning body fails 27 CFR 16.22(a)(2) even when text and size are valid" {
     let label = MaltBeverageLabel {
         interstate_commerce: true,
+        destination_state_requires_cola: true,
         container_ml: 355,
         has_mandatory_core_info: true,
         mandatory_font_mm: 2.0,
@@ -494,18 +572,28 @@ test "Bold health warning body fails 27 CFR 16.22(a)(2) even when text and size 
         sulfites_ppm: 0,
         declares_sulfites: false,
         ingredient_profile: IngredientProfile::Traditional,
-        has_formula_and_composition: false,
+        has_adjunct_modifier: false,
+        has_approved_formula: false,
+        has_statement_of_composition: false,
         geo_claim: GeoOriginClaim::NoGeoClaim,
         has_geo_qualifier_or_origin: false,
+        has_explicit_disease_claim: false,
+        has_implied_wellness_claim: false,
+        has_calorie_or_carb_claim: false,
+        has_serving_facts_panel: false,
+        implies_contains_spirits: false,
+        references_barrel_or_cocktail: false,
+        spirits_term_overshadows_class: false,
         llm_cola_precedent_flag: false,
     };
     assert_eq(cola_deterministic_compliant(label), false);
-    assert_eq(cola_preflight_review(label), ColaOutcome::HardRejection);
+    assert_eq(cola_preflight_review(label), ColaOutcome::DeterministicViolation);
 }
 
 test "Oversized 4.5 mm ABV font on a 16 oz can fails 27 CFR 7.53(b)(2) 3 mm ceiling" {
     let label = MaltBeverageLabel {
         interstate_commerce: true,
+        destination_state_requires_cola: true,
         container_ml: 473,
         has_mandatory_core_info: true,
         mandatory_font_mm: 2.5,
@@ -522,9 +610,18 @@ test "Oversized 4.5 mm ABV font on a 16 oz can fails 27 CFR 7.53(b)(2) 3 mm ceil
         sulfites_ppm: 0,
         declares_sulfites: false,
         ingredient_profile: IngredientProfile::Traditional,
-        has_formula_and_composition: false,
+        has_adjunct_modifier: false,
+        has_approved_formula: false,
+        has_statement_of_composition: false,
         geo_claim: GeoOriginClaim::GenericStyle,
         has_geo_qualifier_or_origin: false,
+        has_explicit_disease_claim: false,
+        has_implied_wellness_claim: false,
+        has_calorie_or_carb_claim: false,
+        has_serving_facts_panel: false,
+        implies_contains_spirits: false,
+        references_barrel_or_cocktail: false,
+        spirits_term_overshadows_class: false,
         llm_cola_precedent_flag: false,
     };
     assert_eq(cola_deterministic_compliant(label), false);
@@ -533,6 +630,7 @@ test "Oversized 4.5 mm ABV font on a 16 oz can fails 27 CFR 7.53(b)(2) 3 mm ceil
 test "Asymmetric 0.5% ABV cliff rejects 0.6% stated / 0.4% actual despite 0.2% delta" {
     let label = MaltBeverageLabel {
         interstate_commerce: true,
+        destination_state_requires_cola: true,
         container_ml: 355,
         has_mandatory_core_info: true,
         mandatory_font_mm: 2.0,
@@ -549,17 +647,27 @@ test "Asymmetric 0.5% ABV cliff rejects 0.6% stated / 0.4% actual despite 0.2% d
         sulfites_ppm: 0,
         declares_sulfites: false,
         ingredient_profile: IngredientProfile::Traditional,
-        has_formula_and_composition: false,
+        has_adjunct_modifier: false,
+        has_approved_formula: false,
+        has_statement_of_composition: false,
         geo_claim: GeoOriginClaim::NoGeoClaim,
         has_geo_qualifier_or_origin: false,
+        has_explicit_disease_claim: false,
+        has_implied_wellness_claim: false,
+        has_calorie_or_carb_claim: false,
+        has_serving_facts_panel: false,
+        implies_contains_spirits: false,
+        references_barrel_or_cocktail: false,
+        spirits_term_overshadows_class: false,
         llm_cola_precedent_flag: false,
     };
     assert_eq(cola_deterministic_compliant(label), false);
 }
 
-test "Intrastate taproom-only 16 oz beer is exempt from federal COLA when Part 16 warning is valid" {
+test "Intrastate or non-conforming-destination-state shipment requires no federal COLA when Part 16 passes" {
     let label = MaltBeverageLabel {
-        interstate_commerce: false,
+        interstate_commerce: true,
+        destination_state_requires_cola: false,
         container_ml: 473,
         has_mandatory_core_info: false,
         mandatory_font_mm: 0.0,
@@ -576,17 +684,27 @@ test "Intrastate taproom-only 16 oz beer is exempt from federal COLA when Part 1
         sulfites_ppm: 0,
         declares_sulfites: false,
         ingredient_profile: IngredientProfile::NonExemptSpecialty,
-        has_formula_and_composition: false,
+        has_adjunct_modifier: false,
+        has_approved_formula: false,
+        has_statement_of_composition: false,
         geo_claim: GeoOriginClaim::NonGenericRegional,
         has_geo_qualifier_or_origin: false,
+        has_explicit_disease_claim: false,
+        has_implied_wellness_claim: false,
+        has_calorie_or_carb_claim: false,
+        has_serving_facts_panel: false,
+        implies_contains_spirits: false,
+        references_barrel_or_cocktail: false,
+        spirits_term_overshadows_class: false,
         llm_cola_precedent_flag: true,
     };
-    assert_eq(cola_preflight_review(label), ColaOutcome::ExemptIntrastate);
+    assert_eq(cola_preflight_review(label), ColaOutcome::NoFederalColaRequired);
 }
 
 test "Deterministically clean label with LLM COLA Registry precedent risk suspends for specialist review" {
     let label = MaltBeverageLabel {
         interstate_commerce: true,
+        destination_state_requires_cola: true,
         container_ml: 473,
         has_mandatory_core_info: true,
         mandatory_font_mm: 2.5,
@@ -603,9 +721,18 @@ test "Deterministically clean label with LLM COLA Registry precedent risk suspen
         sulfites_ppm: 12,
         declares_sulfites: true,
         ingredient_profile: IngredientProfile::NonExemptSpecialty,
-        has_formula_and_composition: true,
+        has_adjunct_modifier: false,
+        has_approved_formula: true,
+        has_statement_of_composition: true,
         geo_claim: GeoOriginClaim::NonGenericRegional,
         has_geo_qualifier_or_origin: true,
+        has_explicit_disease_claim: false,
+        has_implied_wellness_claim: false,
+        has_calorie_or_carb_claim: false,
+        has_serving_facts_panel: false,
+        implies_contains_spirits: false,
+        references_barrel_or_cocktail: false,
+        spirits_term_overshadows_class: false,
         llm_cola_precedent_flag: true,
     };
     assert_eq(cola_deterministic_compliant(label), true);

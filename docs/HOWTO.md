@@ -191,21 +191,21 @@ Exercise all endpoints with `curl`:
 curl -s http://127.0.0.1:8080/health
 curl -s http://127.0.0.1:8080/schema
 
-# 2. Kleene 3-valued Adaptive Intake (only asks decisive questions; skips 7/10 fields on asset over-limit!)
+# 2. Kleene 3-valued Adaptive Intake (only asks decisive questions; skips 10/13 fields on asset over-limit!)
 curl -s -X POST http://127.0.0.1:8080/intake \
   -H "Content-Type: application/json" \
   -d '{"rule":"snap_determination_with_good_cause","inputs":{"h":{"categorically_eligible":false,"has_elderly_or_disabled":false,"countable_assets":"$5000.00"}}}'
 
-# 3. Full determination with exact-decimal result, controlling 7 U.S.C. citations, and proof trace
+# 3. Full determination with exact-decimal result ($641.00), controlling 7 U.S.C. citations, and proof trace
 curl -s -X POST http://127.0.0.1:8080/decide \
   -H "Content-Type: application/json" \
-  -d '{"rule":"snap_monthly_allotment","inputs":{"h":{"household_size":4,"categorically_eligible":false,"has_elderly_or_disabled":false,"countable_assets":"$1200.00","earned_income":"$2800.00","unearned_income":"$0.00","dependent_care":"$200.00","medical_expenses":"$0.00","shelter_costs":"$1400.00","voluntary_quit_without_good_cause":false}}}'
+  -d '{"rule":"snap_monthly_allotment","inputs":{"h":{"household_size":4,"categorically_eligible":false,"has_elderly_or_disabled":false,"countable_assets":"$1200.00","earned_income":"$2800.00","unearned_income":"$0.00","legally_obligated_child_support":"$100.00","dependent_care":"$200.00","elderly_or_disabled_medical_expenses":"$0.00","is_homeless":false,"shelter_costs":"$1400.00","recent_voluntary_quit":false,"has_work_registration_exemption":false}}}'
 
-# 4. Z3 counterfactual recourse ("what single factual change overturns an adverse ruling?")
+# 4. Z3 counterfactual recourse ("what single factual change flips an adverse ruling under the encoded model?")
 #    (`flip_to` is optional for Bool rules and specifies the target outcome for numeric rules)
 curl -s -X POST http://127.0.0.1:8080/recourse \
   -H "Content-Type: application/json" \
-  -d '{"rule":"snap_monthly_allotment","flip_to":"$292.00","inputs":{"h":{"household_size":1,"categorically_eligible":false,"has_elderly_or_disabled":false,"countable_assets":"$5000.00","earned_income":"$0.00","unearned_income":"$0.00","dependent_care":"$0.00","medical_expenses":"$0.00","shelter_costs":"$400.00","voluntary_quit_without_good_cause":false}}}'
+  -d '{"rule":"snap_monthly_allotment","flip_to":"$298.00","inputs":{"h":{"household_size":1,"categorically_eligible":false,"has_elderly_or_disabled":false,"countable_assets":"$5000.00","earned_income":"$0.00","unearned_income":"$0.00","legally_obligated_child_support":"$0.00","dependent_care":"$0.00","elderly_or_disabled_medical_expenses":"$0.00","is_homeless":false,"shelter_costs":"$400.00","recent_voluntary_quit":false,"has_work_registration_exemption":false}}}'
 ```
 
 ### B. Compile into Ready-to-Ship Exact-Decimal SDK Packages (`juris compile --package`)

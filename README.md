@@ -9,11 +9,13 @@
 
 ### Scope & Honest Boundaries
 
-- **Where `juris` is strongest:** Structural linting of legislative/regulatory XML & `.docx` drafts (zero hand-encoding required); quantitative rules with exact currency/unit arithmetic, thresholds, cliffs, and safe harbors; isolating subjective legal standards behind explicit typed `discretionary` boundaries; producing human-auditable decision tables and exact-decimal production code.
+- **Where `juris` is strongest:** Structural linting of legislative/regulatory XML & `.docx` drafts (zero hand-encoding required); post-classification quantitative rules with exact currency/unit arithmetic, thresholds, cliffs, and safe harbors; surfacing modeled subjective standards behind explicit typed `discretionary` boundaries; producing human-auditable decision tables and exact-decimal production code.
 - **What `juris` does *not* claim to do:**
-  - `holding` tracks *already-encoded* precedential rules, court hierarchy (`E0701`–`E0705`), citation hygiene (`L012` zombie precedents), and Z3 circuit-split witnesses over shared signatures—it does **not** parse judicial opinions or perform open-ended analogical common-law reasoning.
-  - `deontic` verifies *mechanical* obligation, deadline, and remedy state machines (e.g., SLA clocks, lease/escrow payment schedules, non-derogable statutory floors)—not open-ended equitable contract interpretation (good faith, impracticability, material breach).
-  - Formal proofs verify the *encoded* model, not its legal fidelity to English prose; `juris report` generates plain-English decision tables so attorneys can audit every branch directly.
+  - **Upstream classification & factual disputes:** Models evaluate pre-classified inputs supplied by reviewers, lab measurements, or intake forms; `juris` does not adjudicate disputed facts, visual legibility, or open-textured common-law standards (e.g., `35 U.S.C. § 101` patent eligibility).
+  - **Non-positive-law U.S. Code (`1 U.S.C. § 204(a)`) & administrative COLAs:** Roughly half of U.S. Code titles are *prima facie* evidence only (Statutes at Large control on conflict), and `juris sync` detects verbatim XML text edits—not annual agency COLA adjustments outside XML (use bitemporal `effective` expiration windows for FY parameter tables) or prose-to-model fidelity.
+  - `holding` tracks *already-encoded* precedential rules, court hierarchy (`E0701`–`E0705`), citation hygiene (`L012` zombie precedents), and Z3 divergence witnesses over shared signatures—it does **not** parse judicial opinions or perform open-ended analogical common-law reasoning.
+  - `juris cascade --vacate` computes structural reachability over declared `delegated_by` edges (not judicial severability or remand without vacatur), `Proven<T, S>` models static minimum-certification provenance tags (not holistic trial factfinder weighing), and `deontic` verifies *mechanical* obligation/deadline state machines (not equitable contract interpretation).
+  - Formal proofs verify the *encoded model* (with `discretionary` blocks exported as explicit Lean `axiom`s and Z3 collections/`fixpoint`/`deontic` checks finitely bounded—see [SPEC.md § 9](docs/SPEC.md#9-backend-soundness-precision--boundedness-matrix)), not its legal fidelity to English prose; `juris report` and `juris attest` generate plain-English decision tables and concrete boundary worksheets so attorneys can audit every branch directly.
 - **How this fits into the U.S. legal system:** See [docs/LEGAL_SYSTEM.md](docs/LEGAL_SYSTEM.md) for the full jurisprudential and constitutional design rationale (Hart's *open texture*, Kaplow's *Rules vs. Standards*, why doctrines like `35 U.S.C. § 101` are explicit non-goals, the judge-in-the-loop codification architecture, and Article I / Article III / APA / Due Process boundaries).
 
 ## Core Capabilities
@@ -184,7 +186,7 @@ cargo build --release
 ./target/release/juris export examples/06_symbolic_deontic_and_lean/escrow_and_rounding.law.md --target lean4 --verify
 ./target/release/juris export examples/08_us_tax_benefit_cliff_stack --target lean4 --verify
 
-# Compile verified statutes into standalone files OR ready-to-ship SDK packages (with Z3 boundary tests)
+# Compile verified statutory models into standalone files OR ready-to-ship SDK packages (with Z3 boundary tests)
 ./target/release/juris compile examples/08_us_tax_benefit_cliff_stack --target python --package ./sdk/eitc-py
 ./target/release/juris compile examples/08_us_tax_benefit_cliff_stack --target typescript --package ./sdk/eitc-ts
 ./target/release/juris compile examples/08_us_tax_benefit_cliff_stack --target rust --package ./sdk/eitc-rs
@@ -223,6 +225,6 @@ cargo build --release
 - **Real-World Federal XML Audit**: [docs/REAL_CORPORA_AUDIT.md](docs/REAL_CORPORA_AUDIT.md) — benchmarks and verbatim-verified defects across the complete 58-title OLRC U.S. Code (including cross-title sweeps & sharded `< 0.5 s` bill linting), 200 active 119th Congress bills (including H.R. 4465, H.R. 9086, H.R. 7726, H.R. 2406), USLM 2.0 Public Laws, and eCFR Titles 16 & 29.
 - **Editor & Browser Tooling**: [VS Code Extension](editors/vscode/README.md) (`.law` & `.law.md` TextMate + `juris lsp`) and [Live WebAssembly Browser Playground](https://mike10010100.github.io/juris/) ([build docs](playground/README.md), `crates/juris-wasm`).
 - **Changelog**: [CHANGELOG.md](CHANGELOG.md)
-- **Engineering Standards & Verification**: `juris` follows the production Rust stability standards documented in [AGENTS.md](AGENTS.md) (`#![forbid(unsafe_code)]`, zero production `.unwrap()`/`.expect()`/`panic!`, `clippy::pedantic` + `clippy::nursery`, `missing_docs`, `proptest`, `cargo-nextest`, `cargo-deny`, `cargo-audit`, `cargo-llvm-cov`, and parallel `cargo-mutants` across `date.rs`, `decimal.rs`, `bitemporal.rs`, and `precedent.rs`), plus three-way differential verification (`juris-eval` == Z3 == Lean 4.36 kernel), CLI/HTTP/SDK/MCP/LSP contract tests, and CI Lean 4.36 kernel verification across all 14 showcases.
+- **Engineering Standards & Verification**: `juris` follows the production Rust stability standards documented in [AGENTS.md](AGENTS.md) (`#![forbid(unsafe_code)]`, zero production `.unwrap()`/`.expect()`/`panic!`, `clippy::pedantic` + `clippy::nursery`, `missing_docs`, `proptest`, `cargo-nextest`, `cargo-deny`, `cargo-audit`, `cargo-llvm-cov`, and parallel `cargo-mutants` across `date.rs`, `decimal.rs`, `bitemporal.rs`, and `precedent.rs`), plus three-way differential verification (`juris-eval` == Z3 == Lean 4.36 kernel), CLI/HTTP/SDK/MCP/LSP contract tests, and CI Lean 4.36 kernel verification across all 15 showcases.
 - **License**: Dual-licensed under [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE), at your option.
 

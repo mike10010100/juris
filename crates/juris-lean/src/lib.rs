@@ -698,9 +698,10 @@ noncomputable def jurisIndex {α : Type} (xs : List α) (i : Int) : α :=
                 }
             }
 
-            // Compute compact non-abstracted transitive helpers (<= 2 `if` branches) reachable
-            // without descending through `abstracted_helpers`, avoiding combinatorial explosion
-            // on large statutory lookup tables (e.g., 8-tier FPL/allotment schedules).
+            // Compute compact non-abstracted transitive helpers (<= 3 `if` branches, excluding
+            // constant-return statutory lookup tables with >= 3 branches) reachable without
+            // descending through `abstracted_helpers`, avoiding combinatorial case-split explosion
+            // on multi-tier schedules (e.g., 4- to 8-tier FPL/deduction/allotment tables).
             let mut compact_rules: BTreeSet<String> = direct_rule_calls
                 .iter()
                 .filter(|r| !abstracted_helpers.contains(*r))
@@ -723,7 +724,8 @@ noncomputable def jurisIndex {α : Type} (xs : List α) (i : Int) : α :=
                             continue;
                         }
                         if let Some(callee_rule) = rule_map.get(callee.as_str())
-                            && count_block_ifs(&callee_rule.decl.body) <= 2
+                            && !is_constant_lookup_table(&callee_rule.decl.body)
+                            && count_block_ifs(&callee_rule.decl.body) <= 3
                         {
                             compact_rules.insert(callee.clone());
                             worklist.push(callee);
@@ -1537,6 +1539,48 @@ fn collect_type_bound_hyps(
             );
         }
         _ => {}
+    }
+}
+
+fn is_constant_lookup_table(block: &Block) -> bool {
+    block.stmts.is_empty()
+        && block
+            .tail
+            .as_deref()
+            .is_some_and(|e| count_expr_ifs(e) >= 3 && expr_returns_only_literals(e))
+}
+
+fn expr_returns_only_literals(expr: &Expr) -> bool {
+    match &expr.kind {
+        ExprKind::IntLit(_)
+        | ExprKind::DecimalLit(_)
+        | ExprKind::MoneyLit { .. }
+        | ExprKind::PercentLit(_)
+        | ExprKind::DateLit(_)
+        | ExprKind::DurationLit { .. }
+        | ExprKind::PhysicalLit { .. }
+        | ExprKind::BoolLit(_)
+        | ExprKind::StringLit(_)
+        | ExprKind::Path(_) => true,
+        ExprKind::If {
+            then_branch,
+            else_branch,
+            ..
+        } => {
+            then_branch.stmts.is_empty()
+                && then_branch
+                    .tail
+                    .as_deref()
+                    .is_some_and(expr_returns_only_literals)
+                && else_branch
+                    .as_deref()
+                    .is_some_and(expr_returns_only_literals)
+        }
+        ExprKind::Block(b) => {
+            b.stmts.is_empty() && b.tail.as_deref().is_some_and(expr_returns_only_literals)
+        }
+        ExprKind::Match { arms, .. } => arms.iter().all(|a| expr_returns_only_literals(&a.body)),
+        _ => false,
     }
 }
 
@@ -3250,6 +3294,71 @@ rule review(ok: Bool, flagged: Bool) -> Outcome ! Discretionary<Specialist> {
             assert!(
                 report.verified,
                 "Lean 4 enum discretionary verification failed: errors={:?}",
+                report.errors
+            );
+            assert_eq!(report.sorry_count, 0);
+        }
+    }
+
+    #[test]
+    fn lean4_keeps_constant_lookup_table_opaque_for_three_branch_helper() {
+        let src = r#"
+pure rule tier_deduction(size: Int in 1..=6) -> Money<USD> {
+    if size <= 3 { $209.00 }
+    else if size == 4 { $223.00 }
+    else if size == 5 { $261.00 }
+    else { $299.00 }
+}
+
+pure rule shelter_helper(
+    elderly: Bool,
+    homeless: Bool,
+    adj: Money<USD> in $0.00..=$40_000.00,
+    shelter: Money<USD> in $0.00..=$6_000.00,
+) -> Money<USD> {
+    let half = adj * 50%;
+    let itemized = if shelter <= half {
+        $0.00
+    } else {
+        let excess = shelter - half;
+        if elderly || excess <= $744.00 { excess } else { $744.00 }
+    };
+    if homeless && $198.99 > itemized { $198.99 } else { itemized }
+}
+
+pure rule net_inc(
+    size: Int in 1..=6,
+    elderly: Bool,
+    homeless: Bool,
+    gross: Money<USD> in $0.00..=$40_000.00,
+    shelter: Money<USD> in $0.00..=$6_000.00,
+) -> Money<USD> {
+    let d = tier_deduction(size);
+    let adj = if gross > d { gross - d } else { $0.00 };
+    let sh = shelter_helper(elderly, homeless, adj, shelter);
+    if adj > sh { adj - sh } else { $0.00 }
+}
+
+verify "Elderly status never increases net income" {
+    forall size: Int in 1..=6, homeless: Bool, gross: Money<USD> in $0.00..=$40_000.00, shelter: Money<USD> in $0.00..=$6_000.00 {
+        net_inc(size, true, homeless, gross, shelter) <= net_inc(size, false, homeless, gross, shelter)
+    }
+}
+"#;
+        let prog = parse_source(src, "compact_lookup.law").unwrap();
+        let checked = check_program(&prog).unwrap();
+        let lean = export_lean4(&checked);
+        assert!(
+            lean.contains("dsimp only [net_inc, shelter_helper,"),
+            "expected compact_rules to include 3-branch shelter_helper while omitting 4-tier constant lookup table:\n{lean}"
+        );
+        assert!(!lean.contains("sorry"));
+
+        let report = verify_lean4(&lean);
+        if report.lean_available {
+            assert!(
+                report.verified,
+                "Lean 4 compact lookup verification failed: errors={:?}",
                 report.errors
             );
             assert_eq!(report.sorry_count, 0);

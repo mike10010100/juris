@@ -181,14 +181,15 @@ Stmt          := "let" Ident [ ":" TypeExpr ] "=" Expr ";"
   - `List<T>`: literals `[e1, e2]`, `len`, `filter`, `sum`, `any`, `all`, `fold`, membership `x in xs`, and indexing `xs[i]`.
   - `Map<K, V>`: literals `map { k => v }`, `len`, `contains_key`, `get_or`, `insert` (functional update; later keys shadow earlier entries), membership `k in m`, and indexing `m[k]`.
 
-### 3.2 Evidentiary Lattice
-Every runtime value carries a proof standard from the totally ordered lattice:
+### 3.2 Evidentiary Lattice (Static Provenance / Minimum-Certification Tags)
+Every runtime value carries a provenance/certification tag from the totally ordered lattice:
 
 $$\text{Unproven} < \text{Alleged} < \text{ReasonableSuspicion} < \text{ProbableCause} < \text{Preponderance} < \text{ClearAndConvincing} < \text{BeyondReasonableDoubt} < \text{Stipulated}$$
 
-- **Subtyping**: `Proven<T, S₁>` is a subtype of `Proven<T, S₂>` iff $S_1 \ge S_2$ (`E0107` rejects weaker evidence flowing into a stricter burden).
-- **Evidence Propagation**: binary/compound operations combine operands using the lattice meet ($\min(e_1, e_2)$).
-- **Rebuttable Presumptions**: `presumed(default, rebuttable_by Party at Standard when rebuttal)` evaluates to `!default` iff `rebuttal == true` with runtime evidence $\ge \text{Standard}$; otherwise `default` holds.
+- **Subtyping**: `Proven<T, S₁>` is a subtype of `Proven<T, S₂>` iff $S_1 \ge S_2$ (`E0107` rejects weaker-provenance inputs flowing into a stricter parameter).
+- **Provenance Propagation**: binary/compound operations combine operands using the lattice meet ($\min(e_1, e_2)$).
+- **Rebuttable Presumptions**: `presumed(default, rebuttable_by Party at Standard when rebuttal)` evaluates to `!default` iff `rebuttal == true` with runtime tag $\ge \text{Standard}$; otherwise `default` holds.
+- **Scope Caveat**: This lattice models *static minimum-certification data provenance* in deterministic pipelines (e.g., preventing unverified self-assertions from entering a rule that requires lab-certified or adjudicated facts). It is **not** a probabilistic or Bayesian model of holistic factfinder weighing, corroboration, or conjunction across disputed trial evidence.
 
 ---
 
@@ -290,7 +291,7 @@ Judicial decisions are first-class declarations with a three-tier hierarchy:
 - `L013`: Broken defined-term cross-reference (`"the term 'X' has the meaning given in <ref>"` where `<ref>` is in-force but never defines or mentions `'X'`, respecting explicit aliased incorporations)
 - `L014`: Conflicting duplicate definitions of the same term inside the same scope, or circular definition dependency cycle (`A -> B -> A`)
 - `L015`: Locally scoped defined term (`"In this section..."`, `"For purposes of this subsection..."`, or `.docx` draft) never used outside its own definition
-- `L016`: Sibling subdivisions at the same list level mixing `; and` and `; or` connectors without explicit grouping (*Pulsifer* / *Duguid* boolean precedence ambiguity)
+- `L016`: Sibling subdivisions at the same list level mixing `; and` and `; or` connectors without explicit grouping (syntactic boolean-precedence ambiguity; does not detect all-`and` distributive vs. joint ambiguities such as *Pulsifer v. United States*, 601 U.S. 124 (2024))
 - `L017`: Effective date strictly after sunset/termination date (`Error`), or sibling numeric thresholds leaving an unhandled exact-equality boundary hole (`< V` vs `> V`) or double-inclusive conditional tier overlap (`<= V` vs `>= V`)
 
 Supported corpus inputs for `juris lint` / `juris index`: OLRC USLM U.S. Code XML, GovInfo USLM 2.0 Public Laws, Congress.gov Bill DTD XML (local file, `--congress`, or HTTPS-only `--bill-url`), eCFR XML, OASIS LegalDocML Akoma Ntoso (`<akomaNtoso>`), pure-safe Rust Microsoft Word `.docx` archives, and compact pre-built structural index files/sharded directories (`juris index` / `juris lint --index`).
