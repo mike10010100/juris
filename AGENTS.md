@@ -116,7 +116,7 @@ Whenever introducing a new feature or modifying existing logic:
 3. **Three-Way Differential & Schema Stability Tests**: Keep `crates/juris-cli/tests/differential_three_way.rs` (`juris-eval` == Z3 == Lean 4.36 kernel), `crates/juris-cli/tests/integration_e2e.rs` (CLI `--json`, 21-tool MCP schema, live stdio LSP, `juris fmt`, multi-span diagnostics, syntax recovery), `crates/juris-cli/tests/m4_contestable_engine.rs` (`juris serve`, Kleene intake, SDK packages), and `crates/juris-cli/tests/v24_snap_flagship.rs` green with `JURIS_REQUIRE_LEAN=1`.
 4. **Doc-Tests**: Keep every library crate's doc-tests green under `cargo test --doc --all-features`.
 5. **Mutation Testing**: Keep core logic assertions tight enough to kill mutations under `cargo mutants` (`mutants.toml`) across `date.rs`, `decimal.rs`, `bitemporal.rs`, and `precedent.rs`.
-6. **Language Specification**: Keep [docs/SPEC.md](docs/SPEC.md) in sync with any additive grammar, diagnostic, or verification backend changes.
+6. **Language Specification & Architecture Docs**: Keep [docs/SPEC.md](docs/SPEC.md) in sync with any additive grammar, diagnostic, or verification backend changes, and [docs/LEGAL_SYSTEM.md](docs/LEGAL_SYSTEM.md) aligned with `juris`'s jurisprudential and constitutional scope.
 
 ---
 
