@@ -91,8 +91,11 @@ pub struct SmtEmitter<'a> {
     pub bounded_fixpoint_assumptions: Vec<(String, usize)>,
     /// Optional bitemporal `(event_date, as_of)` snapshot used to resolve rule calls.
     pub temporal_snapshot: Option<(DateValue, DateValue)>,
-    /// Shared symbolic discretionary variables keyed by `(citation|adjudicator|return_type)`.
+    /// Shared symbolic discretionary uninterpreted functions/constants keyed by
+    /// `(citation|adjudicator|return_type|arg_sorts)`.
     pub shared_discretionary: BTreeMap<String, String>,
+    /// Stack of flattened `(smt_expr, smt_sort)` parameter tuples for active inlined rules/holdings/interpretations.
+    active_call_args: Vec<Vec<(String, &'static str)>>,
     /// Path-guarded SMT boolean formulas indicating when a `discretionary` block falls through past all safe harbors.
     pub discretionary_triggers: Vec<String>,
     /// When `true`, records top-level branch/guard/safe-harbor [`ReachabilityProbe`]s for `juris hunt`.
@@ -127,6 +130,7 @@ impl<'a> SmtEmitter<'a> {
             bounded_fixpoint_assumptions: Vec::new(),
             temporal_snapshot: None,
             shared_discretionary: BTreeMap::new(),
+            active_call_args: Vec::new(),
             discretionary_triggers: Vec::new(),
             record_probes: false,
             probes: Vec::new(),
@@ -158,6 +162,7 @@ impl<'a> SmtEmitter<'a> {
             bounded_fixpoint_assumptions: Vec::new(),
             temporal_snapshot,
             shared_discretionary,
+            active_call_args: Vec::new(),
             discretionary_triggers: Vec::new(),
             record_probes: false,
             probes: Vec::new(),
@@ -802,8 +807,17 @@ impl<'a> SmtEmitter<'a> {
             ExprKind::Block(b) => self.emit_block(b, env),
             ExprKind::Discretionary(d) => {
                 let ret_ty = resolve_smt_type(self.program, &d.return_type);
-                let disc_key = format!("{}|{}|{}", d.citation, d.adjudicator, ret_ty);
-                let fallback = if let Some(existing) = self.shared_discretionary.get(&disc_key) {
+                let call_args = self.active_call_args.last().cloned().unwrap_or_default();
+                let arg_sorts: Vec<&str> = call_args.iter().map(|(_, s)| *s).collect();
+                let arg_exprs: Vec<&str> = call_args.iter().map(|(e, _)| e.as_str()).collect();
+                let disc_key = format!(
+                    "{}|{}|{}|({})",
+                    d.citation,
+                    d.adjudicator,
+                    ret_ty,
+                    arg_sorts.join(",")
+                );
+                let fun_name = if let Some(existing) = self.shared_discretionary.get(&disc_key) {
                     existing.clone()
                 } else {
                     self.disc_counter += 1;
@@ -812,10 +826,27 @@ impl<'a> SmtEmitter<'a> {
                         sanitize_ident(&d.adjudicator),
                         self.disc_counter
                     );
-                    let sym = self.declare_var(&sym_name, &ret_ty)?.as_atom()?;
-                    self.shared_discretionary.insert(disc_key, sym.clone());
-                    sym
+                    let ret_sort = ty_to_smt_sort(&ret_ty)?;
+                    if arg_sorts.is_empty() {
+                        self.declarations
+                            .push(format!("(declare-const {sym_name} {ret_sort})"));
+                        self.tracked_vars.push((sym_name.clone(), ret_ty.clone()));
+                    } else {
+                        self.declarations.push(format!(
+                            "(declare-fun {sym_name} ({}) {ret_sort})",
+                            arg_sorts.join(" ")
+                        ));
+                    }
+                    self.shared_discretionary.insert(disc_key, sym_name.clone());
+                    sym_name
                 };
+                let fallback = if arg_exprs.is_empty() {
+                    fun_name
+                } else {
+                    format!("({fun_name} {})", arg_exprs.join(" "))
+                };
+                // Enforce return bounds / enum tag domains at every call site (quantifier-free).
+                self.assert_discretionary_call_domain(&fallback, &ret_ty)?;
 
                 let mut sh_conds = Vec::with_capacity(d.safe_harbors.len());
                 let mut sh_pairs = Vec::with_capacity(d.safe_harbors.len());
@@ -1141,9 +1172,11 @@ impl<'a> SmtEmitter<'a> {
         let mut rule_env = BTreeMap::new();
         let mut bindings: Vec<(String, String)> = Vec::new();
         let mut prev_types = Vec::new();
+        let mut flat_args = Vec::new();
         for ((pname, pty), arg) in rule.param_types.iter().zip(args.iter()) {
             let val = annotate_smt_val_ty(self.emit_expr(arg, caller_env)?, pty);
             let bound = self.bind_val_ssa("arg", val, &mut bindings);
+            self.flatten_smt_val_with_sorts(&bound, pty, &mut flat_args)?;
             rule_env.insert(pname.clone(), bound);
             let old = self
                 .var_types
@@ -1152,9 +1185,11 @@ impl<'a> SmtEmitter<'a> {
         }
         let stack_mark = self.let_stack.len();
         self.let_stack.extend(bindings.iter().cloned());
+        self.active_call_args.push(flat_args);
         self.inline_depth += 1;
         let body = self.emit_block(&rule.decl.body, &rule_env);
         self.inline_depth = self.inline_depth.saturating_sub(1);
+        self.active_call_args.pop();
         self.let_stack.truncate(stack_mark);
         for (pname, old) in prev_types {
             if let Some(t) = old {
@@ -1175,8 +1210,10 @@ impl<'a> SmtEmitter<'a> {
         let mut rule_env = BTreeMap::new();
         let mut bindings: Vec<(String, String)> = Vec::new();
         let mut prev_types = Vec::new();
+        let mut flat_args = Vec::new();
         for ((k, v), (_, pty)) in vals.into_iter().zip(rule.param_types.iter()) {
             let bound = self.bind_val_ssa("arg", v, &mut bindings);
+            self.flatten_smt_val_with_sorts(&bound, pty, &mut flat_args)?;
             let old = self.var_types.insert(k.clone(), pty.base_type().clone());
             prev_types.push((k.clone(), old));
             rule_env.insert(k, bound);
@@ -1186,7 +1223,9 @@ impl<'a> SmtEmitter<'a> {
         }
         let stack_mark = self.let_stack.len();
         self.let_stack.extend(bindings.iter().cloned());
+        self.active_call_args.push(flat_args);
         let body = self.emit_block(&rule.decl.body, &rule_env);
+        self.active_call_args.pop();
         self.let_stack.truncate(stack_mark);
         if rule.decl.is_fixpoint {
             self.fixpoint_depth.remove(&rule.name);
@@ -1216,9 +1255,11 @@ impl<'a> SmtEmitter<'a> {
         let mut h_env = BTreeMap::new();
         let mut bindings: Vec<(String, String)> = Vec::new();
         let mut prev_types = Vec::new();
+        let mut flat_args = Vec::new();
         for ((pname, pty), arg) in holding.param_types.iter().zip(args.iter()) {
             let val = self.emit_expr(arg, caller_env)?;
             let bound = self.bind_val_ssa("harg", val, &mut bindings);
+            self.flatten_smt_val_with_sorts(&bound, pty, &mut flat_args)?;
             h_env.insert(pname.clone(), bound);
             let old = self
                 .var_types
@@ -1227,9 +1268,11 @@ impl<'a> SmtEmitter<'a> {
         }
         let stack_mark = self.let_stack.len();
         self.let_stack.extend(bindings.iter().cloned());
+        self.active_call_args.push(flat_args);
         self.inline_depth += 1;
         let body = self.emit_block(body_block, &h_env);
         self.inline_depth = self.inline_depth.saturating_sub(1);
+        self.active_call_args.pop();
         self.let_stack.truncate(stack_mark);
         for (pname, old) in prev_types {
             if let Some(t) = old {
@@ -1255,15 +1298,19 @@ impl<'a> SmtEmitter<'a> {
         let mut h_env = BTreeMap::new();
         let mut bindings: Vec<(String, String)> = Vec::new();
         let mut prev_types = Vec::new();
+        let mut flat_args = Vec::new();
         for ((k, v), (_, pty)) in vals.into_iter().zip(holding.param_types.iter()) {
             let bound = self.bind_val_ssa("harg", v, &mut bindings);
+            self.flatten_smt_val_with_sorts(&bound, pty, &mut flat_args)?;
             let old = self.var_types.insert(k.clone(), pty.base_type().clone());
             prev_types.push((k.clone(), old));
             h_env.insert(k, bound);
         }
         let stack_mark = self.let_stack.len();
         self.let_stack.extend(bindings.iter().cloned());
+        self.active_call_args.push(flat_args);
         let body = self.emit_block(body_block, &h_env);
+        self.active_call_args.pop();
         self.let_stack.truncate(stack_mark);
         for (pname, old) in prev_types {
             if let Some(t) = old {
@@ -1285,9 +1332,11 @@ impl<'a> SmtEmitter<'a> {
         let mut i_env = BTreeMap::new();
         let mut bindings: Vec<(String, String)> = Vec::new();
         let mut prev_types = Vec::new();
+        let mut flat_args = Vec::new();
         for ((pname, pty), arg) in interp.param_types.iter().zip(args.iter()) {
             let val = self.emit_expr(arg, caller_env)?;
             let bound = self.bind_val_ssa("iarg", val, &mut bindings);
+            self.flatten_smt_val_with_sorts(&bound, pty, &mut flat_args)?;
             i_env.insert(pname.clone(), bound);
             let old = self
                 .var_types
@@ -1296,9 +1345,11 @@ impl<'a> SmtEmitter<'a> {
         }
         let stack_mark = self.let_stack.len();
         self.let_stack.extend(bindings.iter().cloned());
+        self.active_call_args.push(flat_args);
         self.inline_depth += 1;
         let body = self.emit_block(&interp.decl.body, &i_env);
         self.inline_depth = self.inline_depth.saturating_sub(1);
+        self.active_call_args.pop();
         self.let_stack.truncate(stack_mark);
         for (pname, old) in prev_types {
             if let Some(t) = old {
@@ -1319,15 +1370,19 @@ impl<'a> SmtEmitter<'a> {
         let mut i_env = BTreeMap::new();
         let mut bindings: Vec<(String, String)> = Vec::new();
         let mut prev_types = Vec::new();
+        let mut flat_args = Vec::new();
         for ((k, v), (_, pty)) in vals.into_iter().zip(interp.param_types.iter()) {
             let bound = self.bind_val_ssa("iarg", v, &mut bindings);
+            self.flatten_smt_val_with_sorts(&bound, pty, &mut flat_args)?;
             let old = self.var_types.insert(k.clone(), pty.base_type().clone());
             prev_types.push((k.clone(), old));
             i_env.insert(k, bound);
         }
         let stack_mark = self.let_stack.len();
         self.let_stack.extend(bindings.iter().cloned());
+        self.active_call_args.push(flat_args);
         let body = self.emit_block(&interp.decl.body, &i_env);
+        self.active_call_args.pop();
         self.let_stack.truncate(stack_mark);
         for (pname, old) in prev_types {
             if let Some(t) = old {
@@ -1337,6 +1392,97 @@ impl<'a> SmtEmitter<'a> {
             }
         }
         Ok(wrap_val_with_lets(body?, &bindings))
+    }
+
+    fn assert_discretionary_call_domain(&mut self, call_expr: &str, ty: &Ty) -> Result<(), String> {
+        match ty {
+            Ty::Bounded {
+                inner,
+                min,
+                max,
+                inclusive,
+            } => {
+                self.assert_discretionary_call_domain(call_expr, inner)?;
+                let lo = bound_str_to_smt(min, inner.base_type())?;
+                let hi = bound_str_to_smt(max, inner.base_type())?;
+                let hi_op = if *inclusive { "<=" } else { "<" };
+                let raw = format!("(and (>= {call_expr} {lo}) ({hi_op} {call_expr} {hi}))");
+                let wrapped = self.wrap_active_lets(raw);
+                self.extra_assertions.push(format!("(assert {wrapped})"));
+                Ok(())
+            }
+            Ty::Proven(inner, _) | Ty::Presumed { inner, .. } => {
+                self.assert_discretionary_call_domain(call_expr, inner)
+            }
+            Ty::Enum(ename) => {
+                if let Some(einfo) = self.program.enums.get(ename)
+                    && !einfo.variants.is_empty()
+                {
+                    let raw = format!(
+                        "(and (>= {call_expr} 0) (< {call_expr} {}))",
+                        einfo.variants.len()
+                    );
+                    let wrapped = self.wrap_active_lets(raw);
+                    self.extra_assertions.push(format!("(assert {wrapped})"));
+                }
+                Ok(())
+            }
+            _ => Ok(()),
+        }
+    }
+
+    fn flatten_smt_val_with_sorts(
+        &self,
+        val: &SmtVal,
+        ty: &Ty,
+        out: &mut Vec<(String, &'static str)>,
+    ) -> Result<(), String> {
+        match val {
+            SmtVal::Atom(s) => {
+                out.push((s.clone(), ty_to_smt_sort(ty)?));
+            }
+            SmtVal::Struct { name, fields } => {
+                if let Some(sinfo) = self.program.structs.get(name) {
+                    for (fname, fty) in &sinfo.fields {
+                        if let Some(fval) = fields.get(fname) {
+                            self.flatten_smt_val_with_sorts(fval, fty, out)?;
+                        }
+                    }
+                }
+            }
+            SmtVal::TaggedEnum {
+                enum_name,
+                tag,
+                payloads,
+            } => {
+                out.push((tag.clone(), "Int"));
+                if let Some(einfo) = self.program.enums.get(enum_name) {
+                    for (vname, pty_opt) in &einfo.variants {
+                        if let (Some(pty), Some(pval)) = (pty_opt, payloads.get(vname)) {
+                            self.flatten_smt_val_with_sorts(pval, pty, out)?;
+                        }
+                    }
+                }
+            }
+            SmtVal::List { elem_ty, slots } => {
+                for (active, elem) in slots {
+                    out.push((active.clone(), "Bool"));
+                    self.flatten_smt_val_with_sorts(elem, elem_ty, out)?;
+                }
+            }
+            SmtVal::Map {
+                key_ty,
+                val_ty,
+                entries,
+            } => {
+                for (active, k, v) in entries {
+                    out.push((active.clone(), "Bool"));
+                    self.flatten_smt_val_with_sorts(k, key_ty, out)?;
+                    self.flatten_smt_val_with_sorts(v, val_ty, out)?;
+                }
+            }
+        }
+        Ok(())
     }
 
     fn bind_val_ssa(

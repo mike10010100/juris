@@ -42,48 +42,57 @@ holding wright_1994
 
 ## 2. 3D Federal Preemption (`floor`, `ceiling`, `field`)
 
-### 2.1 Floor Preemption: Federal Minimum Wage (`29 U.S.C. § 206`)
+### 2.1 Floor Preemption: Federal Minimum Wage (`29 U.S.C. § 206(a)(1)(C)`)
 
-For covered, non-exempt employees, states may set a **higher** minimum wage, never a lower one (assuming upstream FLSA coverage and exemption classification under `29 U.S.C. §§ 203, 213`).
+For covered, non-exempt employees, states may set a **higher** total minimum wage, never a lower one
+(assuming upstream FLSA coverage and exemption classification under `29 U.S.C. §§ 203, 213`). Under
+`29 U.S.C. § 206(a)(1)(C)` and `29 U.S.C. § 203(m)(2)(A)(i)`, the federal total hourly wage floor is
+`$7.25/hr` for both tipped and non-tipped workers (the `$2.13/hr` tipped cash wage is permissible only
+when customer tips make up the `$5.12/hr` balance; employers must make up any shortfall to `$7.25/hr`).
 
 ```juris
 domain Labor;
 authority Statute(Federal) floor;
 
-#[cite("29 U.S.C. § 206(a)(1)(C) — FLSA Minimum Wage Floor (Post-Classification Model)")]
+#[cite("29 U.S.C. §§ 206(a)(1)(C), 203(m)(2)(A)(i) — FLSA Total Hourly Minimum Wage Floor")]
 pure rule minimum_wage(tipped: Bool) -> Money<USD> {
-    if tipped { $2.13 } else { $7.25 }
+    if tipped { $7.25 } else { $7.25 }
 }
 
 authority Statute(State: CA);
 
-#[cite("Cal. Lab. Code § 1182.12 — California Minimum Wage Override")]
+#[cite("Cal. Lab. Code § 1182.12 — California 2026 Minimum Wage Override ($16.90/hr)")]
 pure rule ca_minimum_wage(tipped: Bool) -> Money<USD> overrides minimum_wage {
-    // California eliminates the tip credit and exceeds the federal floor in every case.
-    $16.50
+    // California eliminates the tip credit and exceeds the $7.25 federal floor in every case.
+    $16.90
 }
 ```
 
-### 2.2 Ceiling Preemption: Federal Airport Passenger Facility Charge Cap (`49 U.S.C. § 40117`)
+### 2.2 Ceiling Preemption: Federal Cable Franchise Fee Cap (`47 U.S.C. § 542(b)`)
 
-Under `49 U.S.C. § 40117(b)(4)`, Congress caps local commercial-service airport Passenger Facility
-Charges (PFCs) at **`$4.50` per enplaned flight segment** (maximum 4 segments / `$18.00` per round
-trip). Local airport authorities may charge a **lower** fee, never a higher one.
+Under `47 U.S.C. § 542(b)` (Section 622(b) of the Communications Act), Congress caps local
+franchising authority cable franchise fees at **5% of annual gross revenues** derived from cable
+services. Local franchising authorities may unilaterally negotiate a **lower** fee (e.g., `3%`),
+never a higher one.
 
 ```juris
-domain AviationFees;
+domain TelecommunicationsFees;
 authority Statute(Federal) ceiling;
 
-#[cite("49 U.S.C. § 40117(b)(4) — Federal Passenger Facility Charge Ceiling ($4.50/segment, max 4)")]
-pure rule federal_max_pfc(segments: Int in 1..=4) -> Money<USD> {
-    $4.50 * segments
+#[cite("47 U.S.C. § 542(b) — Federal Cable Franchise Fee Ceiling (5% of Gross Cable Revenues)")]
+pure rule federal_cable_franchise_cap(
+    gross_cable_revenue: Money<USD> in $0.00..=$100_000_000.00,
+) -> Money<USD> {
+    gross_cable_revenue * 5%
 }
 
 authority Local;
 
-#[cite("Local Airport Authority PFC Schedule — $3.00/segment")]
-pure rule regional_airport_pfc(segments: Int in 1..=4) -> Money<USD> overrides federal_max_pfc {
-    $3.00 * segments
+#[cite("Municipal Cable Franchise Ordinance — 3% Franchise Fee")]
+pure rule municipal_cable_franchise_fee(
+    gross_cable_revenue: Money<USD> in $0.00..=$100_000_000.00,
+) -> Money<USD> overrides federal_cable_franchise_cap {
+    gross_cable_revenue * 3%
 }
 ```
 
@@ -186,14 +195,14 @@ deontic CleanAirActDelegation(epa: Party, citizen: Party) {
 
 authority Regulation(Federal: EPA);
 
-#[cite("40 C.F.R. pt. 60, subpt. UUUUa (model § 111(d) guideline)")]
+#[cite("40 C.F.R. pt. 60, subpt. Ba — Active CAA § 111(d) State-Plan Implementing Framework")]
 pure rule epa_carbon_standard(tons: Int in 0..=1_000_000) -> Money<USD>
   delegated_by CleanAirActDelegation::emissions_rulemaking
 {
     if tons > 10_000 { $50.00 * (tons - 10_000) } else { $0.00 }
 }
 
-#[cite("40 C.F.R. pt. 60 — Broad Agency Reading")]
+#[cite("40 C.F.R. pt. 60, subpt. Ba — Broad Agency Reading")]
 interpretation epa_broad_emissions of epa_carbon_standard
   by "EPA (Broad Statutory Reading)"
   delegated_by epa_carbon_standard
@@ -202,11 +211,10 @@ interpretation epa_broad_emissions of epa_carbon_standard
     $50.00 * tons
 }
 
-#[cite("40 C.F.R. pt. 60 — Narrow Post-Loper Bright Textualist Reading")]
+#[cite("42 U.S.C. § 7411(d) — Challenger Post-Loper Bright Textualist Reading (Independent of EPA Delegation)")]
 interpretation epa_narrow_textualist_emissions of epa_carbon_standard
   by "Challenger (Post-Loper Bright Textualist)"
   follows loper_bright_2024
-  delegated_by epa_carbon_standard
 (tons: Int in 0..=1_000_000) -> Money<USD>
 {
     if tons > 10_000 { $50.00 * (tons - 10_000) } else { $0.00 }
@@ -240,8 +248,8 @@ verify "CleanAirActDelegation has no Catch-22 or constitutional immunity conflic
 }
 
 test "3D preemption overrides and competing FDCPA cap readings evaluate exactly" {
-    assert_eq(ca_minimum_wage(true), $16.50);
-    assert_eq(regional_airport_pfc(4), $12.00);
+    assert_eq(ca_minimum_wage(true), $16.90);
+    assert_eq(municipal_cable_franchise_fee($1_000_000.00), $30_000.00);
     assert_eq(fdcpa_per_action(100), $1_000.00);
     assert_eq(fdcpa_per_violation(100), $100_000.00);
     assert_eq(state_sip_111d_plan(10_500), $25_000.00);

@@ -10,7 +10,7 @@ End-to-end demonstration of a **post-classification advisory pre-flight checker*
    juris sync examples/15_ttb_cola_label_approval/ttb_cola_malt_beverage.law.md --corpus title27_p7_p16.xml
    ```
 
-2. **Deterministic Verification (9/9 Z3 Universal Proofs + Zero-`sorry` Lean 4 Kernel + 7/7 Tests)**:
+2. **Deterministic Verification (9/9 Z3 Universal Proofs + Zero-`sorry` Lean 4 Kernel + 8/8 Tests):**
    ```bash
    juris check examples/15_ttb_cola_label_approval/ttb_cola_malt_beverage.law.md
    juris test examples/15_ttb_cola_label_approval/ttb_cola_malt_beverage.law.md
@@ -18,20 +18,20 @@ End-to-end demonstration of a **post-classification advisory pre-flight checker*
    juris export examples/15_ttb_cola_label_approval/ttb_cola_malt_beverage.law.md --target lean4 --verify
    juris hunt examples/15_ttb_cola_label_approval/ttb_cola_malt_beverage.law.md --max-domain 50000
    ```
-   Distinguishes TTB Ruling 2015-1 exempt traditional adjuncts (`has_adjunct_modifier` only, no formula required under `§ 7.144`) from `NonExemptSpecialty` products (both `has_approved_formula` and `has_statement_of_composition` required under `§§ 7.28, 7.147`), enforces `§ 16.22(a)(2)` bold-only Health Warning headers, `§ 7.53(b)` maximum ABV font ceilings, `§ 7.65(c)` asymmetric `0.5%` ABV tolerances, `§ 7.145(c)` `< 0.5%` naming bans, `§ 7.63(b)(3)` sulfites (`>= 10 ppm`), and the `§ 7.146(a)` U.S. `"Pilsner"` proviso.
+   Distinguishes TTB Ruling 2015-1 exempt traditional adjuncts (`has_adjunct_modifier` only, no formula required under `§ 7.144`) from `NonExemptSpecialty` products (both `has_approved_formula` and `has_statement_of_composition` required under `§§ 7.28, 7.147`), separates substantive Part 7 jurisdiction (`§ 7.4(a)` similar state law) from the COLA certificate trigger (`§ 7.21(b)` identical state law), enforces `§ 16.22(a)(2)` bold-only Health Warning headers, `§ 7.53(a)` minimum font for mandatory ABV only alongside `§ 7.53(b)` maximum ABV ceilings for both optional and mandatory ABV, `§ 7.65(b)(2)` `< 0.5%` nearest-tenth rounding & `§ 7.65(c)` asymmetric `0.5%` ABV tolerances, `§ 7.145(c)` `< 0.5%` naming bans, `§ 7.63(b)(3)` sulfites (`>= 10 ppm`), `§ 7.129(a)(1)` express & implied health-claim bans, and the `§ 7.146(a)` U.S. `"Pilsner"` proviso.
 
 3. **Competing TTB Specialist Interpretations (`juris exposure`)**:
    ```bash
    juris exposure examples/15_ttb_cola_label_approval/ttb_cola_malt_beverage.law.md
    ```
-   Both `health_claim_compliant` (`§ 7.129`) and `spirits_reference_compliant` (`§ 7.128`) are wired directly into `cola_deterministic_compliant`, while their paired `interpretation` blocks model stricter TTB ALFD Needs Correction practice (TTB Rulings 2004-1 / 2013-2 and BAM Ch. 4).
+   Both `health_claim_compliant` (`§ 7.129`) and `spirits_reference_compliant` (`§ 7.128`) are wired directly into `cola_deterministic_compliant`, while their paired `interpretation` blocks model TTB Rulings 2004-1 / 2013-2 (Statement of Average Analysis or optional Serving Facts panel on calorie/carb claims) and BAM Ch. 4 barrel/cocktail prominence review.
 
 4. **Contestable API (`juris serve`) & Compiled SDKs**:
    ```bash
    juris serve examples/15_ttb_cola_label_approval/ttb_cola_malt_beverage.law.md --bind 127.0.0.1:8080
    juris compile examples/15_ttb_cola_label_approval/ttb_cola_malt_beverage.law.md --target typescript --package ./sdk/ttb-cola-ts
    ```
-   - `POST /intake`: Kleene 3-valued intake skips all Part 7 fields when `!interstate_commerce || !destination_state_requires_cola`, and skips all Part 16 warning fields when `actual_abv < 0.5%`.
+   - `POST /intake`: Kleene 3-valued intake skips all Part 7 fields when `!interstate_commerce` (or when neither `destination_state_requires_cola` nor `destination_state_has_similar_labeling_law` holds), and skips all Part 16 warning fields when `actual_abv < 0.5%`.
    - `POST /decide` on `cola_preflight_review`: Returns `DeterministicViolation`, `NoFederalColaRequired`, `NeedsAdjudication` (`TtbAlfdSpecialist` when `llm_cola_precedent_flag == true`), or `PreFlightPassedNoFlags` (advisory pre-flight signal only—never TTB legal approval).
 
 ## Upstream Classification & Scope Notice

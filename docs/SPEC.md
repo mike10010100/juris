@@ -132,8 +132,8 @@ ClauseDecl    := ( "obligation" | "permission" | "prohibition" | "power" | "immu
 VerifyDecl    := "verify" StringLit "{" VerifyBody "}" ;
 VerifyBody    := "forall" QuantList [ "where" Expr ] "{" Expr "}"
                | "forbid_retroactive" [ "where" "domain" "==" Ident ]
-               | "no_conflict" [ "on" Ident ]
-               | "deontic_consistent" [ Ident ] [ "steps" IntLit ]
+               | "no_conflicts"
+               | "deontic_consistent" Ident
                | "no_zombie_precedent"
                | "no_circuit_split" [ "on" StringLit ]
                | "preemption_sound" [ "on" Ident ] ;
@@ -157,7 +157,7 @@ TypeExpr      := "Bool" | "Int" | "Decimal" | "Percent" | "Date" | "Duration"
 
 Block         := "{" { Stmt } [ Expr ] "}" ;
 Stmt          := "let" Ident [ ":" TypeExpr ] "=" Expr ";"
-               | "require" Expr "else" Block ";"
+               | "require" Expr "else" "return" Expr ";"
                | "return" Expr ";"
                | Expr ";" ;
 ```
@@ -222,11 +222,11 @@ $$\text{Constitution} > \text{Statute}(\text{Federal}) > \text{Regulation}(\text
 
 ### 5.2 Bitemporal Versioning
 Every rule may carry two orthogonal timestamps:
-- `effective start..[end]` (**valid time** / event date)
+- `effective start..[end]` (**valid time** / event date, closed-inclusive `[start, end]`, e.g., `2025-10-01..2026-09-30` for FY 2026)
 - `enacted date` (**law time** / governing snapshot date)
 - `grandfather_if predicate` (preserves pre-amendment/pre-repeal rule when matched)
 
-Rule lookup for `(rule_name, event_date, as_of)` filters rules with `enacted <= as_of` and `event_date in effective`, resolves explicit `overrides`/`amends`/`repeals` chains, checks `grandfather_if`, and flags same-tier ambiguity as `EvalError::RuleConflict` (or static conflict in `juris audit` / `verify { no_conflict }`). Rules with `effective_start < enacted` are flagged as retroactive and caught by `verify { forbid_retroactive where domain == Criminal }`.
+Rule lookup for `(rule_name, event_date, as_of)` filters rules with `enacted <= as_of` and `event_date in [effective_start, effective_end]`, resolves explicit `overrides`/`amends`/`repeals` chains, checks `grandfather_if`, and flags same-tier ambiguity as `EvalError::RuleConflict` (or static conflict in `juris audit` / `verify { no_conflicts }`). When `--event-date` / `--as-of` (or JSON `"event_date"` / `"as_of"` in `juris serve`) are omitted, `juris` uses the deterministic anchor `2026-01-01` for reproducibility; production callers should always supply explicit dates. Rules with `effective_start < enacted` are flagged as retroactive and caught by `verify { forbid_retroactive where domain == Criminal }`.
 
 ---
 
@@ -234,8 +234,8 @@ Rule lookup for `(rule_name, event_date, as_of)` filters rules with `enacted <= 
 
 Judicial decisions are first-class declarations with a three-tier hierarchy:
 - `SupremeCourt` binds all federal courts (`SupremeCourt`, `Appellate(*)`, `Trial(*)`).
-- `Appellate(Circuit)` binds itself and `Trial` courts within the same circuit; it does **not** bind sibling circuits (`CA2` vs. `CA9`).
-- `Trial(District)` binds only persuasive/same-district scope and cannot overrule appellate or Supreme Court precedent.
+- `Appellate(Circuit)` binds exact forum labels matching `Circuit` or `Appellate(Circuit)` and does **not** bind sibling circuits (`CA2` vs. `CA9`); `court_binds_forum` does not embed a federal circuit-to-district table, so pass `--court CA2` (not `--court SDNY`) to resolve binding Second Circuit holdings.
+- `Trial(District)` binds exact forum labels matching `District` or `Trial(District)` and cannot overrule appellate or Supreme Court precedent.
 
 ### Modeling Boundaries (Intentional Non-Goals)
 - **`holding`** formalizes *already-encoded* precedential rules, vertical/horizontal stare decisis constraints (`E0701`–`E0705`), transitive zombie-citation auditing (`L012`), and Z3 circuit-split witnesses over compatible signatures; it does not extract holdings from natural-language opinions or perform analogical common-law reasoning.
@@ -258,7 +258,7 @@ Judicial decisions are first-class declarations with a three-tier hierarchy:
 `deontic` blocks define event-driven legal obligations (`must`), permissions (`may`), and prohibitions (`must_not`) with deadlines (`within D`) and contrary-to-duty `on_breach` cascades (`remedy`, `permit`, `obligate`, `terminate`).
 
 - **Runtime (`juris simulate`)**: replays JSON event timelines up to a `--horizon` date, enforcing `non_derogable` statutory prohibitions and emitting full breach/remedy traces.
-- **K-Step Symbolic SMT Model Checking (`verify { deontic_consistent [name] [steps K] }`)**: encodes states and event schedules up to $K$ steps into Z3 to detect:
+- **K-Step Symbolic SMT Model Checking (`verify { deontic_consistent name }`)**: encodes states and event schedules up to $K \ge 6$ steps (`max(6, clauses + 2)`) into Z3 to detect:
   1. Reachable Catch-22 deadlocks (`must A` and `must_not A` active simultaneously),
   2. Reachable `non_derogable` statutory floor violations (including via nested `on_breach` cascades),
   3. Impossible parameter/deadline bounds.
@@ -314,13 +314,15 @@ Supported corpus inputs for `juris lint` / `juris index`: OLRC USLM U.S. Code XM
 | Feature / Construct | `juris-eval` (Rust Runtime) | `juris-smt` (Z3 SMT-LIB2) | `juris-lean` (Lean 4.36 Kernel) |
 | :--- | :--- | :--- | :--- |
 | **`Bool`, `Int`, `Date`, `Duration`, `String`** | Exact (`i128` / proleptic Gregorian / UTF-8) | Exact (`Bool` / `Int` / `String`) | Exact (`Bool` / `Int` / `String`) |
-| **`Money`, `Percent`, `Decimal`, `Physical`** | Exact 6-decimal fixed-point ($10^{-6}$ micro-units, truncating `/`) | Exact unbounded mathematical rationals ($\mathbb{Q}$, `Real` sort) | Exact 6-decimal fixed-point (`ExactNum := Int`, Euclidean `/`) |
+| **`Money`, `Percent`, `Decimal`, `Physical`** | Exact 6-decimal fixed-point ($10^{-6}$ micro-units, truncating `/` toward zero; divide-by-zero errors) | Exact unbounded mathematical rationals ($\mathbb{Q}$, `Real` sort) | Exact 6-decimal fixed-point (`ExactNum := Int`, Euclidean `Int.ediv`—floors toward $-\infty$ for negative dividends and returns `0` on `/ 0`; matches Rust/eval identically on all non-negative quantities with non-zero divisors) |
 | **`floor_dollars`, `ceil_dollars`, `round_half_up`** | Exact (half-away-from-zero for signed `round_half_up`) | Exact match (half-away-from-zero for all signed `Real`) | Exact match (half-away-from-zero for all signed `ExactNum`) |
-| **Exact Agreement Guarantee** | Bit-for-bit identical across `juris-eval`, `juris-smt`, `juris-lean`, and compiled **Python** (`decimal.Decimal`) / **TypeScript** (`bigint`) / **Rust** (`JurisDec(i128)`) artifacts (`juris compile`) on all micro-unit-closed expressions (verified by `differential_three_way.rs` and `codegen_and_report.rs`). For sub-$10^{-6}$ fractions (e.g. `$1.00 / 3`), Z3 reasons in exact $\mathbb{Q}$ while `eval`, `lean`, and compiled targets operate at $10^{-6}$ resolution. | Same | Same |
-| **`discretionary` blocks** | Safe harbors first -> bounded `OracleMap` -> `NeedsAdjudication` | Fresh bounded symbolic constant per `(citation, adjudicator, ty)` (worst-case universal quantification over all legal rulings) | Explicit `axiom` + `*_bounds` axiom; calling rules marked `noncomputable def` (visible in `#print axioms`) |
+| **Exact Agreement Guarantee** | Bit-for-bit identical across `juris-eval` and compiled **Python** (`decimal.Decimal` with `ROUND_DOWN` to $10^{-6}$), **TypeScript** (`bigint`), and **Rust** (`JurisDec(i128)`) artifacts (`juris compile`) across all micro-unit arithmetic (verified by `codegen_and_report.rs`), and bit-for-bit identical with Z3 and Lean 4 on all non-negative micro-unit-closed expressions (verified by `differential_three_way.rs`). For sub-$10^{-6}$ fractions (e.g. `$1.00 / 3`), Z3 reasons in exact $\mathbb{Q}$ while `eval`, `lean`, and compiled targets operate at $10^{-6}$ resolution. | Same | Same |
+| **Compiled SDK Bitemporal Scope (`juris compile`)** | N/A (`juris-eval` enforces `effective`/`enacted` dynamically per `(event_date, as_of)`) | Snapshot-pinned per `(event_date, as_of)` | Static point-in-time snapshot (`juris compile` strips `effective`/`enacted` date checks from generated Python/TS/Rust SDKs; callers must recompile or wrap calls with date guards when statutory tables expire) |
+| **`discretionary` blocks** | Safe harbors first -> type- & bound-checked `OracleMap` -> `NeedsAdjudication` | Parameterized uninterpreted function `(declare-fun ...)` over enclosing rule inputs with quantifier-free call-site bounds (identical inputs match across `juris diff`; distinct inputs remain unconstrained) | Parameterized `axiom : T₁ → … → Tₙ → Ret` + quantified `*_bounds` axiom + `grind_pattern`; calling rules marked `noncomputable def` (visible in `#print axioms`) |
 | **`List<T>` & `Map<K, V>`** | Unbounded concrete collections | **Bounded** symbolic capacity (default $k=4$, or exact $k$ extracted from `where len(xs) <= k`, capped at `MAX_SMT_LIST_BOUND`); explicitly reported in verification summary | **Unbounded** inductive `List α` / `List (α × β)` with verified induction lemmas (0 `sorry`s) |
 | **`fixpoint` recursion** | Bounded synchronous Jacobi iteration (`max_iters`, `tolerance`) | **Bounded** call-depth unrolling ($\min(\text{max\_iters}, 4)$); explicitly reported as bounded caveat | Total fuel-bounded structural recursion (`fuel = max_iters`, 0 `sorry`s) |
-| **`deontic_consistent`** | Concrete event replay (`juris simulate`) | **Bounded** $K$-step symbolic state-machine unrolling (`steps K`, default 4) | N/A (statutory/precedent/structural theorems) |
+| **`preemption_sound` & `no_zombie_precedent`** | Enforced statically (`E0302`–`E0306`) and dynamically | Z3 universal floor/ceiling proof over widened parameter bounds; Rust transitive holding/rule/interpretation graph check | Real universal Lean 4 floor/ceiling inequality theorems (`lower ≥ higher` / `lower ≤ higher`) and in-Lean `decide` transitive zombie computation over `allHoldings` & `allPrecedentDependents` |
+| **`deontic_consistent`, `no_conflicts`, `forbid_retroactive`** | Concrete event replay (`juris simulate`) & static conflict/retroactivity checks | **Bounded** $K$-step symbolic state-machine unrolling ($K \ge 6$); returns `Inconclusive` whenever solver is unavailable or returns `Unknown` | Explicitly tagged `-- [JURIS_NON_LEAN_PROPERTY]` and reported in `LeanVerifyReport.non_lean_properties` (verified via Z3/core, not Lean 4) |
 | **Bilinear products ($a \cdot b$)** | Exact fixed-point multiplication | Linear `LRA` + nonlinear `QF_NRA` + sound bilinear monotonicity decomposition | `jurisScaledProd_mono` / `jurisMulScaled_mono` + `grind`/`omega` (0 `sorry`s) |
 | **Solver `Unknown` / Timeout** | N/A (deterministic) | Reported strictly as `VerifyOutcome::Inconclusive` (never promoted to `Proved`) | Lean exit $\ne 0$ or `sorry_count > 0` fails verification |
 

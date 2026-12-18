@@ -1,9 +1,9 @@
 # California Labor Code §§ 510, 515 & 1182.12 — Daily/7th-Day Overtime & Higher Floor
 
-## Cal. Lab. Code § 1182.12 — 2025 Statewide Minimum Wage
+## Cal. Lab. Code § 1182.12 — 2026 Statewide Minimum Wage
 
-Effective January 1, 2025, the California minimum wage for all employers is
-$16.50 per hour (superseding the $7.25 federal floor as a more worker-protective standard).
+Effective January 1, 2026, the California minimum wage for all employers is
+`$16.90` per hour (superseding the `$7.25` federal floor as a more worker-protective standard).
 
 ## Cal. Lab. Code § 510(a) — Daily, Double-Time & 7th Consecutive Day Overtime
 
@@ -14,23 +14,26 @@ in excess of 12 hours in one day, and any work in excess of 8 hours on any
 seventh day of a workweek, shall be compensated at 2.0x the regular rate of pay.
 Daily overtime hours are excluded from weekly overtime (anti-pyramiding rule).
 
-## Cal. Lab. Code § 515(a) — Executive Exemption Salary Floor
+## Cal. Lab. Code § 515(a), (e) — Executive Exemption Salary Floor & Quantitative `> 50%` Test
 
 California requires a monthly salary equivalent to no less than two times the
-state minimum wage for full-time employment ($16.50 × 2 × 40 = $1,320.00/week,
-or $68,640/year in 2025), in addition to strict primary-duty requirements.
+state minimum wage for full-time employment (`$16.90 × 2 × 40 = $1,352.00/week`,
+or `$70,304/year` in 2026), **plus** California's stricter quantitative "primarily engaged" test
+(`Cal. Lab. Code § 515(e)`: spending **more than 50%** of work time on exempt duties, adjudicated by
+`CaliforniaDLSE` / California courts rather than the federal DOL qualitative primary-duty test).
 
 ```juris
 import "flsa" as fed;
 
 authority Statute(State);
 domain Labor;
+adjudicator CaliforniaDLSE;
 
 pure rule ca_effective_rate(hourly_rate: Money<USD>) -> Money<USD>
-  effective 2025-01-01..
+  effective 2026-01-01..2026-12-31
   enacted 2016-04-04
 {
-    max(fed::flsa_effective_rate(hourly_rate), $16.50)
+    max(fed::flsa_effective_rate(hourly_rate), $16.90)
 }
 
 pure rule ca_day_regular_hours(h: Decimal) -> Decimal
@@ -105,19 +108,34 @@ pure rule ca_equivalent_hours(w: fed::Workweek) -> Decimal
 }
 
 pure rule ca_weekly_pay(w: fed::Workweek) -> Money<USD>
-  effective 2025-01-01..
+  effective 2026-01-01..2026-12-31
   enacted 2016-04-04
 {
     ca_effective_rate(w.hourly_rate) * ca_equivalent_hours(w)
 }
 
-rule ca_executive_exempt(role: fed::SalariedRole) -> Bool ! Discretionary<DepartmentOfLabor>
-  effective 2025-01-01..
+rule ca_executive_exempt(role: fed::SalariedRole) -> Bool ! Discretionary<CaliforniaDLSE>
+  effective 2026-01-01..2026-12-31
   enacted 2016-04-04
 {
-    // Cal. Lab. Code § 515(a): 2x state minimum wage ($16.50 * 2 * 40h = $1,320/wk)
-    require role.weekly_salary >= $1_320.00 else return false;
-    fed::flsa_executive_exempt(role)
+    // Cal. Lab. Code § 515(a): 2x 2026 state minimum wage ($16.90 * 2 * 40h = $1,352/wk)
+    require role.paid_on_salary_basis else return false;
+    require role.weekly_salary >= $1_352.00 else return false;
+    require role.supervises_two_or_more else return false;
+
+    // Cal. Lab. Code § 515(e): California's stricter quantitative >50% time test
+    // (distinct from the federal 29 C.F.R. § 541.700 qualitative primary-duty test).
+    discretionary("Cal. Lab. Code § 515(a), (e)")
+        adjudicator CaliforniaDLSE
+        returns Bool
+        factors [
+            "whether more than 50% of work time is actually spent on exempt executive duties",
+            "customary and regular exercise of discretionary and independent judgment",
+            "realistic requirements of the job under Ramirez v. Yosemite Water Co., 20 Cal. 4th 785 (1999)"
+        ]
+    {
+        ask("Does the employee spend more than 50% of work time on exempt executive duties under Cal. Lab. Code § 515(e)?")
+    }
 }
 
 verify "California Lab. Code § 1182.12 effective rate ALWAYS meets or exceeds FLSA § 206 floor" {
@@ -164,8 +182,8 @@ verify "California weekly pay ALWAYS meets or exceeds FLSA weekly pay across all
     }
 }
 
-verify "California § 515 exemption is strictly narrower than FLSA § 213: no one under $1,320/wk is exempt" {
-    forall r: fed::SalariedRole where r.weekly_salary < $1_320.00 {
+verify "California § 515 exemption is strictly narrower than FLSA § 213: no one under $1,352/wk is exempt" {
+    forall r: fed::SalariedRole where r.weekly_salary < $1_352.00 {
         !ca_executive_exempt(r)
     }
 }
@@ -221,7 +239,7 @@ test "Real-world FLSA vs California daily, double-time, 7th-day, and exemption c
 
     // 4. Manager earning $1,000/wk ($52,000/yr):
     //    Under FLSA ($684 threshold): suspends for DOL primary-duty test!
-    //    Under CA §515 ($1,320 threshold): PURELY non-exempt (false) without touching DOL!
+    //    Under CA §515 ($1,352 threshold in 2026): PURELY non-exempt (false) without touching CaliforniaDLSE!
     let mid_mgr = fed::SalariedRole {
         weekly_salary: $1_000.00,
         paid_on_salary_basis: true,

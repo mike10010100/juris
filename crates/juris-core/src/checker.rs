@@ -774,6 +774,40 @@ impl<'a> Checker<'a> {
             }
         }
 
+        let interp_field_snaps: Vec<(String, AuthorityTier, String, Span)> = self
+            .interpretations
+            .iter()
+            .map(|i| {
+                (
+                    i.name.clone(),
+                    i.authority.clone(),
+                    i.domain.clone(),
+                    i.decl.span.clone(),
+                )
+            })
+            .collect();
+        for (i_name, i_auth, i_domain, i_span) in interp_field_snaps {
+            if i_domain == "General" {
+                continue;
+            }
+            if let Some((_, f_auth, f_kind, f_name, f_span)) = occupied_fields
+                .iter()
+                .find(|(dom, f_auth, _, _, _)| dom == &i_domain && i_auth.rank() < f_auth.rank())
+            {
+                self.err_with_related(
+                    "E0304",
+                    format!(
+                        "field preemption violation: interpretation `{i_name}` ({i_auth}) cannot regulate domain `{i_domain}`, which is field-preempted by {f_kind} `{f_name}` ({f_auth})"
+                    ),
+                    i_span,
+                    format!(
+                        "field-preempting {f_kind} `{f_name}` ({f_auth}) occupying domain `{i_domain}` declared here"
+                    ),
+                    f_span.clone(),
+                );
+            }
+        }
+
         // 2. Overrides & amends supremacy + 3D preemption (`E0301`, `E0302`, `E0304`, `E0305`)
         for snap in &rule_snapshot {
             for (kind, target_opt) in [("overrides", &snap.overrides), ("amends", &snap.amends)] {
@@ -2609,44 +2643,122 @@ impl<'a> Checker<'a> {
             }
         }
 
-        // Check every deontic block for lower-authority floor (E0303) & Hohfeldian immunity (E0306) violations
+        // Check every deontic block (including nested `on_breach` cascades) for lower-authority
+        // floor (E0303) & Hohfeldian immunity (E0306) violations
         let deontics_copy = self.deontics.clone();
         for d in &deontics_copy {
-            for c in &d.decl.clauses {
-                if matches!(
-                    c.kind,
-                    NormKind::Permission | NormKind::Obligation | NormKind::Power
-                ) {
-                    for (banned, ban_auth, ban_src, ban_span) in &banned_actions {
-                        if &c.action.name == banned && d.authority.rank() < ban_auth.rank() {
-                            self.err_with_related(
-                                "E0303",
-                                format!(
-                                    "non-derogable statutory floor violation: clause `{}` in `{}` ({}) attempts to permit/require/empower `{banned}`, which is prohibited by non-derogable `{ban_src}` ({ban_auth})",
-                                    c.id, d.name, d.authority
-                                ),
-                                c.span.clone(),
-                                format!(
-                                    "non_derogable prohibition of `{banned}` in `{ban_src}` ({ban_auth}) declared here"
-                                ),
-                                ban_span.clone(),
-                            );
-                        }
+            self.check_deontic_clauses_recursive(
+                &d.decl.clauses,
+                &d.name,
+                &d.authority,
+                &banned_actions,
+                &protected_immunities,
+            );
+        }
+    }
+
+    fn check_deontic_clauses_recursive(
+        &mut self,
+        clauses: &[juris_syntax::ast::DeonticClause],
+        deontic_name: &str,
+        deontic_auth: &AuthorityTier,
+        banned_actions: &[(String, AuthorityTier, String, Span)],
+        protected_immunities: &[(String, AuthorityTier, String, String, Span)],
+    ) {
+        for c in clauses {
+            if matches!(
+                c.kind,
+                NormKind::Permission | NormKind::Obligation | NormKind::Power
+            ) {
+                for (banned, ban_auth, ban_src, ban_span) in banned_actions {
+                    if &c.action.name == banned && deontic_auth.rank() < ban_auth.rank() {
+                        self.err_with_related(
+                            "E0303",
+                            format!(
+                                "non-derogable statutory floor violation: clause `{}` in `{deontic_name}` ({deontic_auth}) attempts to permit/require/empower `{banned}`, which is prohibited by non-derogable `{ban_src}` ({ban_auth})",
+                                c.id
+                            ),
+                            c.span.clone(),
+                            format!(
+                                "non_derogable prohibition of `{banned}` in `{ban_src}` ({ban_auth}) declared here"
+                            ),
+                            ban_span.clone(),
+                        );
                     }
-                    for (shielded, imm_auth, imm_src, imm_id, imm_span) in &protected_immunities {
-                        if &c.action.name == shielded && d.authority.rank() < imm_auth.rank() {
-                            self.err_with_related(
-                                "E0306",
-                                format!(
-                                    "Hohfeldian immunity violation: clause `{}` in `{}` ({}) attempts to exercise `{shielded}`, against which `{imm_src}.{imm_id}` ({imm_auth}) confers immunity",
-                                    c.id, d.name, d.authority
-                                ),
-                                c.span.clone(),
-                                format!(
-                                    "protected immunity `{imm_src}.{imm_id}` (`immune_from {shielded}`, {imm_auth}) declared here"
-                                ),
-                                imm_span.clone(),
-                            );
+                }
+                for (shielded, imm_auth, imm_src, imm_id, imm_span) in protected_immunities {
+                    if &c.action.name == shielded && deontic_auth.rank() < imm_auth.rank() {
+                        self.err_with_related(
+                            "E0306",
+                            format!(
+                                "Hohfeldian immunity violation: clause `{}` in `{deontic_name}` ({deontic_auth}) attempts to exercise `{shielded}`, against which `{imm_src}.{imm_id}` ({imm_auth}) confers immunity",
+                                c.id
+                            ),
+                            c.span.clone(),
+                            format!(
+                                "protected immunity `{imm_src}.{imm_id}` (`immune_from {shielded}`, {imm_auth}) declared here"
+                            ),
+                            imm_span.clone(),
+                        );
+                    }
+                }
+            }
+            if let Some(bh) = &c.on_breach {
+                match bh.as_ref() {
+                    juris_syntax::ast::BreachHandler::Clause(sub) => {
+                        self.check_deontic_clauses_recursive(
+                            std::slice::from_ref(sub.as_ref()),
+                            deontic_name,
+                            deontic_auth,
+                            banned_actions,
+                            protected_immunities,
+                        );
+                    }
+                    juris_syntax::ast::BreachHandler::Block(subs) => {
+                        self.check_deontic_clauses_recursive(
+                            subs,
+                            deontic_name,
+                            deontic_auth,
+                            banned_actions,
+                            protected_immunities,
+                        );
+                    }
+                    juris_syntax::ast::BreachHandler::Remedy(actions) => {
+                        for act in actions {
+                            for (banned, ban_auth, ban_src, ban_span) in banned_actions {
+                                if &act.name == banned && deontic_auth.rank() < ban_auth.rank() {
+                                    self.err_with_related(
+                                        "E0303",
+                                        format!(
+                                            "non-derogable statutory floor violation: breach remedy in clause `{}` of `{deontic_name}` ({deontic_auth}) invokes `{banned}`, which is prohibited by non-derogable `{ban_src}` ({ban_auth})",
+                                            c.id
+                                        ),
+                                        c.span.clone(),
+                                        format!(
+                                            "non_derogable prohibition of `{banned}` in `{ban_src}` ({ban_auth}) declared here"
+                                        ),
+                                        ban_span.clone(),
+                                    );
+                                }
+                            }
+                            for (shielded, imm_auth, imm_src, imm_id, imm_span) in
+                                protected_immunities
+                            {
+                                if &act.name == shielded && deontic_auth.rank() < imm_auth.rank() {
+                                    self.err_with_related(
+                                        "E0306",
+                                        format!(
+                                            "Hohfeldian immunity violation: breach remedy in clause `{}` of `{deontic_name}` ({deontic_auth}) invokes `{shielded}`, against which `{imm_src}.{imm_id}` ({imm_auth}) confers immunity",
+                                            c.id
+                                        ),
+                                        c.span.clone(),
+                                        format!(
+                                            "protected immunity `{imm_src}.{imm_id}` (`immune_from {shielded}`, {imm_auth}) declared here"
+                                        ),
+                                        imm_span.clone(),
+                                    );
+                                }
+                            }
                         }
                     }
                 }

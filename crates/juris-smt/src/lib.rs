@@ -445,6 +445,7 @@ deontic catch22_lease(tenant: Party, landlord: Party) {
         );
 
         // 3. Deep nested `on_breach => on_breach` statutory floor violation!
+        //    Layer 1: Static checker rejects nested `on_breach` floor violations with `E0303`.
         let deep_floor_src = r#"
 authority Statute(State) non_derogable;
 party Landlord, Tenant;
@@ -470,7 +471,19 @@ deontic sneaky_lease(tenant: Party, landlord: Party, rent: Money<USD>) {
         }
 }
 "#;
-        let df_prog = check_program(&parse_source(deep_floor_src, "deep.law").unwrap()).unwrap();
+        let static_errs = check_program(&parse_source(deep_floor_src, "deep.law").unwrap())
+            .expect_err("static checker must reject nested on_breach floor violation");
+        assert!(
+            static_errs.iter().any(|e| e.code == "E0303"),
+            "expected E0303 on nested on_breach lockout, got: {static_errs:?}"
+        );
+
+        //    Layer 2 (defense-in-depth): even if a statutory floor is marked `non_derogable`
+        //    after static checking, the K-step Z3 deontic model checker must still detect
+        //    `ReachableFloorViolation` with a concrete counterexample trace.
+        let relaxed_src = deep_floor_src.replace("non_derogable;", ";");
+        let mut df_prog = check_program(&parse_source(&relaxed_src, "deep.law").unwrap()).unwrap();
+        df_prog.deontics[0].non_derogable = true;
         let df_mc = verify_deontic_smt(&df_prog, "sneaky_lease").unwrap();
         assert!(!df_mc.proved);
         assert!(
@@ -1269,5 +1282,73 @@ holding ca9_clean court Appellate(CA9) decided 2024-09-01 interprets "IRC §162"
         let rev = diff_programs(&after, &before, &DiffOptions::default());
         assert_eq!(rev.precedent_delta.resolved_zombies.len(), 1);
         assert_eq!(rev.precedent_delta.resolved_circuit_splits.len(), 1);
+    }
+
+    #[test]
+    fn z3_rejects_false_relational_discretionary_equality_and_preserves_reflexivity() {
+        let src = r#"
+adjudicator Court;
+
+rule agency_permit(income: Money<USD> in $0.00..=$1_000_000.00) -> Bool ! Discretionary<Court> {
+    discretionary("Permit Discretion")
+        adjudicator Court
+        returns Bool
+        factors ["public interest"]
+    {
+        ask("Grant permit?")
+    }
+}
+
+verify "False relational equality across distinct applicants" {
+    forall a: Money<USD> in $0.00..=$1_000_000.00, b: Money<USD> in $0.00..=$1_000_000.00 {
+        agency_permit(a) == agency_permit(b)
+    }
+}
+
+verify "Reflexive equality on identical input still holds" {
+    forall x: Money<USD> in $0.00..=$1_000_000.00 {
+        agency_permit(x) == agency_permit(x)
+    }
+}
+"#;
+        let prog = check_program(&parse_source(src, "disc_uf.law").unwrap()).unwrap();
+        let rep = verify_program(&prog);
+        assert_eq!(
+            rep.results[0].outcome,
+            VerifyOutcome::CounterexampleFound,
+            "Z3 MUST find counterexample for distinct applicants on discretionary rule: {:?}",
+            rep.results[0]
+        );
+        assert_eq!(
+            rep.results[1].outcome,
+            VerifyOutcome::Proved,
+            "Z3 should preserve congruence on identical arguments: {:?}",
+            rep.results[1]
+        );
+    }
+
+    #[test]
+    fn z3_preemption_sound_checks_wider_lower_parameter_bounds() {
+        let src = r#"
+authority Statute(Federal) ceiling;
+pure rule fed_cap(x: Int in 1..=5) -> Int {
+    10
+}
+
+authority Statute(State:CA);
+pure rule state_cap(x: Int in 1..=10) -> Int overrides fed_cap {
+    if x <= 5 { 8 } else { 20 }
+}
+
+verify "Ceiling respected across full domain" { preemption_sound }
+"#;
+        let prog = check_program(&parse_source(src, "widen_preempt.law").unwrap()).unwrap();
+        let rep = verify_program(&prog);
+        assert_eq!(
+            rep.results[0].outcome,
+            VerifyOutcome::CounterexampleFound,
+            "Z3 preemption_sound MUST widen parameter bounds to catch x > 5 violation: {:?}",
+            rep.results[0]
+        );
     }
 }

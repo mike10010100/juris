@@ -78,13 +78,13 @@ test "Real US Tax & Benefit Cliff Stack — concrete authentic 2025-2026 scenari
     // Earning $1 more drops net after-tax income by more than $5,760!
     assert(household_after_tax_income(above_eitc_cliff) < household_after_tax_income(below_eitc_cliff) - $5_760.00);
 
-    // 2. REAL CLIFF #2: 26 U.S.C. § 36B ACA 400% FPL Subsidy Cliff ($124,800 -> $124,801)
-    //    Family of 4 (2025 FPL = $31,200; 400% FPL = $124,800), $24,000 annual SLCSP premium:
-    //    - At $124,800: required contribution = 9.96% * $124,800 = $12,430.08 -> PTC = $11,569.92!
-    //    - At $124,801: > 400% FPL -> PTC = $0.00!
+    // 2. REAL CLIFF #2: 26 U.S.C. § 36B ACA 400% FPL Subsidy Cliff ($128,600 -> $128,601)
+    //    Family of 4 (official 2025 HHS FPL = $32,150; 400% FPL = $128,600), $24,000 annual SLCSP premium:
+    //    - At $128,600: required contribution = 9.96% * $128,600 = $12,808.56 -> PTC = $11,191.44!
+    //    - At $128,601: > 400% FPL -> PTC = $0.00!
     let at_400_fpl = Household {
         status: irc1::FilingStatus::MarriedFilingJointly,
-        earned_income: $124_800.00,
+        earned_income: $128_600.00,
         investment_income: $0.00,
         num_children: 2,
         household_size: 4,
@@ -92,22 +92,22 @@ test "Real US Tax & Benefit Cliff Stack — concrete authentic 2025-2026 scenari
     };
     let over_400_fpl = Household {
         status: irc1::FilingStatus::MarriedFilingJointly,
-        earned_income: $124_801.00,
+        earned_income: $128_601.00,
         investment_income: $0.00,
         num_children: 2,
         household_size: 4,
         slcsp_annual_premium: $24_000.00,
     };
     assert_eq(
-        irc36b::irc_36b_aca_ptc(irc1::FilingStatus::MarriedFilingJointly, $124_800.00, 4, $24_000.00),
-        $11_569.92
+        irc36b::irc_36b_aca_ptc(irc1::FilingStatus::MarriedFilingJointly, $128_600.00, 4, $24_000.00),
+        $11_191.44
     );
     assert_eq(
-        irc36b::irc_36b_aca_ptc(irc1::FilingStatus::MarriedFilingJointly, $124_801.00, 4, $24_000.00),
+        irc36b::irc_36b_aca_ptc(irc1::FilingStatus::MarriedFilingJointly, $128_601.00, 4, $24_000.00),
         $0.00
     );
-    // Earning $1 more collapses household after-tax-and-healthcare income by over $11,560!
-    assert(household_after_tax_income(over_400_fpl) < household_after_tax_income(at_400_fpl) - $11_560.00);
+    // Earning $1 more collapses household after-tax-and-healthcare income by over $11,180!
+    assert(household_after_tax_income(over_400_fpl) < household_after_tax_income(at_400_fpl) - $11_180.00);
 
     // 3. REAL MARRIAGE PENALTY (§ 1 top 37% bracket compression):
     //    Two Singles each earning $465,000 ($450,000 taxable each, capped at 35% bracket)

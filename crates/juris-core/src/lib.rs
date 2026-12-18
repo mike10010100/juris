@@ -1404,4 +1404,54 @@ pure rule second_broken(y: Bool) -> { y }
             Some("/us/usc/t12/s1467a/e/5")
         );
     }
+
+    #[test]
+    fn enforces_nested_on_breach_floor_and_immunity_and_field_preemption_on_interpretations() {
+        let breach_src = r"
+authority Statute(State) non_derogable;
+deontic HousingFloor(t: Party, l: Party) {
+    prohibition no_lockout: bearer l must_not lockout;
+}
+
+authority Constitution non_derogable;
+deontic Shield(c: Party, g: Party) {
+    immunity no_seizure: bearer c immune_from warrantless_seizure;
+}
+
+authority Contract;
+deontic SneakyLease(t: Party, l: Party) {
+    obligation pay: bearer t must pay_rent within 5.days of RentDue
+        on_breach => {
+            permission evil_lockout: bearer l may lockout;
+            permission evil_seizure: bearer l may warrantless_seizure;
+        };
+}
+";
+        let prog = parse_source(breach_src, "nested_breach.law").unwrap();
+        let errs = check_program(&prog).unwrap_err();
+        assert!(
+            errs.iter().any(|e| e.code == "E0303"),
+            "expected E0303 on nested on_breach lockout, got: {errs:?}"
+        );
+        assert!(
+            errs.iter().any(|e| e.code == "E0306"),
+            "expected E0306 on nested on_breach immunity violation, got: {errs:?}"
+        );
+
+        let field_interp_src = r"
+authority Statute(Federal) field;
+domain RadiologicalSafety;
+pure rule fed_license(x: Int) -> Bool { x > 0 }
+
+authority Statute(State:CA);
+domain RadiologicalSafety;
+interpretation state_reading of fed_license (x: Int) -> Bool { x > 10 }
+";
+        let fprog = parse_source(field_interp_src, "field_interp.law").unwrap();
+        let ferrs = check_program(&fprog).unwrap_err();
+        assert!(
+            ferrs.iter().any(|e| e.code == "E0304"),
+            "expected E0304 on lower-authority interpretation in occupied field, got: {ferrs:?}"
+        );
+    }
 }

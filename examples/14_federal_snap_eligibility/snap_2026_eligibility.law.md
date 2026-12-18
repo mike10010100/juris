@@ -3,21 +3,24 @@
 This literate `.law.md` specification encodes a **post-classification benefit worksheet model** for
 48-contiguous-States Federal Supplemental Nutrition Assistance Program (SNAP) eligibility and monthly
 allotments under the Food and Nutrition Act of 2008 (`7 U.S.C. §§ 2014, 2017`) and USDA FNS
-regulations (`7 C.F.R. §§ 273.7–273.10`), using official **FY 2026 USDA FNS COLA parameters**
-(48 States & D.C., `effective 2025-10-01..2026-10-01`).
+regulations (`7 C.F.R. §§ 273.2, 273.7–273.10`), using official **FY 2026 USDA FNS COLA parameters**
+(48 States & D.C., closed-inclusive `effective 2025-10-01..2026-09-30`).
 
-> **Upstream Classification & Administrative COLA Notice:**
+> **Upstream Classification, State Options & Administrative COLA Notice:**
 > 1. Input fields (`household_size`, `categorically_eligible`, `countable_assets`, `earned_income`,
 >    `elderly_or_disabled_medical_expenses`, `legally_obligated_child_support`, etc.) represent
 >    **pre-classified values** after applying household-composition rules (`7 C.F.R. § 273.1`),
->    statutory income exclusions (`7 U.S.C. § 2014(d)`), and state SUA schedules.
+>    statutory income exclusions (`7 U.S.C. § 2014(d)`—including states electing the `§ 2014(d)(6)`
+>    child-support income exclusion instead of the `§ 2014(e)(4)` deduction modeled here), and state SUA schedules.
 > 2. Statutory rules are pinned to live OLRC Title 7 USLM URIs (`#[usc("...")]`) for statutory text
 >    drift detection via `juris sync`. **Important:** Annual FY dollar parameters (`$209`–`$299`
 >    standard deductions, `$744` shelter cap, `$198.99` homeless shelter deduction, `$298`–`$1,789`
 >    maximum allotments, `$24` minimum allotment) are updated administratively by USDA FNS COLA memos
 >    every October 1 without amending Title 7 XML; accordingly, those FY 2026 table rules carry
->    explicit bitemporal `effective 2025-10-01..2026-10-01` expiration bounds so expired parameters
->    cannot silently apply past FY 2026.
+>    explicit closed-inclusive bitemporal `effective 2025-10-01..2026-09-30` expiration bounds so
+>    `juris eval` / `juris serve` reject FY 2026 tables starting `2026-10-01` (when an explicit
+>    `event_date` is supplied; note that compiled SDKs from `juris compile` are static point-in-time
+>    snapshots and do not enforce temporal bounds at runtime).
 
 ---
 
@@ -47,7 +50,7 @@ struct SnapHousehold {
 
 ---
 
-## 2. FY 2026 Federal Poverty Line, Deductions & Maximum Allotments (`2025-10-01..2026-10-01`)
+## 2. FY 2026 Federal Poverty Line, Deductions & Maximum Allotments (`2025-10-01..2026-09-30`)
 
 ### 2.1 Monthly Federal Poverty Level (100% FPL), 130% Gross Cap & 200% BBCE Ceiling
 
@@ -56,7 +59,7 @@ struct SnapHousehold {
 #[usc("/us/usc/t7/s2014/c/1")]
 #[provision_hash("e0904ec76b6f55d1")]
 pure rule snap_net_income_limit(size: Int in 1..=8) -> Money<USD>
-    effective 2025-10-01..2026-10-01
+    effective 2025-10-01..2026-09-30
 {
     if size <= 1 {
         $1_305.00
@@ -81,7 +84,7 @@ pure rule snap_net_income_limit(size: Int in 1..=8) -> Money<USD>
 #[usc("/us/usc/t7/s2014/c/2")]
 #[provision_hash("8a0820b05a5bdb54")]
 pure rule snap_gross_income_limit(size: Int in 1..=8) -> Money<USD>
-    effective 2025-10-01..2026-10-01
+    effective 2025-10-01..2026-09-30
 {
     if size <= 1 {
         $1_696.00
@@ -102,9 +105,11 @@ pure rule snap_gross_income_limit(size: Int in 1..=8) -> Money<USD>
     }
 }
 
-#[cite("7 C.F.R. § 273.2(j)(2) — 200% FPL Federal Statutory Ceiling for State BBCE Categorical Eligibility")]
+// Note: States rounding directly from annual HHS Poverty Guidelines ($15,650 / $21,150 / $32,150
+// for sizes 1/2/4) may compute 200% monthly FPL $1 lower than `2 * snap_net_income_limit(size)`.
+#[cite("7 C.F.R. § 273.2(j)(2)(ii)(B) — 200% FPL Federal Regulatory Ceiling for State BBCE Categorical Eligibility")]
 pure rule snap_bbce_max_gross_limit(size: Int in 1..=8) -> Money<USD>
-    effective 2025-10-01..2026-10-01
+    effective 2025-10-01..2026-09-30
 {
     snap_net_income_limit(size) * 2
 }
@@ -117,7 +122,7 @@ pure rule snap_bbce_max_gross_limit(size: Int in 1..=8) -> Money<USD>
 #[usc("/us/usc/t7/s2014/g/1")]
 #[provision_hash("e5abe081f06b5b75")]
 pure rule snap_asset_limit(has_elderly_or_disabled: Bool) -> Money<USD>
-    effective 2025-10-01..2026-10-01
+    effective 2025-10-01..2026-09-30
 {
     if has_elderly_or_disabled {
         $4_500.00
@@ -134,7 +139,7 @@ pure rule snap_asset_limit(has_elderly_or_disabled: Bool) -> Money<USD>
 #[usc("/us/usc/t7/s2014/e/1")]
 #[provision_hash("6a79a6c6eff1adcd")]
 pure rule snap_standard_deduction(size: Int in 1..=8) -> Money<USD>
-    effective 2025-10-01..2026-10-01
+    effective 2025-10-01..2026-09-30
 {
     if size <= 3 {
         $209.00
@@ -177,7 +182,7 @@ pure rule snap_excess_shelter_deduction(
     adjusted_income: Money<USD> in $0.00..=$40_000.00,
     shelter_costs: Money<USD> in $0.00..=$6_000.00,
 ) -> Money<USD>
-    effective 2025-10-01..2026-10-01
+    effective 2025-10-01..2026-09-30
 {
     let half_adj = adjusted_income * 50%;
     let itemized = if shelter_costs <= half_adj {
@@ -190,7 +195,10 @@ pure rule snap_excess_shelter_deduction(
             $744.00
         }
     };
-    if is_homeless && $198.99 > itemized {
+    // Under 7 U.S.C. § 2014(e)(6)(D)(i)(II) & 7 C.F.R. § 273.9(d)(6)(i), the $198.99 homeless
+    // shelter deduction applies only to homeless households incurring shelter costs (not receiving
+    // free shelter throughout the month).
+    if is_homeless && shelter_costs > $0.00 && $198.99 > itemized {
         $198.99
     } else {
         itemized
@@ -205,7 +213,7 @@ pure rule snap_excess_shelter_deduction(
 #[usc("/us/usc/t7/s2017/a")]
 #[provision_hash("bcd8ff86bafbf74f")]
 pure rule snap_max_allotment(size: Int in 1..=8) -> Money<USD>
-    effective 2025-10-01..2026-10-01
+    effective 2025-10-01..2026-09-30
 {
     if size <= 1 {
         $298.00
@@ -240,7 +248,7 @@ child support, dependent care, medical costs, homelessness, shelter, or work qui
 #[usc("/us/usc/t7/s2014/e")]
 #[provision_hash("1750b466964693a2")]
 pure rule snap_net_income(h: SnapHousehold) -> Money<USD>
-    effective 2025-10-01..2026-10-01
+    effective 2025-10-01..2026-09-30
 {
     let gross_income = h.earned_income + h.unearned_income;
     let std_ded = snap_standard_deduction(h.household_size);
@@ -273,26 +281,39 @@ pure rule snap_net_income(h: SnapHousehold) -> Money<USD>
 #[usc("/us/usc/t7/s2014/a")]
 #[provision_hash("d33db188efb3d555")]
 pure rule snap_monthly_allotment(h: SnapHousehold) -> Money<USD>
-    effective 2025-10-01..2026-10-01
+    effective 2025-10-01..2026-09-30
 {
-    // 1. Asset test (waived for categorically eligible TANF/SSI/BBCE households under § 2014(a))
+    // 1. Fast asset short-circuit for non-categorically-eligible households (§ 2014(g)(1)):
+    //    Evaluated first so Kleene intake skips income/deduction questions when over assets.
     require h.categorically_eligible || h.countable_assets <= snap_asset_limit(h.has_elderly_or_disabled)
         else return $0.00;
 
-    // 2. Gross monthly income test:
-    //    - Standard households: 130% FPL (waived if elderly/disabled)
-    //    - Categorically eligible (BBCE): bounded by 200% FPL federal BBCE ceiling (7 C.F.R. § 273.2(j)(2))
+    // 2. Effective BBCE categorical eligibility (7 C.F.R. § 273.2(j)(2)(ii)(B)):
+    //    BBCE categorical eligibility NEVER applies above 200% FPL—including for elderly/disabled
+    //    households. Elderly/disabled households above 200% FPL may qualify only under regular
+    //    SNAP rules (passing BOTH the $4,500 asset limit and the 100% FPL net-income test).
     let gross_income = h.earned_income + h.unearned_income;
-    require (h.categorically_eligible && gross_income <= snap_bbce_max_gross_limit(h.household_size))
-        || h.has_elderly_or_disabled
-        || (!h.categorically_eligible && gross_income <= snap_gross_income_limit(h.household_size))
+    let bbce_effective = h.categorically_eligible
+        && gross_income <= snap_bbce_max_gross_limit(h.household_size);
+
+    // 3. Re-check asset test whenever categorical eligibility does not satisfy the 200% FPL BBCE cap
+    require bbce_effective || h.countable_assets <= snap_asset_limit(h.has_elderly_or_disabled)
         else return $0.00;
 
-    // 3. Net monthly income after statutory deductions (§ 2014(e))
+    // 4. Gross monthly income test:
+    //    - Standard non-elderly households: 130% FPL (§ 2014(c)(2))
+    //    - BBCE categorically eligible households: 200% FPL regulatory ceiling (bbce_effective)
+    //    - Elderly/disabled households: exempt from gross test (§ 2014(c))
+    require bbce_effective
+        || h.has_elderly_or_disabled
+        || gross_income <= snap_gross_income_limit(h.household_size)
+        else return $0.00;
+
+    // 5. Net monthly income after statutory deductions (§ 2014(e))
     let net_income = snap_net_income(h);
 
-    // 4. Net monthly income test (100% FPL; waived for categorically eligible households within BBCE cap)
-    require h.categorically_eligible || net_income <= snap_net_income_limit(h.household_size)
+    // 6. Net monthly income test (100% FPL; waived ONLY when bbce_effective holds)
+    require bbce_effective || net_income <= snap_net_income_limit(h.household_size)
         else return $0.00;
 
     // 5. Benefit formula (§ 2017(a)): Max Allotment - ceil(30% * net_income), with FY 2026 $24 minimum for 1-2 persons
@@ -311,9 +332,9 @@ pure rule snap_monthly_allotment(h: SnapHousehold) -> Money<USD>
     }
 }
 
-#[cite("7 U.S.C. § 2015(d) & 7 C.F.R. § 273.7(f)(2)(ii), (i) — Head-of-Household Voluntary-Quit Good-Cause Discretion")]
+#[cite("7 U.S.C. § 2015(d) & 7 C.F.R. § 273.7(f)(5), (i) — Head-of-Household Voluntary-Quit Good-Cause Discretion")]
 rule snap_determination_with_good_cause(h: SnapHousehold) -> Money<USD> ! Discretionary<StateSnapAgency>
-    effective 2025-10-01..2026-10-01
+    effective 2025-10-01..2026-09-30
 {
     let base_benefit = snap_monthly_allotment(h);
     require base_benefit > $0.00 else return $0.00;
@@ -350,6 +371,13 @@ rule snap_determination_with_good_cause(h: SnapHousehold) -> Money<USD> ! Discre
 verify "SNAP maximum allotment always exceeds the FY 2026 $24 statutory minimum" {
     forall size: Int in 1..=8 {
         snap_max_allotment(size) >= $24.00
+    }
+}
+
+verify "SNAP 200% FPL BBCE ceiling always exceeds the 130% FPL gross cap and 100% FPL net cap" {
+    forall size: Int in 1..=8 {
+        snap_bbce_max_gross_limit(size) >= snap_gross_income_limit(size)
+            && snap_gross_income_limit(size) >= snap_net_income_limit(size)
     }
 }
 
@@ -419,11 +447,11 @@ verify "Non-elderly, non-categorically-eligible households above 130% FPL gross 
     }
 }
 
-verify "Non-elderly categorically eligible households above the 200% FPL BBCE gross ceiling receive $0" {
+verify "Categorically eligible households above 200% FPL BBCE ceiling fail when non-elderly or over asset limit" {
     forall h: SnapHousehold
         where h.categorically_eligible
-            && !h.has_elderly_or_disabled
             && (h.earned_income + h.unearned_income) > snap_bbce_max_gross_limit(h.household_size)
+            && (!h.has_elderly_or_disabled || h.countable_assets > snap_asset_limit(true))
     {
         snap_monthly_allotment(h) == $0.00
     }
@@ -524,8 +552,8 @@ test "1-person household with high net income still receives FY 2026 $24 statuto
     assert_eq(snap_monthly_allotment(h), $24.00);
 }
 
-test "High-income ($20k/mo) categorically eligible household is barred by 200% FPL BBCE ceiling" {
-    let h = SnapHousehold {
+test "High-income ($20k-$40k/mo) categorically eligible households (including elderly) are barred by 200% FPL BBCE ceiling" {
+    let h_std = SnapHousehold {
         household_size: 1,
         categorically_eligible: true,
         has_elderly_or_disabled: false,
@@ -540,7 +568,25 @@ test "High-income ($20k/mo) categorically eligible household is barred by 200% F
         recent_voluntary_quit: false,
         has_work_registration_exemption: false,
     };
-    assert_eq(snap_monthly_allotment(h), $0.00);
+    assert_eq(snap_monthly_allotment(h_std), $0.00);
+
+    // Elderly/disabled household earning $480k/yr cannot bypass asset & 100% net tests via BBCE
+    let h_elderly = SnapHousehold {
+        household_size: 1,
+        categorically_eligible: true,
+        has_elderly_or_disabled: true,
+        countable_assets: $50_000.00,
+        earned_income: $20_000.00,
+        unearned_income: $20_000.00,
+        legally_obligated_child_support: $0.00,
+        dependent_care: $0.00,
+        elderly_or_disabled_medical_expenses: $0.00,
+        is_homeless: false,
+        shelter_costs: $0.00,
+        recent_voluntary_quit: false,
+        has_work_registration_exemption: false,
+    };
+    assert_eq(snap_monthly_allotment(h_elderly), $0.00);
 }
 
 test "Elderly household bypasses 130% gross cap and $744 shelter cap" {
@@ -567,8 +613,30 @@ test "Elderly household bypasses 130% gross cap and $744 shelter cap" {
     assert_eq(snap_monthly_allotment(h), $77.00);
 }
 
-test "Homeless 1-person household receives FY 2026 $198.99 homeless shelter deduction" {
-    let h = SnapHousehold {
+test "Homeless 1-person household receives FY 2026 $198.99 deduction only when incurring shelter costs" {
+    let h_incurred = SnapHousehold {
+        household_size: 1,
+        categorically_eligible: false,
+        has_elderly_or_disabled: false,
+        countable_assets: $100.00,
+        earned_income: $1_000.00,
+        unearned_income: $0.00,
+        legally_obligated_child_support: $0.00,
+        dependent_care: $0.00,
+        elderly_or_disabled_medical_expenses: $0.00,
+        is_homeless: true,
+        shelter_costs: $50.00,
+        recent_voluntary_quit: false,
+        has_work_registration_exemption: false,
+    };
+    // Incurs $50 shelter cost -> eligible for $198.99 homeless deduction (7 U.S.C. § 2014(e)(6)(D))
+    // Std ded = $209; 20% earned = $200 -> adj = $591; homeless ded = $198.99 -> net = $392.01
+    // 30% * $392.01 = $117.603 -> ceil = $118 -> $298 - $118 = $180.00
+    assert_eq(snap_monthly_allotment(h_incurred), $180.00);
+
+    // Receiving free shelter all month ($0.00) -> disqualified from $198.99 homeless deduction
+    // Net = $591 -> 30% * $591 = $177.30 -> ceil = $178 -> $298 - $178 = $120.00
+    let h_free = SnapHousehold {
         household_size: 1,
         categorically_eligible: false,
         has_elderly_or_disabled: false,
@@ -583,9 +651,7 @@ test "Homeless 1-person household receives FY 2026 $198.99 homeless shelter dedu
         recent_voluntary_quit: false,
         has_work_registration_exemption: false,
     };
-    // Std ded = $209; 20% earned = $200 -> adj = $591; homeless ded = $198.99 -> net = $392.01
-    // 30% * $392.01 = $117.603 -> ceil = $118 -> $298 - $118 = $180.00
-    assert_eq(snap_monthly_allotment(h), $180.00);
+    assert_eq(snap_monthly_allotment(h_free), $120.00);
 }
 
 test "Non-exempt applicant with recent voluntary quit suspends for StateSnapAgency good-cause review" {

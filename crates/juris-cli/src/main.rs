@@ -884,10 +884,19 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
             if verify {
                 let report = verify_lean4(&lean);
                 if report.verified {
-                    println!(
-                        "OK [LEAN 4 KERNEL VERIFIED]: 0 errors, 0 `sorry`s ({})",
-                        report.lean_version.as_deref().unwrap_or("lean")
-                    );
+                    if report.non_lean_properties.is_empty() {
+                        println!(
+                            "OK [LEAN 4 KERNEL VERIFIED]: 0 errors, 0 `sorry`s ({})",
+                            report.lean_version.as_deref().unwrap_or("lean")
+                        );
+                    } else {
+                        println!(
+                            "OK [LEAN 4 KERNEL VERIFIED]: 0 errors, 0 `sorry`s ({}; {} non-Lean property/properties delegated to Z3/core: {})",
+                            report.lean_version.as_deref().unwrap_or("lean"),
+                            report.non_lean_properties.len(),
+                            report.non_lean_properties.join("; ")
+                        );
+                    }
                     Ok(ExitCode::SUCCESS)
                 } else {
                     eprintln!(

@@ -62,8 +62,8 @@ verify "REFORMED STACK: +$1 investment income NEVER lowers working single parent
     }
 }
 
-verify "REFORMED STACK: +$1 wages NEVER lowers family of 4's net income anywhere from $31.2k to $200k!" {
-    forall earned: Money<USD> in $31_200.00..=$200_000.00 {
+verify "REFORMED STACK: +$1 wages NEVER lowers family of 4's net income anywhere from $32.15k to $200k!" {
+    forall earned: Money<USD> in $32_150.00..=$200_000.00 {
         let h1 = Household {
             status: irc1::FilingStatus::MarriedFilingJointly,
             earned_income: earned,

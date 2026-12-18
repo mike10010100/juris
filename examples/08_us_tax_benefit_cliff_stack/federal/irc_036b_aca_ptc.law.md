@@ -7,9 +7,11 @@ For Tax Year 2026 (following expiration of the temporary ARPA/IRA enhanced subsi
 discontinuities in federal health-care affordability:
 
 1. **The 400% FPL Subsidy Cliff (`26 U.S.C. § 36B(c)(1)(A)`)**: A household at **400.0% FPL**
-   ($60,240 for 1 person; $124,800 for a family of 4) caps benchmark Silver-plan (SLCSP) premiums
-   at **9.96%** of household income. Earning **$1 more** (`> 400% FPL`) drops the Premium Tax Credit
-   instantly to **$0.00**, potentially costing a family **$10,000–$20,000+ in a single dollar**.
+   (official 2025 HHS Poverty Guidelines applicable to TY 2026 under `26 U.S.C. § 36B(d)(3)(B)`:
+   `$15,650 + $5,500 × (n - 1)` → `$62,600` for 1 person; `$128,600` for a family of 4) caps
+   benchmark Silver-plan (SLCSP) premiums at **9.96%** of household income. Earning **$1 more**
+   (`> 400% FPL`) drops the Premium Tax Credit instantly to **$0.00**, potentially costing a family
+   **$10,000–$20,000+ in a single dollar**.
 2. **The 133% FPL Contribution Jump**: Below 133% FPL, the required contribution is a flat **2.10%**
    of household income; at 133% FPL it jumps discontinuously to **3.14%** (linearly climbing to
    4.19% at 150% FPL, 6.60% at 200% FPL, 8.44% at 250% FPL, and 9.96% at 300%–400% FPL).
@@ -27,7 +29,7 @@ pure rule irc_36b_fpl_2025(household_size: Int) -> Money<USD>
   enacted 2025-01-15
 {
     let members = max(1, household_size);
-    $15_060.00 + $5_380.00 * (members - 1)
+    $15_650.00 + $5_500.00 * (members - 1)
 }
 
 pure rule irc_36b_required_contribution(
@@ -100,7 +102,7 @@ verify "IRC § 36B ACA PTC is always non-negative and never exceeds SLCSP benchm
 
 verify "IRC § 36B(c)(1)(A) cuts ACA Premium Tax Credit strictly to $0 above 400% FPL for a family of 4" {
     forall status: irc1::FilingStatus,
-           income: Money<USD> in $124_800.01..=$300_000.00,
+           income: Money<USD> in $128_600.01..=$300_000.00,
            slcsp: Money<USD> in $1_000.00..=$36_000.00
     {
         irc_36b_aca_ptc(status, income, 4, slcsp) == $0.00

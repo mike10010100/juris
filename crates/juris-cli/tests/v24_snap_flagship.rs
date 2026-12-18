@@ -86,7 +86,7 @@ fn snap_flagship_check_test_verify_lean_hunt_attest_and_report() {
         "expected 6/6 SNAP tests passed: {test_stdout}"
     );
 
-    // 2. juris verify (Z3 SMT: 7/7 proved)
+    // 2. juris verify (Z3 SMT: 8/8 proved)
     let verify_out = Command::new(juris_bin())
         .args(["verify", snap_str])
         .output()
@@ -99,8 +99,8 @@ fn snap_flagship_check_test_verify_lean_hunt_attest_and_report() {
     );
     let verify_stdout = String::from_utf8_lossy(&verify_out.stdout);
     assert!(
-        verify_stdout.contains("7/7 proved"),
-        "expected 7/7 Z3 SNAP proofs: {verify_stdout}"
+        verify_stdout.contains("8/8 proved"),
+        "expected 8/8 Z3 SNAP proofs: {verify_stdout}"
     );
 
     // 3. juris export --target lean4 --verify (when lean available or JURIS_REQUIRE_LEAN=1)
@@ -360,18 +360,33 @@ fn snap_flagship_serve_http_and_executable_sdks() {
         "POST",
         "/decide",
         Some(
-            r#"{"rule":"snap_monthly_allotment","inputs":{"h":{"household_size":4,"categorically_eligible":false,"has_elderly_or_disabled":false,"countable_assets":"$1200.00","earned_income":"$2800.00","unearned_income":"$0.00","legally_obligated_child_support":"$100.00","dependent_care":"$200.00","elderly_or_disabled_medical_expenses":"$0.00","is_homeless":false,"shelter_costs":"$1400.00","recent_voluntary_quit":false,"has_work_registration_exemption":false}}}"#,
+            r#"{"rule":"snap_monthly_allotment","event_date":"2026-09-30","inputs":{"h":{"household_size":4,"categorically_eligible":false,"has_elderly_or_disabled":false,"countable_assets":"$1200.00","earned_income":"$2800.00","unearned_income":"$0.00","legally_obligated_child_support":"$100.00","dependent_care":"$200.00","elderly_or_disabled_medical_expenses":"$0.00","is_homeless":false,"shelter_costs":"$1400.00","recent_voluntary_quit":false,"has_work_registration_exemption":false}}}"#,
         ),
     );
     assert_eq!(st, 200);
     assert_eq!(decide["status"], "Resolved");
     assert_eq!(decide["value"], "$641.00");
+    assert_eq!(decide["event_date"], "2026-09-30");
     assert!(
         decide["controlling_citations"]
             .as_array()
             .unwrap()
             .iter()
             .any(|c| c.as_str().unwrap_or("").contains("7 U.S.C."))
+    );
+
+    // Day 1 of FY 2027 (2026-10-01) must reject expired FY 2026 SNAP tables!
+    let (st_exp, exp_body) = http_request(
+        port,
+        "POST",
+        "/decide",
+        Some(
+            r#"{"rule":"snap_monthly_allotment","event_date":"2026-10-01","inputs":{"h":{"household_size":4,"categorically_eligible":false,"has_elderly_or_disabled":false,"countable_assets":"$1200.00","earned_income":"$2800.00","unearned_income":"$0.00","legally_obligated_child_support":"$100.00","dependent_care":"$200.00","elderly_or_disabled_medical_expenses":"$0.00","is_homeless":false,"shelter_costs":"$1400.00","recent_voluntary_quit":false,"has_work_registration_exemption":false}}}"#,
+        ),
+    );
+    assert_eq!(
+        st_exp, 422,
+        "expected HTTP 422 on expired FY 2026 table at 2026-10-01, got {st_exp}: {exp_body}"
     );
 
     let _ = child.kill();
