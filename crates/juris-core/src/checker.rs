@@ -1,4 +1,7 @@
 use crate::bitemporal::is_retroactive;
+use crate::calendar::{
+    BUILTIN_CALENDAR_NAMES, ResolvedCalendar, builtin_calendar, holiday_rule_matches_exclusion,
+};
 use crate::delegation::is_internal_delegation_ref;
 use crate::ir::{
     CheckedDeontic, CheckedHolding, CheckedInterpretation, CheckedProgram, CheckedRepeal,
@@ -9,9 +12,10 @@ use crate::manifest::PackageSummary;
 use crate::precedent::compute_holding_statuses;
 use crate::types::Ty;
 use juris_syntax::ast::{
-    AuthorityTier, BinaryOp, Block, EffectSpec, EnumDecl, EvidenceStandard, Expr, ExprKind, Item,
-    NormKind, OptimizeDecl, Pattern, PhysicalUnit, PreemptionMode, Program, Stmt, StructDecl,
-    TemporalSpec, TestDecl, TypeExpr, UnaryOp, VerifyDecl, VerifyKind,
+    AuthorityTier, BinaryOp, Block, CalendarDecl, EffectSpec, EnumDecl, EvidenceStandard, Expr,
+    ExprKind, Item, NormKind, ObservedPolicy, OptimizeDecl, Pattern, PhysicalUnit, PreemptionMode,
+    Program, Stmt, StructDecl, TemporalSpec, TestDecl, TypeExpr, UnaryOp, VerifyDecl, VerifyKind,
+    Weekday,
 };
 use juris_syntax::span::{RelatedSpan, Span};
 use serde::{Deserialize, Serialize};
@@ -133,6 +137,8 @@ struct Checker<'a> {
     enums: BTreeMap<String, EnumInfo>,
     adjudicators: BTreeSet<String>,
     parties: BTreeSet<String>,
+    raw_calendars: BTreeMap<String, (String, CalendarDecl)>,
+    calendars: BTreeMap<String, ResolvedCalendar>,
     rules: Vec<CheckedRule>,
     interpretations: Vec<CheckedInterpretation>,
     holdings: Vec<CheckedHolding>,
@@ -160,6 +166,8 @@ impl<'a> Checker<'a> {
             enums: BTreeMap::new(),
             adjudicators: BTreeSet::new(),
             parties: BTreeSet::new(),
+            raw_calendars: BTreeMap::new(),
+            calendars: BTreeMap::new(),
             rules: Vec::new(),
             interpretations: Vec::new(),
             holdings: Vec::new(),
@@ -270,10 +278,38 @@ impl<'a> Checker<'a> {
                             self.parties.insert(name.clone());
                         }
                     }
+                    Item::Calendar(cal) => {
+                        if builtin_calendar(&cal.name).is_some() {
+                            self.err(
+                                "E0150",
+                                format!(
+                                    "cannot redefine built-in business-day calendar `{}` (reserved: {})",
+                                    cal.name,
+                                    BUILTIN_CALENDAR_NAMES.join(", ")
+                                ),
+                                cal.span.clone(),
+                            );
+                        } else if let Some((_, existing)) = self.raw_calendars.get(&cal.name) {
+                            let prev_span = existing.span.clone();
+                            self.err_with_related(
+                                "E0150",
+                                format!("duplicate business-day calendar `{}`", cal.name),
+                                cal.span.clone(),
+                                format!("previous declaration of calendar `{}` here", cal.name),
+                                prev_span,
+                            );
+                        } else {
+                            self.raw_calendars
+                                .insert(cal.name.clone(), (unit.path.clone(), cal.clone()));
+                        }
+                    }
                     _ => {}
                 }
             }
         }
+
+        // Resolve business-day calendar inheritance, exclusions, and termination invariants
+        self.resolve_calendars();
 
         // Resolve struct field types and enum variant payload types
         let struct_decls: Vec<StructDecl> = self.structs.values().map(|s| s.decl.clone()).collect();
@@ -530,6 +566,7 @@ impl<'a> Checker<'a> {
                 enums: self.enums.clone(),
                 adjudicators: self.adjudicators.clone(),
                 parties: self.parties.clone(),
+                calendars: self.calendars.clone(),
                 rules: self.rules.clone(),
                 interpretations: self.interpretations.clone(),
                 holdings: self.holdings.clone(),
@@ -1849,6 +1886,15 @@ impl<'a> Checker<'a> {
                 }
                 return Ty::Int;
             }
+            "day_of_week"
+            | "is_weekend"
+            | "is_business_day"
+            | "next_business_day"
+            | "prev_business_day"
+            | "add_business_days"
+            | "business_days_between" => {
+                return self.check_calendar_builtin(name, args, span, env, rule_name, adjs, sites);
+            }
             "get_or" => {
                 if args.len() != 3 {
                     self.err(
@@ -2666,6 +2712,22 @@ impl<'a> Checker<'a> {
         protected_immunities: &[(String, AuthorityTier, String, String, Span)],
     ) {
         for c in clauses {
+            if let Some(dl) = &c.deadline {
+                if let Some(cal) = &dl.business_days_calendar {
+                    self.validate_calendar_name(
+                        cal,
+                        &format!("deontic clause `{deontic_name}.{}`", c.id),
+                        &dl.span,
+                    );
+                }
+                if let Some((_, cal)) = &dl.rollover {
+                    self.validate_calendar_name(
+                        cal,
+                        &format!("deontic clause `{deontic_name}.{}` rollover", c.id),
+                        &dl.span,
+                    );
+                }
+            }
             if matches!(
                 c.kind,
                 NormKind::Permission | NormKind::Obligation | NormKind::Power
@@ -2864,6 +2926,291 @@ impl<'a> Checker<'a> {
             }
         }
     }
+
+    fn resolve_calendars(&mut self) {
+        let names: Vec<String> = self.raw_calendars.keys().cloned().collect();
+        for name in names {
+            let mut visiting = Vec::new();
+            let _ = self.resolve_calendar_chain(&name, &mut visiting);
+        }
+    }
+
+    fn resolve_calendar_chain(
+        &mut self,
+        name: &str,
+        visiting: &mut Vec<String>,
+    ) -> Option<ResolvedCalendar> {
+        if let Some(done) = self.calendars.get(name) {
+            return Some(done.clone());
+        }
+        if let Some(builtin) = builtin_calendar(name) {
+            return Some(builtin);
+        }
+        let (source_file, decl) = self.raw_calendars.get(name)?.clone();
+        if visiting.iter().any(|v| v == name) {
+            self.err(
+                "E0151",
+                format!(
+                    "cyclic calendar inheritance detected: {} -> {name}",
+                    visiting.join(" -> ")
+                ),
+                decl.span.clone(),
+            );
+            return None;
+        }
+        visiting.push(name.to_string());
+
+        let (mut weekends, mut observed, mut holidays) = if let Some(parent_name) = &decl.extends {
+            if let Some(parent) = self.resolve_calendar_chain(parent_name, visiting) {
+                (parent.weekends, parent.observed, parent.holidays)
+            } else {
+                if !self.raw_calendars.contains_key(parent_name)
+                    && builtin_calendar(parent_name).is_none()
+                {
+                    self.err(
+                        "E0151",
+                        format!(
+                            "calendar `{name}` extends unknown parent calendar `{parent_name}` (built-ins: {})",
+                            BUILTIN_CALENDAR_NAMES.join(", ")
+                        ),
+                        decl.span.clone(),
+                    );
+                }
+                visiting.pop();
+                return None;
+            }
+        } else {
+            (
+                vec![Weekday::Saturday, Weekday::Sunday],
+                ObservedPolicy::NearestWeekday,
+                Vec::new(),
+            )
+        };
+
+        if let Some(w) = &decl.weekends {
+            let mut dedup = Vec::new();
+            for wd in w {
+                if !dedup.contains(wd) {
+                    dedup.push(*wd);
+                }
+            }
+            weekends = dedup;
+        }
+        if weekends.len() >= 7 {
+            self.err(
+                "E0151",
+                format!(
+                    "calendar `{name}` marks all 7 days of the week as weekends; at least one business day per week is required"
+                ),
+                decl.span.clone(),
+            );
+            visiting.pop();
+            return None;
+        }
+        if let Some(obs) = decl.observed {
+            observed = obs;
+        }
+        if !decl.exclude.is_empty() {
+            holidays.retain(|rule| {
+                !decl
+                    .exclude
+                    .iter()
+                    .any(|ex| holiday_rule_matches_exclusion(rule, ex))
+            });
+        }
+        for rule in &decl.holidays {
+            if !holidays.contains(rule) {
+                holidays.push(rule.clone());
+            }
+        }
+
+        let resolved = ResolvedCalendar {
+            name: name.to_string(),
+            source_file,
+            weekends,
+            observed,
+            holidays,
+            cite: decl.cite.clone(),
+        };
+        self.calendars.insert(name.to_string(), resolved.clone());
+        visiting.pop();
+        Some(resolved)
+    }
+
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn check_calendar_builtin(
+        &mut self,
+        name: &str,
+        args: &[Expr],
+        span: &Span,
+        env: &mut BTreeMap<String, Ty>,
+        rule_name: &str,
+        adjs: &mut BTreeSet<String>,
+        sites: &mut Vec<DiscretionarySite>,
+    ) -> Ty {
+        match name {
+            "day_of_week" => {
+                if args.len() != 1 {
+                    self.err(
+                        "E0153",
+                        format!(
+                            "`day_of_week(date)` expects 1 argument, found {}",
+                            args.len()
+                        ),
+                        span.clone(),
+                    );
+                    return Ty::Int;
+                }
+                let dty = self.check_expr(&args[0], env, rule_name, adjs, sites);
+                self.expect_date_arg("day_of_week", &dty, &args[0].span);
+                Ty::Int.with_evidence(dty.evidence_standard())
+            }
+            "is_weekend" => {
+                if args.len() != 1 {
+                    self.err(
+                        "E0153",
+                        format!(
+                            "`is_weekend(date)` expects 1 argument, found {}",
+                            args.len()
+                        ),
+                        span.clone(),
+                    );
+                    return Ty::Bool;
+                }
+                let dty = self.check_expr(&args[0], env, rule_name, adjs, sites);
+                self.expect_date_arg("is_weekend", &dty, &args[0].span);
+                Ty::Bool.with_evidence(dty.evidence_standard())
+            }
+            "is_business_day" => {
+                if !(1..=2).contains(&args.len()) {
+                    self.err(
+                        "E0153",
+                        format!(
+                            "`is_business_day(date [, calendar])` expects 1 or 2 arguments, found {}",
+                            args.len()
+                        ),
+                        span.clone(),
+                    );
+                    return Ty::Bool;
+                }
+                let dty = self.check_expr(&args[0], env, rule_name, adjs, sites);
+                self.expect_date_arg("is_business_day", &dty, &args[0].span);
+                if let Some(cal_arg) = args.get(1) {
+                    self.validate_calendar_expr(cal_arg, "is_business_day");
+                }
+                Ty::Bool.with_evidence(dty.evidence_standard())
+            }
+            "next_business_day" | "prev_business_day" => {
+                if !(1..=2).contains(&args.len()) {
+                    self.err(
+                        "E0153",
+                        format!(
+                            "`{name}(date [, calendar])` expects 1 or 2 arguments, found {}",
+                            args.len()
+                        ),
+                        span.clone(),
+                    );
+                    return Ty::Date;
+                }
+                let dty = self.check_expr(&args[0], env, rule_name, adjs, sites);
+                self.expect_date_arg(name, &dty, &args[0].span);
+                if let Some(cal_arg) = args.get(1) {
+                    self.validate_calendar_expr(cal_arg, name);
+                }
+                Ty::Date.with_evidence(dty.evidence_standard())
+            }
+            "add_business_days" => {
+                if !(2..=3).contains(&args.len()) {
+                    self.err(
+                        "E0153",
+                        format!(
+                            "`add_business_days(date, days [, calendar])` expects 2 or 3 arguments, found {}",
+                            args.len()
+                        ),
+                        span.clone(),
+                    );
+                    return Ty::Date;
+                }
+                let dty = self.check_expr(&args[0], env, rule_name, adjs, sites);
+                let nty = self.check_expr(&args[1], env, rule_name, adjs, sites);
+                self.expect_date_arg("add_business_days", &dty, &args[0].span);
+                if !matches!(nty.base_type(), Ty::Int | Ty::Any) {
+                    self.err(
+                        "E0153",
+                        format!("`add_business_days` day count must be Int, found `{nty}`"),
+                        args[1].span.clone(),
+                    );
+                }
+                if let Some(cal_arg) = args.get(2) {
+                    self.validate_calendar_expr(cal_arg, "add_business_days");
+                }
+                Ty::Date.with_evidence(dty.evidence_standard().min(nty.evidence_standard()))
+            }
+            "business_days_between" => {
+                if !(2..=3).contains(&args.len()) {
+                    self.err(
+                        "E0153",
+                        format!(
+                            "`business_days_between(start, end [, calendar])` expects 2 or 3 arguments, found {}",
+                            args.len()
+                        ),
+                        span.clone(),
+                    );
+                    return Ty::Int;
+                }
+                let aty = self.check_expr(&args[0], env, rule_name, adjs, sites);
+                let bty = self.check_expr(&args[1], env, rule_name, adjs, sites);
+                self.expect_date_arg("business_days_between", &aty, &args[0].span);
+                self.expect_date_arg("business_days_between", &bty, &args[1].span);
+                if let Some(cal_arg) = args.get(2) {
+                    self.validate_calendar_expr(cal_arg, "business_days_between");
+                }
+                Ty::Int.with_evidence(aty.evidence_standard().min(bty.evidence_standard()))
+            }
+            _ => Ty::Any,
+        }
+    }
+
+    fn expect_date_arg(&mut self, fn_name: &str, ty: &Ty, span: &Span) {
+        if !matches!(ty.base_type(), Ty::Date | Ty::Any) {
+            self.err(
+                "E0153",
+                format!("`{fn_name}` expects a Date argument, found `{ty}`"),
+                span.clone(),
+            );
+        }
+    }
+
+    fn validate_calendar_expr(&mut self, expr: &Expr, context: &str) {
+        match &expr.kind {
+            ExprKind::Ident(cname) | ExprKind::StringLit(cname) => {
+                self.validate_calendar_name(cname, context, &expr.span);
+            }
+            _ => {
+                self.err(
+                    "E0152",
+                    format!(
+                        "`{context}` calendar argument must be a calendar identifier or name string (e.g., USFederal, USBanking, Weekdays, or a declared `calendar`)"
+                    ),
+                    expr.span.clone(),
+                );
+            }
+        }
+    }
+
+    fn validate_calendar_name(&mut self, name: &str, context: &str, span: &Span) {
+        if builtin_calendar(name).is_none() && !self.calendars.contains_key(name) {
+            self.err(
+                "E0152",
+                format!(
+                    "{context} references unknown business-day calendar `{name}` (built-ins: {})",
+                    BUILTIN_CALENDAR_NAMES.join(", ")
+                ),
+                span.clone(),
+            );
+        }
+    }
 }
 
 fn is_preemption_orderable(ty: &Ty) -> bool {
@@ -2892,6 +3239,7 @@ fn format_bound_expr(e: &Expr) -> String {
             }
         }
         ExprKind::PercentLit(s) => format!("{s}%"),
+        ExprKind::DateLit(d) => d.to_string(),
         ExprKind::PhysicalLit { amount, unit } => format!("{amount}.{unit}"),
         ExprKind::Unary {
             op: UnaryOp::Neg,

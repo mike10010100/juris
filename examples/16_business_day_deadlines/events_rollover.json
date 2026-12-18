@@ -1,0 +1,21 @@
+[
+  {
+    "date": "2026-07-01",
+    "action": "MonthStart"
+  },
+  {
+    "date": "2026-07-06",
+    "actor": "Alice",
+    "action": "Pay",
+    "amount": "$2000.00"
+  },
+  {
+    "date": "2026-11-25",
+    "action": "CureNotice"
+  },
+  {
+    "date": "2026-12-02",
+    "actor": "Alice",
+    "action": "Cure"
+  }
+]

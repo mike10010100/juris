@@ -917,3 +917,156 @@ fn three_way_differential_seeded_randomized_sweep() {
         );
     }
 }
+
+#[test]
+fn three_way_differential_business_day_calendars_and_rollovers() {
+    let src = r"
+calendar OregonAgency extends USFederal {
+    observed: NearestWeekday;
+    holidays: [nth_weekday(11, Thursday, 4) + 1];
+    exclude: [nth_weekday(10, Monday, 2)];
+}
+
+pure rule fed_roll(d: Date) -> Date { next_business_day(d, USFederal) }
+pure rule bank_roll(d: Date) -> Date { next_business_day(d, USBanking) }
+pure rule or_add5(d: Date) -> Date { add_business_days(d, 5, OregonAgency) }
+pure rule fed_prev(d: Date) -> Date { prev_business_day(d, USFederal) }
+pure rule fed_between(a: Date, b: Date) -> Int { business_days_between(a, b, USFederal) }
+pure rule wk_between(a: Date, b: Date) -> Int { business_days_between(a, b, Weekdays) }
+";
+    let parsed = parse_source(src, "diff_bdays.law").expect("parse");
+    let program = check_program(&parsed).expect("check");
+
+    let mk = |y: i32, m: u8, d: u8| {
+        Value::Date(DateValue {
+            year: y,
+            month: m,
+            day: d,
+        })
+    };
+    let single_cases: Vec<(&str, Value)> = vec![
+        ("fed_roll", mk(2026, 7, 3)),
+        ("bank_roll", mk(2026, 7, 3)),
+        ("fed_roll", mk(2027, 12, 31)),
+        ("fed_prev", mk(2026, 7, 5)),
+        ("or_add5", mk(2026, 11, 25)),
+        ("or_add5", mk(2026, 10, 9)),
+        ("or_add5", mk(2024, 11, 27)),
+    ];
+    let pair_cases: Vec<(&str, Value, Value)> = vec![
+        ("fed_between", mk(2026, 7, 2), mk(2026, 7, 6)),
+        ("wk_between", mk(2026, 7, 2), mk(2026, 7, 6)),
+        ("fed_between", mk(2026, 6, 12), mk(2026, 7, 14)),
+        ("fed_between", mk(2026, 7, 14), mk(2026, 6, 12)),
+    ];
+
+    let mut smt_queries = Vec::new();
+    let mut labels = Vec::new();
+    let mut lean_theorems = String::new();
+
+    for (idx, (rule, arg)) in single_cases.iter().enumerate() {
+        let out = eval_rule(
+            &program,
+            rule,
+            vec![EvalVal::known(arg.clone())],
+            EvalOptions::default(),
+        )
+        .expect("eval single");
+        let EvalVal::Known {
+            value: expected, ..
+        } = out.result
+        else {
+            panic!("expected Known for {rule}");
+        };
+        let mut em = SmtEmitter::new(&program);
+        let call = Expr {
+            kind: ExprKind::Call {
+                callee: Box::new(Expr {
+                    kind: ExprKind::Ident((*rule).to_string()),
+                    span: sp(),
+                }),
+                args: vec![value_to_expr(arg)],
+            },
+            span: sp(),
+        };
+        let actual = em.emit_expr(&call, &BTreeMap::new()).expect("emit smt");
+        let eq = smt_val_eq(&program, &actual, &value_to_smt(&expected)).expect("smt eq");
+        smt_queries.push((em.build_script(&format!("(not {eq})")), Vec::new()));
+        labels.push(format!("{rule}_{idx}"));
+        lean_theorems.push_str(&format!(
+            "theorem diff_bday_s_{idx} : {rule} {} = {} := by decide\n",
+            value_to_lean(arg),
+            value_to_lean(&expected)
+        ));
+    }
+
+    for (idx, (rule, a, b)) in pair_cases.iter().enumerate() {
+        let out = eval_rule(
+            &program,
+            rule,
+            vec![EvalVal::known(a.clone()), EvalVal::known(b.clone())],
+            EvalOptions::default(),
+        )
+        .expect("eval pair");
+        let EvalVal::Known {
+            value: expected, ..
+        } = out.result
+        else {
+            panic!("expected Known for {rule}");
+        };
+        let mut em = SmtEmitter::new(&program);
+        let call = Expr {
+            kind: ExprKind::Call {
+                callee: Box::new(Expr {
+                    kind: ExprKind::Ident((*rule).to_string()),
+                    span: sp(),
+                }),
+                args: vec![value_to_expr(a), value_to_expr(b)],
+            },
+            span: sp(),
+        };
+        let actual = em
+            .emit_expr(&call, &BTreeMap::new())
+            .expect("emit smt pair");
+        let eq = smt_val_eq(&program, &actual, &value_to_smt(&expected)).expect("smt eq pair");
+        smt_queries.push((em.build_script(&format!("(not {eq})")), Vec::new()));
+        labels.push(format!("{rule}_pair_{idx}"));
+        lean_theorems.push_str(&format!(
+            "theorem diff_bday_p_{idx} : {rule} {} {} = {} := by decide\n",
+            value_to_lean(a),
+            value_to_lean(b),
+            value_to_lean(&expected)
+        ));
+    }
+
+    let runs = run_smt2_batch(&smt_queries);
+    for (label, run) in labels.iter().zip(runs.iter()) {
+        assert!(
+            matches!(run.status, SmtStatus::Unsat),
+            "Z3 disagreed with juris-eval on {label}: {:?}",
+            run.status
+        );
+    }
+
+    let mut lean_src = export_lean4(&program);
+    let end_marker = "end Juris.diff_bdays_law";
+    lean_src = lean_src.replace(
+        end_marker,
+        &format!("\n-- Three-way business-day differential proofs\n{lean_theorems}\n{end_marker}"),
+    );
+    let lean_report = verify_lean4(&lean_src);
+    let require_lean = std::env::var("JURIS_REQUIRE_LEAN")
+        .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+        .unwrap_or(false);
+    if lean_report.lean_available || require_lean {
+        assert!(
+            lean_report.lean_available,
+            "lean required by JURIS_REQUIRE_LEAN"
+        );
+        assert!(
+            lean_report.verified && lean_report.sorry_count == 0,
+            "Lean 4.36 business-day differential verification failed:\nerrors={:?}",
+            lean_report.errors
+        );
+    }
+}

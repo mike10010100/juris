@@ -70,6 +70,21 @@ pub fn validate_ruling_bounds(value: &Value, expected: &Ty, citation: &str) -> R
             inclusive,
         } => {
             validate_ruling_bounds(value, inner, citation)?;
+            if let Value::Date(actual) = value {
+                let min_d = juris_core::date::parse_iso_date(min)?;
+                let max_d = juris_core::date::parse_iso_date(max)?;
+                let ok = if *inclusive {
+                    *actual >= min_d && *actual <= max_d
+                } else {
+                    *actual >= min_d && *actual < max_d
+                };
+                if !ok {
+                    return Err(format!(
+                        "oracle ruling for `{citation}` violates statutory bounds: `{value}` is outside `{expected}`"
+                    ));
+                }
+                return Ok(());
+            }
             let Some(actual) = value.as_numeric_decimal() else {
                 return Err(format!(
                     "oracle ruling for `{citation}` returned non-numeric `{value}` for bounded type `{expected}`"

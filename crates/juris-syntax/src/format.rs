@@ -38,6 +38,7 @@ const DEONTIC_CONTINUATION_KEYWORDS: &[&str] = &[
     "delegates",
     "may_enact",
     "immune_from",
+    "rollover",
     "when",
     "on_breach",
 ];

@@ -43,13 +43,18 @@
 //! assert!(lean_code.contains("def double_tax"));
 //! ```
 
+use juris_core::calendar::{
+    BUILTIN_CALENDAR_NAMES, ResolvedCalendar, builtin_calendar, holiday_epoch_days_in_range,
+    max_non_business_streak,
+};
+use juris_core::date::days_from_civil;
 use juris_core::decimal::ExactDecimal;
 use juris_core::ir::{CheckedHolding, CheckedProgram, CheckedRule, PrecedentStatus};
 use juris_core::precedent::find_appellate_split_candidates;
 use juris_core::types::Ty;
 use juris_syntax::ast::{
-    BinaryOp, Block, CourtTier, Expr, ExprKind, MatchArm, Pattern, PreemptionMode, Stmt, TypeExpr,
-    UnaryOp, VerifyKind,
+    BinaryOp, Block, CourtTier, DateValue, Expr, ExprKind, HolidayRule, MatchArm, ObservedPolicy,
+    Pattern, PreemptionMode, Stmt, TypeExpr, UnaryOp, VerifyKind,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -375,6 +380,10 @@ noncomputable def jurisIndex {α : Type} (xs : List α) (i : Int) : α :=
 
 ",
     );
+
+    if program_uses_calendars_lean(program) {
+        emit_calendar_section_lean(&mut out, program);
+    }
 
     // Emit Enums
     for einfo in program.enums.values() {
@@ -809,6 +818,44 @@ noncomputable def jurisIndex {α : Type} (xs : List α) (i : Int) : α :=
             } else {
                 let hyps = bound_hyps.join(" → ");
                 let _ = writeln!(out, " :\n    {hyps} → {body_prop} := by");
+            }
+            let touches_calendar = direct_calls.iter().any(|c| is_calendar_builtin_name(c))
+                || transitive_rules.iter().any(|rname| {
+                    rule_map.get(rname.as_str()).is_some_and(|r| {
+                        let mut inner = BTreeSet::new();
+                        collect_block_calls(&r.decl.body, &mut inner);
+                        inner.iter().any(|c| is_calendar_builtin_name(c))
+                    })
+                });
+            let uses_noncomputable = transitive_rules
+                .iter()
+                .any(|r| noncomputable_rules.contains(r));
+            if touches_calendar
+                && !uses_noncomputable
+                && vars.len() == 1
+                && let Some((lo_day, hi_day_incl, vname)) =
+                    extract_single_bounded_date_var(&vars[0])
+                && hi_day_incl >= lo_day
+                && (hi_day_incl - lo_day) <= 4095
+            {
+                let count = (hi_day_incl - lo_day + 1).cast_unsigned();
+                let mut fuel = 0_u32;
+                while (1_u64 << fuel) < count {
+                    fuel += 1;
+                }
+                let pred_prop = if bound_hyps.len() > 1 {
+                    format!("{} → {body_prop}", bound_hyps[1..].join(" → "))
+                } else {
+                    body_prop.clone()
+                };
+                let _ = writeln!(out, "  intro h_rng");
+                let _ = writeln!(
+                    out,
+                    "  have h_all := jurisForallIntRange_bisect {lo_day} {hi_day_incl} (fun {vname} => decide ({pred_prop})) {fuel} (by decide) (by decide) {vname} h_rng.1 (by omega)"
+                );
+                out.push_str("  exact of_decide_eq_true h_all\n\n");
+                prior_theorems.push((thm_name, direct_rule_calls));
+                continue;
             }
             let body_is_conj = matches!(
                 &body.kind,
@@ -1581,6 +1628,9 @@ fn emit_synthesized_proof(
         let helpers_joined = helper_lemmas.join(", ");
         let _ = writeln!(out, "{indent}first");
         let _ = writeln!(out, "{indent}| rfl");
+        if transitive_rules.is_empty() {
+            let _ = writeln!(out, "{indent}| grind");
+        }
         let _ = writeln!(
             out,
             "{indent}| (dsimp only [{direct_opaque_joined}] at *; grind (splits := 16) [{helpers_joined}])"
@@ -1635,6 +1685,9 @@ fn emit_synthesized_proof(
     } else if shape.arith == ArithProofStrategy::BilinearAndNonnegFirst {
         let _ = writeln!(out, "{indent}first");
         let _ = writeln!(out, "{indent}| rfl");
+        if transitive_rules.is_empty() {
+            let _ = writeln!(out, "{indent}| grind");
+        }
         let _ = writeln!(out, "{indent}| (dsimp only [{nonneg_joined}] at *; grind)");
         let _ = writeln!(
             out,
@@ -1654,6 +1707,9 @@ fn emit_synthesized_proof(
     } else {
         let _ = writeln!(out, "{indent}first");
         let _ = writeln!(out, "{indent}| rfl");
+        if transitive_rules.is_empty() {
+            let _ = writeln!(out, "{indent}| grind");
+        }
         if compact_rules.len() < transitive_rules.len() {
             let _ = writeln!(
                 out,
@@ -1740,6 +1796,7 @@ fn widen_type_expr(higher: &TypeExpr, lower: &TypeExpr) -> TypeExpr {
 fn expr_scaled_bound(expr: &Expr) -> Option<i128> {
     match &expr.kind {
         ExprKind::IntLit(i) => Some(*i),
+        ExprKind::DateLit(d) => Some(i128::from(days_from_civil(*d))),
         ExprKind::DecimalLit(s)
         | ExprKind::MoneyLit { amount: s, .. }
         | ExprKind::PhysicalLit { amount: s, .. } => {
@@ -2613,7 +2670,20 @@ fn is_unscaled_int_expr(expr: &Expr, int_vars: &BTreeSet<String>, ctx: &LeanEmit
             then_int && else_int
         }
         ExprKind::Call { callee, args } => match &callee.kind {
-            ExprKind::Ident(n) if n == "days_between" || n == "len" => true,
+            ExprKind::Ident(n)
+                if matches!(
+                    n.as_str(),
+                    "days_between"
+                        | "len"
+                        | "day_of_week"
+                        | "business_days_between"
+                        | "next_business_day"
+                        | "prev_business_day"
+                        | "add_business_days"
+                ) =>
+            {
+                true
+            }
             ExprKind::Ident(n) if matches!(n.as_str(), "min" | "max" | "clamp" | "abs") => {
                 !args.is_empty() && args.iter().all(|a| is_unscaled_int_expr(a, int_vars, ctx))
             }
@@ -2850,6 +2920,24 @@ fn emit_expr_lean(
             {
                 return emit_expr_lean(first, disc_map, disc_cursor, as_prop, int_vars, ctx);
             }
+            if matches!(
+                raw_name,
+                "is_business_day"
+                    | "next_business_day"
+                    | "prev_business_day"
+                    | "add_business_days"
+                    | "business_days_between"
+            ) {
+                return emit_calendar_call_lean(
+                    raw_name,
+                    args,
+                    disc_map,
+                    disc_cursor,
+                    as_prop,
+                    int_vars,
+                    ctx,
+                );
+            }
             let mapped_name =
                 if ctx.active_fixpoint.as_deref() == Some(raw_name) && !raw_name.is_empty() {
                     format!("{}_fuel _fuel'", sanitize_lean_id(raw_name))
@@ -2863,6 +2951,8 @@ fn emit_expr_lean(
                         "ceil_dollars" => "jurisCeilDollars".to_string(),
                         "round_half_up" => "jurisRoundHalfUp".to_string(),
                         "days_between" => "jurisDaysBetween".to_string(),
+                        "day_of_week" => "jurisDayOfWeek".to_string(),
+                        "is_weekend" => "jurisIsWeekend".to_string(),
                         "len" => "jurisLen".to_string(),
                         "sum" => "jurisSum".to_string(),
                         "filter" => "jurisFilter".to_string(),
@@ -3093,7 +3183,12 @@ fn expr_looks_date_lean(expr: &Expr, ctx: &LeanEmitCtx) -> bool {
         ExprKind::FieldAccess { field, .. } => ctx.date_fields.contains(field),
         ExprKind::Call { callee, .. } => matches!(
             &callee.kind,
-            ExprKind::Ident(n) if ctx.date_rules.contains(n)
+            ExprKind::Ident(n)
+                if ctx.date_rules.contains(n)
+                    || matches!(
+                        n.as_str(),
+                        "next_business_day" | "prev_business_day" | "add_business_days"
+                    )
         ),
         ExprKind::Binary {
             op: BinaryOp::Add | BinaryOp::Sub,
@@ -3317,6 +3412,521 @@ fn sanitize_lean_id(s: &str) -> String {
         format!("«{out}»")
     } else {
         out
+    }
+}
+
+#[inline(never)]
+fn emit_calendar_call_lean(
+    raw_name: &str,
+    args: &[Expr],
+    disc_map: &[DiscAxiomInfo],
+    disc_cursor: &mut usize,
+    as_prop: bool,
+    int_vars: &BTreeSet<String>,
+    ctx: &LeanEmitCtx,
+) -> String {
+    let (val_args, cal_arg) = match raw_name {
+        "add_business_days" | "business_days_between" => (&args[..args.len().min(2)], args.get(2)),
+        _ => (&args[..args.len().min(1)], args.get(1)),
+    };
+    let cal_name = lean_extract_calendar_name(cal_arg);
+    let cal_id = sanitize_lean_id(cal_name);
+    let fn_name = match raw_name {
+        "is_business_day" => format!("jurisCal_{cal_id}_isBusinessDay"),
+        "next_business_day" => format!("jurisCal_{cal_id}_nextBusinessDay"),
+        "prev_business_day" => format!("jurisCal_{cal_id}_prevBusinessDay"),
+        "add_business_days" => format!("jurisCal_{cal_id}_addBusinessDays"),
+        _ => format!("jurisCal_{cal_id}_businessDaysBetween"),
+    };
+    let rendered: Vec<String> = val_args
+        .iter()
+        .map(|x| {
+            format!(
+                "({})",
+                emit_expr_lean(x, disc_map, disc_cursor, false, int_vars, ctx)
+            )
+        })
+        .collect();
+    let call_str = format!("({fn_name} {})", rendered.join(" "));
+    if as_prop {
+        format!("({call_str} = true)")
+    } else {
+        call_str
+    }
+}
+
+fn is_calendar_builtin_name(name: &str) -> bool {
+    matches!(
+        name,
+        "day_of_week"
+            | "is_weekend"
+            | "is_business_day"
+            | "next_business_day"
+            | "prev_business_day"
+            | "add_business_days"
+            | "business_days_between"
+    )
+}
+
+fn lean_extract_calendar_name(arg: Option<&Expr>) -> &str {
+    match arg.map(|e| &e.kind) {
+        Some(ExprKind::Ident(s) | ExprKind::StringLit(s)) => s.as_str(),
+        _ => "USFederal",
+    }
+}
+
+fn extract_single_bounded_date_var(qv: &juris_syntax::ast::QuantVar) -> Option<(i64, i64, String)> {
+    let TypeExpr::Bounded {
+        inner,
+        min,
+        max,
+        inclusive,
+        ..
+    } = &qv.ty
+    else {
+        return None;
+    };
+    if !matches!(inner.as_ref(), TypeExpr::Named(n, _) if n == "Date") {
+        return None;
+    }
+    let (ExprKind::DateLit(lo), ExprKind::DateLit(hi)) = (&min.kind, &max.kind) else {
+        return None;
+    };
+    let lo_day = days_from_civil(*lo);
+    let hi_day = days_from_civil(*hi);
+    let hi_incl = if *inclusive { hi_day } else { hi_day - 1 };
+    Some((lo_day, hi_incl, sanitize_lean_id(&qv.name)))
+}
+
+fn program_uses_calendars_lean(program: &CheckedProgram) -> bool {
+    if !program.calendars.is_empty() {
+        return true;
+    }
+    let mut calls = BTreeSet::new();
+    for r in &program.rules {
+        collect_block_calls(&r.decl.body, &mut calls);
+    }
+    for h in &program.holdings {
+        if let Some(b) = &h.decl.body {
+            collect_block_calls(b, &mut calls);
+        }
+    }
+    for v in &program.verifies {
+        if let VerifyKind::Forall { guard, body, .. } = &v.kind {
+            if let Some(g) = guard {
+                collect_expr_calls(g, &mut calls);
+            }
+            collect_expr_calls(body, &mut calls);
+        }
+    }
+    calls.iter().any(|c| is_calendar_builtin_name(c))
+}
+
+fn infer_program_calendar_year_window(program: &CheckedProgram) -> (i32, i32) {
+    let mut min_y = i32::MAX;
+    let mut max_y = i32::MIN;
+    let mut record_date = |d: DateValue| {
+        min_y = min_y.min(d.year);
+        max_y = max_y.max(d.year);
+    };
+    for v in &program.verifies {
+        if let VerifyKind::Forall { vars, .. } = &v.kind {
+            for qv in vars {
+                if let TypeExpr::Bounded { min, max, .. } = &qv.ty {
+                    if let ExprKind::DateLit(d) = &min.kind {
+                        record_date(*d);
+                    }
+                    if let ExprKind::DateLit(d) = &max.kind {
+                        record_date(*d);
+                    }
+                }
+            }
+        }
+    }
+    if min_y <= max_y {
+        (min_y.saturating_sub(1), max_y.saturating_add(1))
+    } else {
+        (2020, 2035)
+    }
+}
+
+fn emit_lean_int_tree(sorted: &[i64]) -> String {
+    if sorted.is_empty() {
+        return "JurisIntTree.leaf".to_string();
+    }
+    let mid = sorted.len() / 2;
+    let left = emit_lean_int_tree(&sorted[..mid]);
+    let right = emit_lean_int_tree(&sorted[mid + 1..]);
+    let val = if sorted[mid] < 0 {
+        format!("({})", sorted[mid])
+    } else {
+        sorted[mid].to_string()
+    };
+    format!("(JurisIntTree.node {val} {left} {right})")
+}
+
+fn emit_lean_holiday_rule(rule: &HolidayRule) -> String {
+    match rule {
+        HolidayRule::Fixed { month, day, since } => {
+            let s = since.map_or_else(|| "none".to_string(), |y| format!("(some {y})"));
+            format!("JurisHolidayRule.Fixed {month} {day} {s}")
+        }
+        HolidayRule::NthWeekday {
+            month,
+            weekday,
+            nth,
+            day_offset,
+            since,
+        } => {
+            let s = since.map_or_else(|| "none".to_string(), |y| format!("(some {y})"));
+            let off = if *day_offset < 0 {
+                format!("({day_offset})")
+            } else {
+                day_offset.to_string()
+            };
+            format!(
+                "JurisHolidayRule.NthWeekday {month} {} {nth} {off} {s}",
+                weekday.iso_number()
+            )
+        }
+        HolidayRule::LastWeekday {
+            month,
+            weekday,
+            day_offset,
+            since,
+        } => {
+            let s = since.map_or_else(|| "none".to_string(), |y| format!("(some {y})"));
+            let off = if *day_offset < 0 {
+                format!("({day_offset})")
+            } else {
+                day_offset.to_string()
+            };
+            format!(
+                "JurisHolidayRule.LastWeekday {month} {} {off} {s}",
+                weekday.iso_number()
+            )
+        }
+        HolidayRule::SpecificDate(d) => {
+            format!(
+                "JurisHolidayRule.SpecificDate {} {} {}",
+                d.year, d.month, d.day
+            )
+        }
+    }
+}
+
+fn emit_calendar_section_lean(out: &mut String, program: &CheckedProgram) {
+    out.push_str(
+        r"/- Business-day & legal-holiday calendar runtime (total across all Gregorian years;
+   O(log H) balanced BST fast path inside program horizon + exact Hinnant fallback outside). -/
+def jurisDayOfWeek (d : Int) : Int := ((d + 3) % 7) + 1
+def jurisIsWeekend (d : Int) : Bool := decide (jurisDayOfWeek d ≥ 6)
+
+def jurisDaysFromCivil (year month day : Int) : Int :=
+  let y := year - (if month ≤ 2 then 1 else 0)
+  let era := (if y ≥ 0 then y else y - 399) / 400
+  let yoe := y - era * 400
+  let doy := (153 * (month + (if month > 2 then -3 else 9)) + 2) / 5 + day - 1
+  let doe := yoe * 365 + yoe / 4 - yoe / 100 + doy
+  era * 146097 + doe - 719468
+
+def jurisCivilFromDays (z : Int) : Int × Int × Int :=
+  let shifted := z + 719468
+  let era := (if shifted ≥ 0 then shifted else shifted - 146096) / 146097
+  let doe := shifted - era * 146097
+  let yoe := (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
+  let y := yoe + era * 400
+  let doy := doe - (365 * yoe + yoe / 4 - yoe / 100)
+  let mp := (5 * doy + 2) / 153
+  let d := doy - (153 * mp + 2) / 5 + 1
+  let m := mp + (if mp < 10 then 3 else -9)
+  (y + (if m ≤ 2 then 1 else 0), m, d)
+
+def jurisDaysInMonth (year month : Int) : Int :=
+  if month == 1 || month == 3 || month == 5 || month == 7 || month == 8 || month == 10 || month == 12 then 31
+  else if month == 2 then
+    if (year % 4 == 0 && year % 100 != 0) || year % 400 == 0 then 29 else 28
+  else 30
+
+inductive JurisObservedPolicy where
+  | NearestWeekday
+  | MondayIfSunday
+  | None
+  deriving DecidableEq
+
+inductive JurisHolidayRule where
+  | Fixed (month day : Int) (since : Option Int)
+  | NthWeekday (month weekday nth dayOffset : Int) (since : Option Int)
+  | LastWeekday (month weekday dayOffset : Int) (since : Option Int)
+  | SpecificDate (year month day : Int)
+  deriving DecidableEq
+
+inductive JurisIntTree where
+  | leaf
+  | node (v : Int) (l r : JurisIntTree)
+
+def JurisIntTree.mem (x : Int) : JurisIntTree → Bool
+  | .leaf => false
+  | .node v l r =>
+    if x == v then true
+    else if x < v then l.mem x
+    else r.mem x
+
+def jurisApplyObserved (z : Int) (obs : JurisObservedPolicy) : Int :=
+  let wd := jurisDayOfWeek z
+  match obs with
+  | .NearestWeekday => if wd == 6 then z - 1 else if wd == 7 then z + 1 else z
+  | .MondayIfSunday => if wd == 7 then z + 1 else z
+  | .None => z
+
+def jurisEvalHoliday (rule : JurisHolidayRule) (year : Int) (obs : JurisObservedPolicy) : Option Int :=
+  match rule with
+  | .Fixed m d since =>
+    if since.any (fun s => year < s) || d < 1 || d > jurisDaysInMonth year m then none
+    else some (jurisApplyObserved (jurisDaysFromCivil year m d) obs)
+  | .NthWeekday m wd nth off since =>
+    if since.any (fun s => year < s) || nth < 1 then none
+    else
+      let firstWd := jurisDayOfWeek (jurisDaysFromCivil year m 1)
+      let delta := (wd - firstWd) % 7
+      let dayNum := 1 + delta + (nth - 1) * 7
+      if dayNum > jurisDaysInMonth year m then none
+      else some (jurisDaysFromCivil year m dayNum + off)
+  | .LastWeekday m wd off since =>
+    if since.any (fun s => year < s) then none
+    else
+      let dim := jurisDaysInMonth year m
+      let lastWd := jurisDayOfWeek (jurisDaysFromCivil year m dim)
+      let back := (lastWd - wd) % 7
+      some (jurisDaysFromCivil year m (dim - back) + off)
+  | .SpecificDate y m d =>
+    if y == year then some (jurisDaysFromCivil y m d) else none
+
+def jurisIsHolidayDynamic (obs : JurisObservedPolicy) (rules : List JurisHolidayRule) (z : Int) : Bool :=
+  let (y, _, _) := jurisCivilFromDays z
+  [y - 1, y, y + 1].any (fun py => rules.any (fun r => jurisEvalHoliday r py obs == some z))
+
+def jurisNextBusinessDayAux (isBday : Int → Bool) (d : Int) : Nat → Int
+  | 0 => d
+  | fuel + 1 => if isBday d then d else jurisNextBusinessDayAux isBday (d + 1) fuel
+
+def jurisPrevBusinessDayAux (isBday : Int → Bool) (d : Int) : Nat → Int
+  | 0 => d
+  | fuel + 1 => if isBday d then d else jurisPrevBusinessDayAux isBday (d - 1) fuel
+
+theorem jurisNextBusinessDayAux_ge (isBday : Int → Bool) (d : Int) (fuel : Nat) :
+    d ≤ jurisNextBusinessDayAux isBday d fuel := by
+  induction fuel generalizing d with
+  | zero => exact Int.le_refl d
+  | succ n ih =>
+    unfold jurisNextBusinessDayAux
+    split
+    · exact Int.le_refl d
+    · exact Int.le_trans (by omega) (ih (d + 1))
+
+theorem jurisPrevBusinessDayAux_le (isBday : Int → Bool) (d : Int) (fuel : Nat) :
+    jurisPrevBusinessDayAux isBday d fuel ≤ d := by
+  induction fuel generalizing d with
+  | zero => exact Int.le_refl d
+  | succ n ih =>
+    unfold jurisPrevBusinessDayAux
+    split
+    · exact Int.le_refl d
+    · exact Int.le_trans (ih (d - 1)) (by omega)
+
+def jurisStepBusinessDays (isBday : Int → Bool) (step : Int) (z : Int) (rem : Nat) : Nat → Int
+  | 0 => z
+  | fuel + 1 =>
+    if rem == 0 then z
+    else
+      let nz := z + step
+      if isBday nz then jurisStepBusinessDays isBday step nz (rem - 1) fuel
+      else jurisStepBusinessDays isBday step nz rem fuel
+
+def jurisAddBusinessDaysAux (isBday : Int → Bool) (d n : Int) : Int :=
+  if n == 0 then d
+  else if n > 0 then
+    let k := n.toNat
+    jurisStepBusinessDays isBday 1 d k (k * 8 + 32)
+  else
+    let k := (-n).toNat
+    jurisStepBusinessDays isBday (-1) d k (k * 8 + 32)
+
+def jurisCountBusinessDaysRange (isBday : Int → Bool) (cur : Int) : Nat → Int → Int
+  | 0, acc => acc
+  | n + 1, acc =>
+    let nextAcc := if isBday cur then acc + 1 else acc
+    jurisCountBusinessDaysRange isBday (cur + 1) n nextAcc
+
+def jurisBusinessDaysBetweenAux (isBday : Int → Bool) (a b : Int) : Int :=
+  if a == b then 0
+  else if b > a then
+    jurisCountBusinessDaysRange isBday (a + 1) (b - a).toNat 0
+  else
+    -(jurisCountBusinessDaysRange isBday (b + 1) (a - b).toNat 0)
+
+def jurisCheckIntRangeBisect (p : Int → Bool) (lo : Int) (count : Nat) : Nat → Bool
+  | 0 => if count = 0 then true else p lo
+  | fuel + 1 =>
+    if count = 0 then true
+    else if count = 1 then p lo
+    else
+      let half := count / 2
+      jurisCheckIntRangeBisect p lo half fuel &&
+      jurisCheckIntRangeBisect p (lo + (half : Int)) (count - half) fuel
+
+theorem jurisCheckIntRangeBisect_sound (p : Int → Bool) (fuel : Nat) :
+    ∀ (lo : Int) (count : Nat), count ≤ 2 ^ fuel →
+    jurisCheckIntRangeBisect p lo count fuel = true →
+    ∀ k : Nat, k < count → p (lo + (k : Int)) = true := by
+  induction fuel with
+  | zero =>
+    intro lo count hbound h k hk
+    unfold jurisCheckIntRangeBisect at h
+    have hcount : count = 1 := by
+      have : count ≤ 1 := by simpa using hbound
+      omega
+    have hk0 : k = 0 := by omega
+    subst hcount; subst hk0
+    simpa using h
+  | succ f ih =>
+    intro lo count hbound h k hk
+    have h2 : count ≤ 2 * 2 ^ f := by
+      rw [Nat.pow_succ'] at hbound
+      exact hbound
+    unfold jurisCheckIntRangeBisect at h
+    split at h
+    · omega
+    · split at h
+      · have hk0 : k = 0 := by omega
+        subst hk0
+        simpa using h
+      · rw [Bool.and_eq_true] at h
+        by_cases hlt : k < count / 2
+        · exact ih lo (count / 2) (by omega) h.1 k hlt
+        · have hsub := ih (lo + ((count / 2 : Nat) : Int)) (count - count / 2) (by omega) h.2 (k - count / 2) (by omega)
+          have heq : lo + ((count / 2 : Nat) : Int) + (((k - count / 2 : Nat) : Int)) = lo + (k : Int) := by
+            omega
+          rw [heq] at hsub
+          exact hsub
+
+theorem jurisForallIntRange_bisect (lo hi : Int) (p : Int → Bool) (fuel : Nat)
+    (hbound : Int.toNat (hi - lo + 1) ≤ 2 ^ fuel)
+    (h : jurisCheckIntRangeBisect p lo (Int.toNat (hi - lo + 1)) fuel = true) :
+    ∀ d : Int, lo ≤ d → d ≤ hi → p d = true := by
+  intro d hlo hhi
+  have hk : Int.toNat (d - lo) < Int.toNat (hi - lo + 1) := by omega
+  have hp := jurisCheckIntRangeBisect_sound p fuel lo (Int.toNat (hi - lo + 1)) hbound h (Int.toNat (d - lo)) hk
+  have hcast : ((Int.toNat (d - lo) : Nat) : Int) = d - lo := Int.toNat_of_nonneg (by omega)
+  have heq : lo + ((Int.toNat (d - lo) : Nat) : Int) = d := by omega
+  rw [heq] at hp
+  exact hp
+
+",
+    );
+
+    let (win_lo_y, win_hi_y) = infer_program_calendar_year_window(program);
+    let win_lo_day = days_from_civil(DateValue {
+        year: win_lo_y,
+        month: 1,
+        day: 1,
+    });
+    let win_hi_day = days_from_civil(DateValue {
+        year: win_hi_y,
+        month: 12,
+        day: 31,
+    });
+
+    let mut cals: Vec<ResolvedCalendar> = Vec::new();
+    for bname in BUILTIN_CALENDAR_NAMES {
+        if let Some(c) = builtin_calendar(bname) {
+            cals.push(c);
+        }
+    }
+    for c in program.calendars.values() {
+        cals.push(c.clone());
+    }
+
+    for cal in &cals {
+        let cid = sanitize_lean_id(&cal.name);
+        let wk_check = if cal.weekends.len() == 2
+            && cal.weekends.contains(&juris_syntax::ast::Weekday::Saturday)
+            && cal.weekends.contains(&juris_syntax::ast::Weekday::Sunday)
+        {
+            "decide (jurisDayOfWeek d < 6)".to_string()
+        } else if cal.weekends.is_empty() {
+            "true".to_string()
+        } else {
+            let wks: Vec<String> = cal
+                .weekends
+                .iter()
+                .map(|w| w.iso_number().to_string())
+                .collect();
+            format!("!([{}].contains (jurisDayOfWeek d))", wks.join(", "))
+        };
+        let streak = max_non_business_streak(cal, win_lo_y, win_hi_y);
+        let fuel = streak.saturating_add(4).clamp(10, 32);
+
+        if cal.holidays.is_empty() {
+            let _ = writeln!(
+                out,
+                "def jurisCal_{cid}_isBusinessDay (d : Int) : Bool := {wk_check}"
+            );
+        } else {
+            let holidays = holiday_epoch_days_in_range(cal, win_lo_y, win_hi_y);
+            let bst = emit_lean_int_tree(&holidays);
+            let obs = match cal.observed {
+                ObservedPolicy::NearestWeekday => "JurisObservedPolicy.NearestWeekday",
+                ObservedPolicy::MondayIfSunday => "JurisObservedPolicy.MondayIfSunday",
+                ObservedPolicy::None => "JurisObservedPolicy.None",
+            };
+            let rules_lean: Vec<String> = cal.holidays.iter().map(emit_lean_holiday_rule).collect();
+            let _ = writeln!(
+                out,
+                "def jurisCal_{cid}_holidayTree : JurisIntTree := {bst}"
+            );
+            let _ = writeln!(
+                out,
+                "def jurisCal_{cid}_holidayRules : List JurisHolidayRule := [{}]",
+                rules_lean.join(", ")
+            );
+            let _ = writeln!(
+                out,
+                "def jurisCal_{cid}_isBusinessDay (d : Int) : Bool :=\n  {wk_check} && !(if {win_lo_day} ≤ d && d ≤ {win_hi_day} then jurisCal_{cid}_holidayTree.mem d else jurisIsHolidayDynamic {obs} jurisCal_{cid}_holidayRules d)"
+            );
+        }
+        let _ = writeln!(
+            out,
+            "def jurisCal_{cid}_nextBusinessDay (d : Int) : Int := jurisNextBusinessDayAux jurisCal_{cid}_isBusinessDay d {fuel}"
+        );
+        let _ = writeln!(
+            out,
+            "def jurisCal_{cid}_prevBusinessDay (d : Int) : Int := jurisPrevBusinessDayAux jurisCal_{cid}_isBusinessDay d {fuel}"
+        );
+        let _ = writeln!(
+            out,
+            "def jurisCal_{cid}_addBusinessDays (d n : Int) : Int := jurisAddBusinessDaysAux jurisCal_{cid}_isBusinessDay d n"
+        );
+        let _ = writeln!(
+            out,
+            "def jurisCal_{cid}_businessDaysBetween (a b : Int) : Int := jurisBusinessDaysBetweenAux jurisCal_{cid}_isBusinessDay a b"
+        );
+        let _ = writeln!(
+            out,
+            "theorem jurisCal_{cid}_nextBusinessDay_ge (d : Int) : d ≤ jurisCal_{cid}_nextBusinessDay d := jurisNextBusinessDayAux_ge jurisCal_{cid}_isBusinessDay d {fuel}"
+        );
+        let _ = writeln!(
+            out,
+            "grind_pattern jurisCal_{cid}_nextBusinessDay_ge => jurisCal_{cid}_nextBusinessDay d"
+        );
+        let _ = writeln!(
+            out,
+            "theorem jurisCal_{cid}_prevBusinessDay_le (d : Int) : jurisCal_{cid}_prevBusinessDay d ≤ d := jurisPrevBusinessDayAux_le jurisCal_{cid}_isBusinessDay d {fuel}"
+        );
+        let _ = writeln!(
+            out,
+            "grind_pattern jurisCal_{cid}_prevBusinessDay_le => jurisCal_{cid}_prevBusinessDay d\n"
+        );
     }
 }
 
@@ -3793,6 +4403,55 @@ verify "No zombies" { no_zombie_precedent }
                 !report.verified,
                 "Lean 4 kernel MUST fail `decide` when zombie_rule follows overruled old_case!"
             );
+        }
+    }
+
+    #[test]
+    fn lean4_verifies_business_day_calendars_rollover_and_counting() {
+        let src = r#"
+calendar OregonAgency extends USFederal {
+    observed: NearestWeekday;
+    holidays: [nth_weekday(11, Thursday, 4) + 1];
+    exclude: [nth_weekday(10, Monday, 2)];
+}
+
+pure rule federal_filing_due(d: Date) -> Date {
+    next_business_day(d + 30.days, USFederal)
+}
+
+verify "USFederal rollover always lands on a business day >= d across all of 2026" {
+    forall d: Date in 2026-01-01..=2026-12-31 {
+        next_business_day(d, USFederal) >= d
+        && is_business_day(next_business_day(d, USFederal), USFederal)
+        && prev_business_day(d, USFederal) <= d
+        && is_business_day(prev_business_day(d, USFederal), USFederal)
+    }
+}
+
+verify "OregonAgency +5 business days round-trips cleanly across all of 2026" {
+    forall d: Date in 2026-01-01..=2026-12-31 where is_business_day(d, OregonAgency) {
+        business_days_between(d, add_business_days(d, 5, OregonAgency), OregonAgency) == 5
+    }
+}
+
+verify "Unbounded rollover is always >= input date for every integer date" {
+    forall d: Date {
+        next_business_day(d, USFederal) >= d && prev_business_day(d, USFederal) <= d
+    }
+}
+"#;
+        let prog = parse_source(src, "lean_bdays.law").unwrap();
+        let checked = check_program(&prog).unwrap();
+        let lean = export_lean4(&checked);
+        assert!(lean.contains("jurisCal_OregonAgency_isBusinessDay"));
+        let report = verify_lean4(&lean);
+        if report.lean_available {
+            assert!(
+                report.verified,
+                "Lean 4.36 MUST kernel-verify all 3 business-day theorems with 0 sorrys!\nerrors: {:?}\nwarnings: {:?}",
+                report.errors, report.warnings
+            );
+            assert_eq!(report.sorry_count, 0);
         }
     }
 }

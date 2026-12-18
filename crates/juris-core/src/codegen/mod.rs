@@ -389,8 +389,9 @@ impl<'a> TypeEnv<'a> {
             },
             ExprKind::Call { callee, args } => match &callee.kind {
                 ExprKind::Ident(name) => match name.as_str() {
-                    "len" | "days_between" => Ty::Int,
-                    "any" | "all" | "contains_key" => Ty::Bool,
+                    "len" | "days_between" | "day_of_week" | "business_days_between" => Ty::Int,
+                    "any" | "all" | "contains_key" | "is_weekend" | "is_business_day" => Ty::Bool,
+                    "next_business_day" | "prev_business_day" | "add_business_days" => Ty::Date,
                     "min" | "max" | "clamp" | "abs" | "round_half_up" | "floor_dollars"
                     | "ceil_dollars" | "filter" | "insert" => {
                         args.first().map_or(Ty::Any, |a| self.infer_expr(a))
@@ -530,4 +531,121 @@ pub(crate) fn rule_doc_summary(rule: &CheckedRule) -> String {
         "{cite}Authority: {} | Domain: {} | {purity}{eff}",
         rule.authority, rule.domain
     )
+}
+
+/// Extract the calendar name literal for codegen from an optional calendar argument (`Ident` or `StringLit`).
+pub(crate) fn extract_calendar_literal(arg: Option<&Expr>) -> &str {
+    match arg.map(|e| &e.kind) {
+        Some(ExprKind::Ident(s) | ExprKind::StringLit(s)) => s.as_str(),
+        _ => "USFederal",
+    }
+}
+
+/// Return all built-in + program-declared calendars in deterministic order.
+pub(crate) fn all_program_calendars(
+    program: &CheckedProgram,
+) -> Vec<crate::calendar::ResolvedCalendar> {
+    let mut out = Vec::new();
+    for name in crate::calendar::BUILTIN_CALENDAR_NAMES {
+        if let Some(cal) = crate::calendar::builtin_calendar(name) {
+            out.push(cal);
+        }
+    }
+    for cal in program.calendars.values() {
+        out.push(cal.clone());
+    }
+    out
+}
+
+/// Return `true` if `program` declares any `calendar` or any active rule calls a business-day / weekday built-in.
+pub(crate) fn program_uses_calendars(
+    program: &CheckedProgram,
+    active_rules: &[&CheckedRule],
+) -> bool {
+    if !program.calendars.is_empty() {
+        return true;
+    }
+    active_rules
+        .iter()
+        .any(|r| block_uses_calendar_builtins(&r.decl.body))
+}
+
+fn block_uses_calendar_builtins(block: &juris_syntax::ast::Block) -> bool {
+    block.stmts.iter().any(|s| match s {
+        juris_syntax::ast::Stmt::Let { value, .. }
+        | juris_syntax::ast::Stmt::Return { value, .. } => expr_uses_calendar_builtins(value),
+        juris_syntax::ast::Stmt::Require {
+            cond, else_expr, ..
+        } => expr_uses_calendar_builtins(cond) || expr_uses_calendar_builtins(else_expr),
+        juris_syntax::ast::Stmt::Expr { expr, .. } => expr_uses_calendar_builtins(expr),
+    }) || block
+        .tail
+        .as_deref()
+        .is_some_and(expr_uses_calendar_builtins)
+}
+
+fn expr_uses_calendar_builtins(expr: &Expr) -> bool {
+    match &expr.kind {
+        ExprKind::Call { callee, args } => {
+            if let ExprKind::Ident(n) = &callee.kind
+                && matches!(
+                    n.as_str(),
+                    "day_of_week"
+                        | "is_weekend"
+                        | "is_business_day"
+                        | "next_business_day"
+                        | "prev_business_day"
+                        | "add_business_days"
+                        | "business_days_between"
+                )
+            {
+                return true;
+            }
+            expr_uses_calendar_builtins(callee) || args.iter().any(expr_uses_calendar_builtins)
+        }
+        ExprKind::Unary { expr: inner, .. } => expr_uses_calendar_builtins(inner),
+        ExprKind::Binary { left, right, .. } => {
+            expr_uses_calendar_builtins(left) || expr_uses_calendar_builtins(right)
+        }
+        ExprKind::If {
+            cond,
+            then_branch,
+            else_branch,
+        } => {
+            expr_uses_calendar_builtins(cond)
+                || block_uses_calendar_builtins(then_branch)
+                || else_branch
+                    .as_deref()
+                    .is_some_and(expr_uses_calendar_builtins)
+        }
+        ExprKind::Match { scrutinee, arms } => {
+            expr_uses_calendar_builtins(scrutinee)
+                || arms.iter().any(|a| expr_uses_calendar_builtins(&a.body))
+        }
+        ExprKind::Block(b) => block_uses_calendar_builtins(b),
+        ExprKind::ListLit(xs) => xs.iter().any(expr_uses_calendar_builtins),
+        ExprKind::MapLit(es) => es
+            .iter()
+            .any(|(k, v)| expr_uses_calendar_builtins(k) || expr_uses_calendar_builtins(v)),
+        ExprKind::StructLit { fields, .. } => {
+            fields.iter().any(|(_, v)| expr_uses_calendar_builtins(v))
+        }
+        ExprKind::FieldAccess { target, .. } => expr_uses_calendar_builtins(target),
+        ExprKind::Index { target, index } => {
+            expr_uses_calendar_builtins(target) || expr_uses_calendar_builtins(index)
+        }
+        ExprKind::InList { item, list } => {
+            expr_uses_calendar_builtins(item) || expr_uses_calendar_builtins(list)
+        }
+        ExprKind::Lambda { body, .. } => expr_uses_calendar_builtins(body),
+        ExprKind::Presumed {
+            default_expr,
+            rebuttal,
+            ..
+        } => expr_uses_calendar_builtins(default_expr) || expr_uses_calendar_builtins(rebuttal),
+        ExprKind::Discretionary(d) => d.safe_harbors.iter().any(|sh| {
+            expr_uses_calendar_builtins(&sh.condition) || expr_uses_calendar_builtins(&sh.result)
+        }),
+        _ => false,
+    }
 }

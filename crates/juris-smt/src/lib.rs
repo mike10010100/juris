@@ -1351,4 +1351,89 @@ verify "Ceiling respected across full domain" { preemption_sound }
             rep.results[0]
         );
     }
+
+    #[test]
+    fn z3_verifies_business_day_rollover_counting_and_holiday_divergence() {
+        let src = r#"
+calendar OregonAgency extends USFederal {
+    observed: NearestWeekday;
+    holidays: [nth_weekday(11, Thursday, 4) + 1];
+    exclude: [nth_weekday(10, Monday, 2)];
+}
+
+verify "USFederal rollover always lands on a business day >= d in 2026" {
+    forall d: Date in 2026-01-01..=2026-12-31 {
+        next_business_day(d, USFederal) >= d
+        && is_business_day(next_business_day(d, USFederal), USFederal)
+        && prev_business_day(d, USFederal) <= d
+        && is_business_day(prev_business_day(d, USFederal), USFederal)
+    }
+}
+
+verify "OregonAgency +5 business days round-trips via business_days_between in 2026" {
+    forall d: Date in 2026-01-01..=2026-12-31 where is_business_day(d, OregonAgency) {
+        business_days_between(d, add_business_days(d, 5, OregonAgency), OregonAgency) == 5
+    }
+}
+
+verify "False claim: USFederal and USBanking agree on July 1-6, 2026" {
+    forall d: Date in 2026-07-01..=2026-07-06 {
+        is_business_day(d, USFederal) == is_business_day(d, USBanking)
+    }
+}
+
+verify "Unbounded Date rollover reports bounded calendar horizon caveat" {
+    forall d: Date {
+        next_business_day(d, USFederal) >= d
+    }
+}
+"#;
+        let prog = check_program(&parse_source(src, "z3_bdays.law").unwrap()).unwrap();
+        let rep = verify_program(&prog);
+        assert_eq!(rep.results.len(), 4);
+        assert_eq!(
+            rep.results[0].outcome,
+            VerifyOutcome::Proved,
+            "expected USFederal rollover proved: {:?}",
+            rep.results[0]
+        );
+        assert!(
+            !rep.results[0].summary.contains("bounded calendar horizon"),
+            "bounded Date in 2026 should have zero calendar-horizon caveat: {}",
+            rep.results[0].summary
+        );
+        assert_eq!(
+            rep.results[1].outcome,
+            VerifyOutcome::Proved,
+            "expected OregonAgency +5 round-trip proved: {:?}",
+            rep.results[1]
+        );
+        assert_eq!(
+            rep.results[2].outcome,
+            VerifyOutcome::CounterexampleFound,
+            "expected Z3 to catch 2026-07-03 USFederal vs USBanking divergence: {:?}",
+            rep.results[2]
+        );
+        assert_eq!(
+            rep.results[2]
+                .counterexample
+                .as_ref()
+                .and_then(|ce| ce.get("d"))
+                .map(String::as_str),
+            Some("2026-07-03"),
+            "expected counterexample date 2026-07-03: {:?}",
+            rep.results[2].counterexample
+        );
+        assert_eq!(
+            rep.results[3].outcome,
+            VerifyOutcome::Proved,
+            "expected unbounded rollover >= d proved: {:?}",
+            rep.results[3]
+        );
+        assert!(
+            rep.results[3].summary.contains("bounded calendar horizon"),
+            "unbounded Date holiday query must surface honest bounded-horizon caveat: {}",
+            rep.results[3].summary
+        );
+    }
 }

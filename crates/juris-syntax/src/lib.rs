@@ -608,4 +608,80 @@ $0.00
             "expected >= 20 showcase files tested, got {checked_files}"
         );
     }
+
+    #[test]
+    fn parses_and_formats_business_day_calendars_and_deontic_rollovers() {
+        let src = r#"
+#[cite("ORS 187.010")]
+calendar OregonAgency extends USFederal {
+    observed: NearestWeekday;
+    holidays: [
+        nth_weekday(11, Thursday, 4) + 1,
+        date(2026-12-24),
+    ];
+    exclude: [
+        nth_weekday(10, Monday, 2),
+    ];
+}
+
+party Tenant, Landlord;
+deontic RolloverLease(tenant: Party, rent: Money<USD>) {
+    obligation pay_rent:
+        bearer tenant
+        must Pay(rent) within 5.days of MonthStart rollover OregonAgency;
+    obligation respond_notice:
+        bearer tenant
+        must Respond within 3.business_days(OregonAgency) of NoticeReceived;
+    obligation wire_clear:
+        bearer tenant
+        must Settle within 10.days of InvoiceDate rollover prev USBanking;
+}
+"#;
+        let prog = parse_source(src, "cal.law").unwrap();
+        assert_eq!(prog.items.len(), 3);
+        let ast::Item::Calendar(cal) = &prog.items[0] else {
+            panic!("expected Calendar item");
+        };
+        assert_eq!(cal.name, "OregonAgency");
+        assert_eq!(cal.extends.as_deref(), Some("USFederal"));
+        assert_eq!(cal.observed, Some(ast::ObservedPolicy::NearestWeekday));
+        assert_eq!(cal.holidays.len(), 2);
+        assert_eq!(cal.exclude.len(), 1);
+        assert_eq!(
+            cal.holidays[0],
+            ast::HolidayRule::NthWeekday {
+                month: 11,
+                weekday: ast::Weekday::Thursday,
+                nth: 4,
+                day_offset: 1,
+                since: None,
+            }
+        );
+
+        let ast::Item::Deontic(d) = &prog.items[2] else {
+            panic!("expected Deontic item");
+        };
+        let dl0 = d.clauses[0].deadline.as_ref().unwrap();
+        assert_eq!(
+            dl0.rollover,
+            Some((
+                ast::DeadlineRollover::NextBusinessDay,
+                "OregonAgency".to_string()
+            ))
+        );
+        let dl1 = d.clauses[1].deadline.as_ref().unwrap();
+        assert_eq!(dl1.business_days_calendar.as_deref(), Some("OregonAgency"));
+        let dl2 = d.clauses[2].deadline.as_ref().unwrap();
+        assert_eq!(
+            dl2.rollover,
+            Some((
+                ast::DeadlineRollover::PrevBusinessDay,
+                "USBanking".to_string()
+            ))
+        );
+
+        let f1 = format_source(src, "cal.law").unwrap();
+        let f2 = format_source(&f1, "cal.law").unwrap();
+        assert_eq!(f1, f2, "calendar & rollover formatting must be idempotent");
+    }
 }

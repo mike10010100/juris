@@ -97,7 +97,8 @@ jobs:
             examples/12_case_law_precedent_and_loophole_hunt \
             examples/13_preemption_ambiguity_and_hohfeldian/preemption_ambiguity_delegation.law.md \
             examples/14_federal_snap_eligibility/snap_2026_eligibility.law.md \
-            examples/15_ttb_cola_label_approval/ttb_cola_malt_beverage.law.md; do
+            examples/15_ttb_cola_label_approval/ttb_cola_malt_beverage.law.md \
+            examples/16_business_day_deadlines/business_day_deadlines.law.md; do
             ./target/release/juris check "$f"
             ./target/release/juris audit "$f"
             ./target/release/juris verify "$f"
@@ -136,6 +137,12 @@ jobs:
           ./target/release/juris test examples/14_federal_snap_eligibility/snap_2026_eligibility.law.md
           ./target/release/juris test examples/15_ttb_cola_label_approval/ttb_cola_malt_beverage.law.md
           ./target/release/juris exposure examples/15_ttb_cola_label_approval/ttb_cola_malt_beverage.law.md
+          ./target/release/juris test examples/16_business_day_deadlines/business_day_deadlines.law.md
+          ./target/release/juris simulate examples/16_business_day_deadlines/business_day_deadlines.law.md \
+            --contract CommercialRolloverLease \
+            --params '{"tenant": "Alice", "landlord": "Landlord", "rent": "$2000.00"}' \
+            --events @examples/16_business_day_deadlines/events_rollover.json \
+            --horizon 2026-12-15
           ./target/release/juris graph examples/12_case_law_precedent_and_loophole_hunt
           ./target/release/juris hunt examples/12_case_law_precedent_and_loophole_hunt/loophole_hunt_crucible.law.md --max-domain 500000
           ./target/release/juris hunt examples/08_us_tax_benefit_cliff_stack/juris.toml --rule irc_32_eitc --max-domain 200000

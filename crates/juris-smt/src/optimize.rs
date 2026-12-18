@@ -446,7 +446,14 @@ fn decl_objective_is_int(program: &CheckedProgram, expr: &juris_syntax::ast::Exp
     match &expr.kind {
         ExprKind::IntLit(_) | ExprKind::DurationLit { .. } => true,
         ExprKind::Call { callee, .. } => match &callee.kind {
-            ExprKind::Ident(n) if n == "len" || n == "days_between" => true,
+            ExprKind::Ident(n)
+                if matches!(
+                    n.as_str(),
+                    "len" | "days_between" | "day_of_week" | "business_days_between"
+                ) =>
+            {
+                true
+            }
             ExprKind::Ident(n) => program
                 .rules
                 .iter()

@@ -845,7 +845,8 @@ impl AliasResolver<'_> {
                 | Item::Authority(_)
                 | Item::Domain(_)
                 | Item::Adjudicator(_)
-                | Item::Party(_) => {}
+                | Item::Party(_)
+                | Item::Calendar(_) => {}
             }
         }
     }

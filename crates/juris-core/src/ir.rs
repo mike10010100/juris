@@ -1,3 +1,4 @@
+use crate::calendar::{ResolvedCalendar, builtin_calendar};
 use crate::manifest::PackageSummary;
 use crate::types::Ty;
 use juris_syntax::ast::{
@@ -54,6 +55,10 @@ pub struct CheckedProgram {
     pub adjudicators: BTreeSet<String>,
     /// Declared legal party constants.
     pub parties: BTreeSet<String>,
+    /// Resolved custom business-day calendars declared in this program (built-ins `Weekdays`,
+    /// `USFederal`, and `USBanking` are always available via [`CheckedProgram::resolve_calendar`]).
+    #[serde(default)]
+    pub calendars: BTreeMap<String, ResolvedCalendar>,
     /// Checked statutory and fixpoint rules.
     pub rules: Vec<CheckedRule>,
     /// Checked competing statutory interpretations.
@@ -374,5 +379,14 @@ impl CheckedProgram {
             .iter()
             .flat_map(|r| r.discretionary_sites.iter())
             .collect()
+    }
+
+    /// Resolve a business-day calendar by name (checking declared `calendar` blocks first,
+    /// then built-in presets `Weekdays`, `USFederal`, and `USBanking`).
+    pub fn resolve_calendar(&self, name: &str) -> Option<ResolvedCalendar> {
+        self.calendars
+            .get(name)
+            .cloned()
+            .or_else(|| builtin_calendar(name))
     }
 }

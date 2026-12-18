@@ -1,11 +1,13 @@
 use crate::codegen::{
-    TypeEnv, clean_num_str, duration_to_hours, escape_str, is_scaled_ty, percent_to_decimal_str,
+    TypeEnv, all_program_calendars, clean_num_str, duration_to_hours, escape_str,
+    extract_calendar_literal, is_scaled_ty, percent_to_decimal_str, program_uses_calendars,
     rule_doc_summary,
 };
 use crate::ir::{CheckedProgram, CheckedRule, EnumInfo, StructInfo};
 use crate::types::Ty;
 use juris_syntax::ast::{
-    BinaryOp, Block, DiscretionaryExpr, Expr, ExprKind, MatchArm, Pattern, Stmt, UnaryOp,
+    BinaryOp, Block, DiscretionaryExpr, Expr, ExprKind, HolidayRule, MatchArm, ObservedPolicy,
+    Pattern, Stmt, UnaryOp,
 };
 use std::collections::BTreeSet;
 use std::fmt::Write as _;
@@ -133,6 +135,9 @@ pub fn emit_python(program: &CheckedProgram, active_rules: &[&CheckedRule]) -> S
     );
     out.push('\n');
     out.push_str(PY_PRELUDE);
+    if program_uses_calendars(program, active_rules) {
+        emit_calendar_runtime_py(&mut out, program);
+    }
 
     let tagged_enums: BTreeSet<&str> = program
         .enums
@@ -660,6 +665,54 @@ impl PyEmitter<'_> {
     }
 
     fn emit_call_py(&mut self, callee: &Expr, args: &[Expr]) -> String {
+        if let ExprKind::Ident(name) = &callee.kind {
+            match name.as_str() {
+                "day_of_week" if args.len() == 1 => {
+                    return format!("_juris_day_of_week({})", self.emit_expr(&args[0]));
+                }
+                "is_weekend" if args.len() == 1 => {
+                    return format!("_juris_is_weekend({})", self.emit_expr(&args[0]));
+                }
+                "is_business_day" if !args.is_empty() => {
+                    let cal = escape_str(extract_calendar_literal(args.get(1)));
+                    return format!(
+                        "_juris_is_business_day({}, \"{cal}\")",
+                        self.emit_expr(&args[0])
+                    );
+                }
+                "next_business_day" if !args.is_empty() => {
+                    let cal = escape_str(extract_calendar_literal(args.get(1)));
+                    return format!(
+                        "_juris_next_business_day({}, \"{cal}\")",
+                        self.emit_expr(&args[0])
+                    );
+                }
+                "prev_business_day" if !args.is_empty() => {
+                    let cal = escape_str(extract_calendar_literal(args.get(1)));
+                    return format!(
+                        "_juris_prev_business_day({}, \"{cal}\")",
+                        self.emit_expr(&args[0])
+                    );
+                }
+                "add_business_days" if args.len() >= 2 => {
+                    let cal = escape_str(extract_calendar_literal(args.get(2)));
+                    return format!(
+                        "_juris_add_business_days({}, {}, \"{cal}\")",
+                        self.emit_expr(&args[0]),
+                        self.emit_expr(&args[1])
+                    );
+                }
+                "business_days_between" if args.len() >= 2 => {
+                    let cal = escape_str(extract_calendar_literal(args.get(2)));
+                    return format!(
+                        "_juris_business_days_between({}, {}, \"{cal}\")",
+                        self.emit_expr(&args[0]),
+                        self.emit_expr(&args[1])
+                    );
+                }
+                _ => {}
+            }
+        }
         let rendered_args: Vec<String> = args.iter().map(|a| self.emit_expr(a)).collect();
         match &callee.kind {
             ExprKind::Ident(name) => {
@@ -768,4 +821,183 @@ fn emit_rule_py(
         helpers: Vec::new(),
     };
     emitter.emit_block_stmts(&rule.decl.body, 4, out, true);
+}
+
+fn emit_calendar_runtime_py(out: &mut String, program: &CheckedProgram) {
+    out.push_str("\n# Business-day & legal-holiday calendar runtime\n");
+    out.push_str("_JURIS_CALENDARS: dict[str, tuple[set[int], str, list[tuple[Any, ...]]]] = {\n");
+    for cal in all_program_calendars(program) {
+        let weekends: Vec<String> = cal
+            .weekends
+            .iter()
+            .map(|w| w.iso_number().to_string())
+            .collect();
+        let obs = match cal.observed {
+            ObservedPolicy::NearestWeekday => "NearestWeekday",
+            ObservedPolicy::MondayIfSunday => "MondayIfSunday",
+            ObservedPolicy::None => "None",
+        };
+        let mut rules_py = Vec::new();
+        for rule in &cal.holidays {
+            match rule {
+                HolidayRule::Fixed { month, day, since } => {
+                    let s = since.map_or_else(|| "None".to_string(), |y| y.to_string());
+                    rules_py.push(format!("(\"fixed\", {month}, {day}, {s})"));
+                }
+                HolidayRule::NthWeekday {
+                    month,
+                    weekday,
+                    nth,
+                    day_offset,
+                    since,
+                } => {
+                    let s = since.map_or_else(|| "None".to_string(), |y| y.to_string());
+                    rules_py.push(format!(
+                        "(\"nth\", {month}, {}, {nth}, {day_offset}, {s})",
+                        weekday.iso_number()
+                    ));
+                }
+                HolidayRule::LastWeekday {
+                    month,
+                    weekday,
+                    day_offset,
+                    since,
+                } => {
+                    let s = since.map_or_else(|| "None".to_string(), |y| y.to_string());
+                    rules_py.push(format!(
+                        "(\"last\", {month}, {}, {day_offset}, {s})",
+                        weekday.iso_number()
+                    ));
+                }
+                HolidayRule::SpecificDate(d) => {
+                    rules_py.push(format!("(\"date\", {}, {}, {})", d.year, d.month, d.day));
+                }
+            }
+        }
+        let wk_set = if weekends.is_empty() {
+            "set()".to_string()
+        } else {
+            format!("{{{}}}", weekends.join(", "))
+        };
+        let _ = writeln!(
+            out,
+            "    \"{}\": ({wk_set}, \"{obs}\", [{}]),",
+            escape_str(&cal.name),
+            rules_py.join(", ")
+        );
+    }
+    out.push_str("}\n");
+    out.push_str(
+        r#"
+
+def _juris_days_in_month(year: int, month: int) -> int:
+    if month in (1, 3, 5, 7, 8, 10, 12):
+        return 31
+    if month == 2:
+        return 29 if (year % 4 == 0 and year % 100 != 0) or (year % 400 == 0) else 28
+    return 30
+
+
+def _juris_day_of_week(d: date) -> int:
+    return d.isoweekday()
+
+
+def _juris_is_weekend(d: date) -> bool:
+    return d.isoweekday() >= 6
+
+
+def _juris_eval_holiday(rule: tuple[Any, ...], year: int, obs: str) -> date | None:
+    kind = rule[0]
+    if kind == "fixed":
+        _, m, day, since = rule
+        if since is not None and year < since:
+            return None
+        if day > _juris_days_in_month(year, m):
+            return None
+        raw = date(year, m, day)
+        wd = raw.isoweekday()
+        if obs == "NearestWeekday":
+            if wd == 6:
+                return raw - timedelta(days=1)
+            if wd == 7:
+                return raw + timedelta(days=1)
+        elif obs == "MondayIfSunday" and wd == 7:
+            return raw + timedelta(days=1)
+        return raw
+    if kind == "nth":
+        _, m, target_wd, nth, offset, since = rule
+        if since is not None and year < since:
+            return None
+        first_wd = date(year, m, 1).isoweekday()
+        day_num = 1 + ((target_wd - first_wd) % 7) + (nth - 1) * 7
+        if day_num > _juris_days_in_month(year, m):
+            return None
+        return date(year, m, day_num) + timedelta(days=offset)
+    if kind == "last":
+        _, m, target_wd, offset, since = rule
+        if since is not None and year < since:
+            return None
+        dim = _juris_days_in_month(year, m)
+        last_wd = date(year, m, dim).isoweekday()
+        back = (last_wd - target_wd) % 7
+        return date(year, m, dim - back) + timedelta(days=offset)
+    _, y, m, day = rule
+    return date(y, m, day) if y == year else None
+
+
+def _juris_is_business_day(d: date, cal_name: str = "USFederal") -> bool:
+    weekends, obs, rules = _JURIS_CALENDARS[cal_name]
+    if d.isoweekday() in weekends:
+        return False
+    for probe in (d.year - 1, d.year, d.year + 1):
+        for rule in rules:
+            if _juris_eval_holiday(rule, probe, obs) == d:
+                return False
+    return True
+
+
+def _juris_next_business_day(d: date, cal_name: str = "USFederal") -> date:
+    cur = d
+    for _ in range(3660):
+        if _juris_is_business_day(cur, cal_name):
+            return cur
+        cur = cur + timedelta(days=1)
+    return d
+
+
+def _juris_prev_business_day(d: date, cal_name: str = "USFederal") -> date:
+    cur = d
+    for _ in range(3660):
+        if _juris_is_business_day(cur, cal_name):
+            return cur
+        cur = cur - timedelta(days=1)
+    return d
+
+
+def _juris_add_business_days(d: date, n: int, cal_name: str = "USFederal") -> date:
+    if n == 0:
+        return d
+    step = 1 if n > 0 else -1
+    rem = abs(n)
+    cur = d
+    while rem > 0:
+        cur = cur + timedelta(days=step)
+        if _juris_is_business_day(cur, cal_name):
+            rem -= 1
+    return cur
+
+
+def _juris_business_days_between(a: date, b: date, cal_name: str = "USFederal") -> int:
+    if a == b:
+        return 0
+    lo, hi, sign = (a, b, 1) if b > a else (b, a, -1)
+    count = 0
+    cur = lo + timedelta(days=1)
+    while cur <= hi:
+        if _juris_is_business_day(cur, cal_name):
+            count += 1
+        cur = cur + timedelta(days=1)
+    return count * sign
+"#,
+    );
 }

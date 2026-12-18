@@ -1,11 +1,13 @@
 use crate::eval::{EvalError, EvalOptions};
 use crate::value::{EvalVal, Value};
 use juris_core::bitemporal::is_active_at;
+use juris_core::calendar::{add_business_days, next_business_day, prev_business_day};
 use juris_core::date::{add_duration, default_today};
 use juris_core::decimal::ExactDecimal;
 use juris_core::ir::{CheckedDeontic, CheckedProgram};
 use juris_syntax::ast::{
-    BinaryOp, BreachHandler, DateValue, DeonticClause, DurationUnit, Expr, ExprKind, NormKind,
+    BinaryOp, BreachHandler, DateValue, DeadlineRollover, DeadlineSpec, DeonticClause,
+    DurationUnit, Expr, ExprKind, NormKind,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -455,6 +457,7 @@ pub fn simulate_deontic(
     for ev in &events {
         // First expire any deadlines strictly prior to `ev.date`
         expire_deadlines_up_to(
+            program,
             ev.date,
             &env,
             &mut active_obligations,
@@ -478,7 +481,7 @@ pub fn simulate_deontic(
                     .beneficiary
                     .as_ref()
                     .map(|b| eval_party_expr(b, &env));
-                let due_by = compute_deadline(ev.date, &dl.duration);
+                let due_by = compute_deadline(ev.date, dl, program);
                 let required_amount = eval_first_amount(&clause.action.args, &env);
                 transitions.push(DeonticTransition {
                     date: ev.date,
@@ -541,6 +544,7 @@ pub fn simulate_deontic(
             });
             if let Some(handler) = &p.on_breach {
                 fire_breach_handler(
+                    program,
                     handler,
                     ev.date,
                     &p.source_contract,
@@ -602,6 +606,7 @@ pub fn simulate_deontic(
     loop {
         let before = breaches.len();
         expire_deadlines_up_to(
+            program,
             horizon,
             &env,
             &mut active_obligations,
@@ -707,6 +712,7 @@ fn load_deontic_clauses(
 
 #[allow(clippy::too_many_arguments)]
 fn expire_deadlines_up_to(
+    program: &CheckedProgram,
     current_date: DateValue,
     env: &BTreeMap<String, EvalVal>,
     active_obligations: &mut Vec<ActiveObligation>,
@@ -744,6 +750,7 @@ fn expire_deadlines_up_to(
         });
         if let Some(handler) = &ob.on_breach {
             fire_breach_handler(
+                program,
                 handler,
                 breach_date,
                 &ob.source_contract,
@@ -760,6 +767,7 @@ fn expire_deadlines_up_to(
 
 #[allow(clippy::too_many_arguments)]
 fn fire_breach_handler(
+    program: &CheckedProgram,
     handler: &BreachHandler,
     breach_date: DateValue,
     source_contract: &str,
@@ -788,6 +796,7 @@ fn fire_breach_handler(
         }
         BreachHandler::Clause(sub) => {
             activate_breach_clause(
+                program,
                 sub,
                 breach_date,
                 source_contract,
@@ -801,6 +810,7 @@ fn fire_breach_handler(
         BreachHandler::Block(subs) => {
             for sub in subs {
                 activate_breach_clause(
+                    program,
                     sub,
                     breach_date,
                     source_contract,
@@ -817,6 +827,7 @@ fn fire_breach_handler(
 
 #[allow(clippy::too_many_arguments)]
 fn activate_breach_clause(
+    program: &CheckedProgram,
     clause: &DeonticClause,
     breach_date: DateValue,
     source_contract: &str,
@@ -833,7 +844,7 @@ fn activate_breach_clause(
             let due_by = clause
                 .deadline
                 .as_ref()
-                .map(|dl| compute_deadline(breach_date, &dl.duration));
+                .map(|dl| compute_deadline(breach_date, dl, program));
             let required_amount = eval_first_amount(&clause.action.args, env);
             transitions.push(DeonticTransition {
                 date: breach_date,
@@ -920,8 +931,18 @@ fn expr_label(expr: &Expr) -> String {
     }
 }
 
-fn compute_deadline(trigger: DateValue, dur: &Expr) -> DateValue {
-    match &dur.kind {
+fn compute_deadline(trigger: DateValue, dl: &DeadlineSpec, program: &CheckedProgram) -> DateValue {
+    if let Some(cal_name) = &dl.business_days_calendar {
+        let n = match &dl.duration.kind {
+            ExprKind::IntLit(v) => i64::try_from(*v).unwrap_or(i64::MAX),
+            _ => 0,
+        };
+        if let Some(cal) = program.resolve_calendar(cal_name) {
+            return add_business_days(trigger, n, &cal);
+        }
+        return add_duration(trigger, n, DurationUnit::Days);
+    }
+    let raw = match &dl.duration.kind {
         ExprKind::DurationLit { amount, unit } => {
             let days = i64::try_from(*amount).unwrap_or(i64::MAX);
             add_duration(trigger, days, *unit)
@@ -931,7 +952,16 @@ fn compute_deadline(trigger: DateValue, dur: &Expr) -> DateValue {
             add_duration(trigger, d, DurationUnit::Days)
         }
         _ => trigger,
+    };
+    if let Some((dir, cal_name)) = &dl.rollover
+        && let Some(cal) = program.resolve_calendar(cal_name)
+    {
+        return match dir {
+            DeadlineRollover::NextBusinessDay => next_business_day(raw, &cal),
+            DeadlineRollover::PrevBusinessDay => prev_business_day(raw, &cal),
+        };
     }
+    raw
 }
 
 fn eval_first_amount(args: &[Expr], env: &BTreeMap<String, EvalVal>) -> Option<ExactDecimal> {

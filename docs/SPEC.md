@@ -41,6 +41,7 @@ Item          := ImportDecl
                | AuthorityDecl
                | DomainDecl
                | PartyDecl
+               | CalendarDecl
                | AdjudicatorDecl
                | StructDecl
                | EnumDecl
@@ -67,6 +68,18 @@ AuthorityLevel:= "Constitution"
 DomainDecl    := "domain" Ident ";" ;
 PartyDecl     := "party" Ident { "," Ident } ";" ;
 AdjudicatorDecl := "adjudicator" Ident { "," Ident } ";" ;
+
+CalendarDecl  := { SourceAttr } "calendar" Ident [ "extends" Ident ] "{"
+                 { "extends" [ ":" ] Ident [ ";" ]
+                 | "weekends" ":" "[" [ Weekday { "," Weekday } ] "]" [ ";" ]
+                 | "observed" ":" ( "NearestWeekday" | "MondayIfSunday" | "None" ) [ ";" ]
+                 | "holidays" ":" "[" [ HolidayRule { "," HolidayRule } ] "]" [ ";" ]
+                 | "exclude" ":" "[" [ HolidayRule { "," HolidayRule } ] "]" [ ";" ] }
+                 "}" ;
+HolidayRule   := "fixed" "(" IntLit "," IntLit [ "," "since" ":" IntLit ] ")"
+               | "nth_weekday" "(" IntLit "," Weekday "," IntLit [ "," "since" ":" IntLit ] ")" [ ( "+" | "-" ) IntLit ]
+               | "last_weekday" "(" IntLit "," Weekday [ "," "since" ":" IntLit ] ")" [ ( "+" | "-" ) IntLit ]
+               | "date" "(" DateLit ")" ;
 
 StructDecl    := [ CiteAttr ] "struct" Ident "{" { Ident ":" TypeExpr "," } "}" ;
 EnumDecl      := [ CiteAttr ] "enum" Ident "{" { Ident [ "(" TypeExpr ")" ] "," } "}" ;
@@ -125,7 +138,8 @@ ClauseDecl    := ( "obligation" | "permission" | "prohibition" | "power" | "immu
                  [ "beneficiary" Expr ]
                  ( "must" | "may" | "must_not" | "delegates" | "may_enact" | "immune_from" ) Ident
                  [ "when" Expr ]
-                 [ "within" Expr ]
+                 [ "within" ( IntLit "." ( "business_days" | "business_day" ) [ "(" Ident ")" ] "of" Ident [ "using" Ident ]
+                            | Expr "of" Ident [ "rollover" [ "next" | "prev" | "previous" ] [ Ident ] ] ) ]
                  [ "on_breach" "=>" BreachAction { "," BreachAction } ]
                  [ ";" ] ;
 
@@ -270,7 +284,7 @@ Judicial decisions are first-class declarations with a three-tier hierarchy:
 ### Static Compiler Diagnostics (`juris check` / `juris lsp`)
 | Range | Category | Key Codes |
 | :--- | :--- | :--- |
-| `E0101`–`E0149` | Type, dimension, evidence, enum exhaustiveness | `E0105` (unit/currency mismatch), `E0107` (insufficient evidence), `E0109` (duplicate type, multi-span), `E0126` (non-exhaustive `match`), `E0142` (missing enum payload) |
+| `E0101`–`E0153` | Type, dimension, evidence, enum exhaustiveness, calendars | `E0105` (unit/currency mismatch), `E0107` (insufficient evidence), `E0109` (duplicate type, multi-span), `E0126` (non-exhaustive `match`), `E0142` (missing enum payload), `E0150`–`E0153` (duplicate/cyclic/7-day-weekend/unknown business-day calendar or invalid date built-in args) |
 | `E0201`–`E0209` | Effect isolation | `E0201`/`E0202` (undeclared `Discretionary` effect in `pure` rule) |
 | `E0301`–`E0309` | Authority supremacy, 3D preemption & delegation | `E0302` (`non_derogable` / non-orderable `floor` override/repeal, multi-span), `E0303` (`non_derogable` deontic floor violation, multi-span), `E0304` (`field` preemption violation, multi-span), `E0305` (`ceiling` preemption violation, multi-span), `E0306` (Hohfeldian `immunity` violation, multi-span), `E0307` (unknown `delegated_by` target), `E0308` (cyclic `delegated_by` chain) |
 | `E0501`–`E0509` | Verification & optimization blocks | `E0502` (non-`Bool` verify body) |
@@ -314,6 +328,7 @@ Supported corpus inputs for `juris lint` / `juris index`: OLRC USLM U.S. Code XM
 | Feature / Construct | `juris-eval` (Rust Runtime) | `juris-smt` (Z3 SMT-LIB2) | `juris-lean` (Lean 4.36 Kernel) |
 | :--- | :--- | :--- | :--- |
 | **`Bool`, `Int`, `Date`, `Duration`, `String`** | Exact (`i128` / proleptic Gregorian / UTF-8) | Exact (`Bool` / `Int` / `String`) | Exact (`Bool` / `Int` / `String`) |
+| **Business-Day Calendars (`Weekdays`, `USFederal`, `USBanking`, custom `calendar`) & Rollover** | Exact for all Gregorian years (`day_of_week`, `is_weekend`, `is_business_day`, `next_business_day`, `prev_business_day`, `add_business_days`, `business_days_between`) + exact deontic `rollover` & `business_days` deadlines in `juris simulate` + bit-for-bit Python/TS/Rust SDK parity | Exact LIA for `Weekdays` (all years) and exact materialized holiday epoch-days over `[min_year-1..=max_year+1]` when `Date` variables are bounded (0 caveats); defaults to `2020..=2035` with explicit `bounded calendar horizon` caveat when querying holiday calendars on unbounded `Date`s or symbolic `add_business_days` steps. Note: `deontic_consistent` checks abstract relative day offsets without wall-clock calendar dates | Total across all Gregorian years (balanced BST fast path inside program horizon + exact Hinnant Gregorian rule fallback outside); `O(log N)` bisected kernel `decide` proofs for bounded `Date` intervals (<= 4096 days) + universal `grind_pattern` monotonicity lemmas (0 `sorry`s) |
 | **`Money`, `Percent`, `Decimal`, `Physical`** | Exact 6-decimal fixed-point ($10^{-6}$ micro-units, truncating `/` toward zero; divide-by-zero errors) | Exact unbounded mathematical rationals ($\mathbb{Q}$, `Real` sort) | Exact 6-decimal fixed-point (`ExactNum := Int`, Euclidean `Int.ediv`—floors toward $-\infty$ for negative dividends and returns `0` on `/ 0`; matches Rust/eval identically on all non-negative quantities with non-zero divisors) |
 | **`floor_dollars`, `ceil_dollars`, `round_half_up`** | Exact (half-away-from-zero for signed `round_half_up`) | Exact match (half-away-from-zero for all signed `Real`) | Exact match (half-away-from-zero for all signed `ExactNum`) |
 | **Exact Agreement Guarantee** | Bit-for-bit identical across `juris-eval` and compiled **Python** (`decimal.Decimal` with `ROUND_DOWN` to $10^{-6}$), **TypeScript** (`bigint`), and **Rust** (`JurisDec(i128)`) artifacts (`juris compile`) across all micro-unit arithmetic (verified by `codegen_and_report.rs`), and bit-for-bit identical with Z3 and Lean 4 on all non-negative micro-unit-closed expressions (verified by `differential_three_way.rs`). For sub-$10^{-6}$ fractions (e.g. `$1.00 / 3`), Z3 reasons in exact $\mathbb{Q}$ while `eval`, `lean`, and compiled targets operate at $10^{-6}$ resolution. | Same | Same |
