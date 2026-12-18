@@ -1458,9 +1458,20 @@ impl<'a> Evaluator<'a> {
             .lookup(&d.citation, &d.adjudicator)
             .cloned()
         {
-            let expected_ty = resolve_simple_bound_type(&d.return_type);
+            let expected_ty = resolve_simple_bound_type(&d.return_type, self.program);
             validate_ruling_bounds(&ruling.value, &expected_ty, &d.citation)
                 .map_err(EvalError::OracleBoundsViolation)?;
+            if let Value::Enum {
+                enum_name, variant, ..
+            } = &ruling.value
+                && let Some(einfo) = self.program.enums.get(enum_name)
+                && !einfo.variants.iter().any(|(v, _)| v == variant)
+            {
+                return Err(EvalError::OracleBoundsViolation(format!(
+                    "oracle ruling for `{}` returned unknown variant `{enum_name}::{variant}`",
+                    d.citation
+                )));
+            }
 
             self.trace.used_discretion = true;
             self.trace.push(
@@ -1502,7 +1513,7 @@ impl<'a> Evaluator<'a> {
                 .collect();
             let ruling_val = self.eval_holding(holding, &h_args)?;
             if let EvalVal::Known { value, .. } = &ruling_val {
-                let expected_ty = resolve_simple_bound_type(&d.return_type);
+                let expected_ty = resolve_simple_bound_type(&d.return_type, self.program);
                 validate_ruling_bounds(value, &expected_ty, &d.citation)
                     .map_err(EvalError::OracleBoundsViolation)?;
             }
@@ -1525,7 +1536,7 @@ impl<'a> Evaluator<'a> {
         }
 
         // 3. No safe harbor and no Oracle -> explicitly suspend with structured `NeedsAdjudication`!
-        let ret_ty = resolve_simple_bound_type(&d.return_type);
+        let ret_ty = resolve_simple_bound_type(&d.return_type, self.program);
         self.trace.used_discretion = true;
         self.trace.push(
             self.depth,
@@ -2656,18 +2667,31 @@ fn map_numeric(v: &EvalVal, f: impl FnOnce(ExactDecimal) -> ExactDecimal) -> Eva
     }
 }
 
-fn resolve_simple_bound_type(te: &TypeExpr) -> Ty {
+fn resolve_simple_bound_type(te: &TypeExpr, program: &CheckedProgram) -> Ty {
     match te {
         TypeExpr::Named(n, _) => match n.as_str() {
             "Bool" => Ty::Bool,
             "Int" => Ty::Int,
             "Decimal" => Ty::Decimal,
             "Percent" => Ty::Percent,
+            "Date" => Ty::Date,
+            "Duration" => Ty::Duration,
+            "String" => Ty::String,
+            "Party" => Ty::Party,
             "Feet" => Ty::Physical(PhysicalUnit::Feet),
             "SqFt" => Ty::Physical(PhysicalUnit::SqFt),
+            "Mph" => Ty::Physical(PhysicalUnit::Mph),
+            "Acres" => Ty::Physical(PhysicalUnit::Acres),
+            other if program.structs.contains_key(other) => Ty::Struct(other.to_string()),
             other => Ty::Enum(other.to_string()),
         },
         TypeExpr::Money { currency, .. } => Ty::Money(currency.clone()),
+        TypeExpr::Proven {
+            inner, standard, ..
+        } => Ty::Proven(
+            Box::new(resolve_simple_bound_type(inner, program)),
+            *standard,
+        ),
         TypeExpr::Bounded {
             inner,
             min,
@@ -2675,7 +2699,7 @@ fn resolve_simple_bound_type(te: &TypeExpr) -> Ty {
             inclusive,
             ..
         } => Ty::Bounded {
-            inner: Box::new(resolve_simple_bound_type(inner)),
+            inner: Box::new(resolve_simple_bound_type(inner, program)),
             min: expr_to_bound_str(min),
             max: expr_to_bound_str(max),
             inclusive: *inclusive,

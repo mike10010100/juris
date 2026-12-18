@@ -402,7 +402,31 @@ rule apa_deference_required(statute_ambiguous: Bool, agency_reasonable: Bool) ->
     defaultTab: "tab-intake",
     source: `# Showcase 14: FY 2026 Federal SNAP Eligibility & Monthly Allotment (7 U.S.C. §§ 2014, 2017)
 
-Try the **Adaptive Intake** tab: enter \`categorically_eligible = false\`, \`has_elderly_or_disabled = false\`, \`countable_assets = $5000.00\` — Kleene 3-valued logic resolves \`$0.00\` immediately and skips 10 remaining fields! (Uses verified FY 2026 USDA FNS COLA tables with bitemporal \`effective 2025-10-01..2026-10-01\` expiration.)
+Try the **Adaptive Intake** tab: enter \`categorically_eligible = false\`, \`has_elderly_or_disabled = false\`, \`countable_assets = $5000.00\` — Kleene 3-valued logic resolves \`$0.00\` immediately and skips 10 remaining fields! (Uses verified FY 2026 USDA FNS COLA tables with closed-inclusive \`effective 2025-10-01..2026-09-30\` expiration.)
+
+This literate \`.law.md\` specification encodes a **post-classification benefit worksheet model** for
+48-contiguous-States Federal Supplemental Nutrition Assistance Program (SNAP) eligibility and monthly
+allotments under the Food and Nutrition Act of 2008 (\`7 U.S.C. §§ 2014, 2017\`) and USDA FNS
+regulations (\`7 C.F.R. §§ 273.2, 273.7–273.10\`), using official **FY 2026 USDA FNS COLA parameters**
+(48 States & D.C., closed-inclusive \`effective 2025-10-01..2026-09-30\`).
+
+> **Upstream Classification, State Options & Administrative COLA Notice:**
+> 1. Input fields (\`household_size\`, \`categorically_eligible\`, \`countable_assets\`, \`earned_income\`,
+>    \`elderly_or_disabled_medical_expenses\`, \`legally_obligated_child_support\`, etc.) represent
+>    **pre-classified values** after applying household-composition rules (\`7 C.F.R. § 273.1\`),
+>    statutory income exclusions (\`7 U.S.C. § 2014(d)\`—including states electing the \`§ 2014(d)(6)\`
+>    child-support income exclusion instead of the \`§ 2014(e)(4)\` deduction modeled here), and state SUA schedules.
+> 2. Statutory rules are pinned to live OLRC Title 7 USLM URIs (\`#[usc("...")]\`) for statutory text
+>    drift detection via \`juris sync\`. **Important:** Annual FY dollar parameters (\`$209\`–\`$299\`
+>    standard deductions, \`$744\` shelter cap, \`$198.99\` homeless shelter deduction, \`$298\`–\`$1,789\`
+>    maximum allotments, \`$24\` minimum allotment) are updated administratively by USDA FNS COLA memos
+>    every October 1 without amending Title 7 XML; accordingly, those FY 2026 table rules carry
+>    explicit closed-inclusive bitemporal \`effective 2025-10-01..2026-09-30\` expiration bounds so
+>    \`juris eval\` / \`juris serve\` reject FY 2026 tables starting \`2026-10-01\` (when an explicit
+>    \`event_date\` is supplied; note that compiled SDKs from \`juris compile\` are static point-in-time
+>    snapshots and do not enforce temporal bounds at runtime).
+
+---
 
 ## 1. Household Fact Schema & Adjudicator
 
@@ -430,7 +454,7 @@ struct SnapHousehold {
 
 ---
 
-## 2. FY 2026 Federal Poverty Line, Deductions & Maximum Allotments (\`2025-10-01..2026-10-01\`)
+## 2. FY 2026 Federal Poverty Line, Deductions & Maximum Allotments (\`2025-10-01..2026-09-30\`)
 
 ### 2.1 Monthly Federal Poverty Level (100% FPL), 130% Gross Cap & 200% BBCE Ceiling
 
@@ -439,7 +463,7 @@ struct SnapHousehold {
 #[usc("/us/usc/t7/s2014/c/1")]
 #[provision_hash("e0904ec76b6f55d1")]
 pure rule snap_net_income_limit(size: Int in 1..=8) -> Money<USD>
-    effective 2025-10-01..2026-10-01
+    effective 2025-10-01..2026-09-30
 {
     if size <= 1 {
         $1_305.00
@@ -464,7 +488,7 @@ pure rule snap_net_income_limit(size: Int in 1..=8) -> Money<USD>
 #[usc("/us/usc/t7/s2014/c/2")]
 #[provision_hash("8a0820b05a5bdb54")]
 pure rule snap_gross_income_limit(size: Int in 1..=8) -> Money<USD>
-    effective 2025-10-01..2026-10-01
+    effective 2025-10-01..2026-09-30
 {
     if size <= 1 {
         $1_696.00
@@ -485,9 +509,11 @@ pure rule snap_gross_income_limit(size: Int in 1..=8) -> Money<USD>
     }
 }
 
-#[cite("7 C.F.R. § 273.2(j)(2) — 200% FPL Federal Statutory Ceiling for State BBCE Categorical Eligibility")]
+// Note: States rounding directly from annual HHS Poverty Guidelines ($15,650 / $21,150 / $32,150
+// for sizes 1/2/4) may compute 200% monthly FPL $1 lower than \`2 * snap_net_income_limit(size)\`.
+#[cite("7 C.F.R. § 273.2(j)(2)(ii)(B) — 200% FPL Federal Regulatory Ceiling for State BBCE Categorical Eligibility")]
 pure rule snap_bbce_max_gross_limit(size: Int in 1..=8) -> Money<USD>
-    effective 2025-10-01..2026-10-01
+    effective 2025-10-01..2026-09-30
 {
     snap_net_income_limit(size) * 2
 }
@@ -500,7 +526,7 @@ pure rule snap_bbce_max_gross_limit(size: Int in 1..=8) -> Money<USD>
 #[usc("/us/usc/t7/s2014/g/1")]
 #[provision_hash("e5abe081f06b5b75")]
 pure rule snap_asset_limit(has_elderly_or_disabled: Bool) -> Money<USD>
-    effective 2025-10-01..2026-10-01
+    effective 2025-10-01..2026-09-30
 {
     if has_elderly_or_disabled {
         $4_500.00
@@ -517,7 +543,7 @@ pure rule snap_asset_limit(has_elderly_or_disabled: Bool) -> Money<USD>
 #[usc("/us/usc/t7/s2014/e/1")]
 #[provision_hash("6a79a6c6eff1adcd")]
 pure rule snap_standard_deduction(size: Int in 1..=8) -> Money<USD>
-    effective 2025-10-01..2026-10-01
+    effective 2025-10-01..2026-09-30
 {
     if size <= 3 {
         $209.00
@@ -560,7 +586,7 @@ pure rule snap_excess_shelter_deduction(
     adjusted_income: Money<USD> in $0.00..=$40_000.00,
     shelter_costs: Money<USD> in $0.00..=$6_000.00,
 ) -> Money<USD>
-    effective 2025-10-01..2026-10-01
+    effective 2025-10-01..2026-09-30
 {
     let half_adj = adjusted_income * 50%;
     let itemized = if shelter_costs <= half_adj {
@@ -573,7 +599,10 @@ pure rule snap_excess_shelter_deduction(
             $744.00
         }
     };
-    if is_homeless && $198.99 > itemized {
+    // Under 7 U.S.C. § 2014(e)(6)(D)(i)(II) & 7 C.F.R. § 273.9(d)(6)(i), the $198.99 homeless
+    // shelter deduction applies only to homeless households incurring shelter costs (not receiving
+    // free shelter throughout the month).
+    if is_homeless && shelter_costs > $0.00 && $198.99 > itemized {
         $198.99
     } else {
         itemized
@@ -588,7 +617,7 @@ pure rule snap_excess_shelter_deduction(
 #[usc("/us/usc/t7/s2017/a")]
 #[provision_hash("bcd8ff86bafbf74f")]
 pure rule snap_max_allotment(size: Int in 1..=8) -> Money<USD>
-    effective 2025-10-01..2026-10-01
+    effective 2025-10-01..2026-09-30
 {
     if size <= 1 {
         $298.00
@@ -623,7 +652,7 @@ child support, dependent care, medical costs, homelessness, shelter, or work qui
 #[usc("/us/usc/t7/s2014/e")]
 #[provision_hash("1750b466964693a2")]
 pure rule snap_net_income(h: SnapHousehold) -> Money<USD>
-    effective 2025-10-01..2026-10-01
+    effective 2025-10-01..2026-09-30
 {
     let gross_income = h.earned_income + h.unearned_income;
     let std_ded = snap_standard_deduction(h.household_size);
@@ -656,26 +685,39 @@ pure rule snap_net_income(h: SnapHousehold) -> Money<USD>
 #[usc("/us/usc/t7/s2014/a")]
 #[provision_hash("d33db188efb3d555")]
 pure rule snap_monthly_allotment(h: SnapHousehold) -> Money<USD>
-    effective 2025-10-01..2026-10-01
+    effective 2025-10-01..2026-09-30
 {
-    // 1. Asset test (waived for categorically eligible TANF/SSI/BBCE households under § 2014(a))
+    // 1. Fast asset short-circuit for non-categorically-eligible households (§ 2014(g)(1)):
+    //    Evaluated first so Kleene intake skips income/deduction questions when over assets.
     require h.categorically_eligible || h.countable_assets <= snap_asset_limit(h.has_elderly_or_disabled)
         else return $0.00;
 
-    // 2. Gross monthly income test:
-    //    - Standard households: 130% FPL (waived if elderly/disabled)
-    //    - Categorically eligible (BBCE): bounded by 200% FPL federal BBCE ceiling (7 C.F.R. § 273.2(j)(2))
+    // 2. Effective BBCE categorical eligibility (7 C.F.R. § 273.2(j)(2)(ii)(B)):
+    //    BBCE categorical eligibility NEVER applies above 200% FPL—including for elderly/disabled
+    //    households. Elderly/disabled households above 200% FPL may qualify only under regular
+    //    SNAP rules (passing BOTH the $4,500 asset limit and the 100% FPL net-income test).
     let gross_income = h.earned_income + h.unearned_income;
-    require (h.categorically_eligible && gross_income <= snap_bbce_max_gross_limit(h.household_size))
-        || h.has_elderly_or_disabled
-        || (!h.categorically_eligible && gross_income <= snap_gross_income_limit(h.household_size))
+    let bbce_effective = h.categorically_eligible
+        && gross_income <= snap_bbce_max_gross_limit(h.household_size);
+
+    // 3. Re-check asset test whenever categorical eligibility does not satisfy the 200% FPL BBCE cap
+    require bbce_effective || h.countable_assets <= snap_asset_limit(h.has_elderly_or_disabled)
         else return $0.00;
 
-    // 3. Net monthly income after statutory deductions (§ 2014(e))
+    // 4. Gross monthly income test:
+    //    - Standard non-elderly households: 130% FPL (§ 2014(c)(2))
+    //    - BBCE categorically eligible households: 200% FPL regulatory ceiling (bbce_effective)
+    //    - Elderly/disabled households: exempt from gross test (§ 2014(c))
+    require bbce_effective
+        || h.has_elderly_or_disabled
+        || gross_income <= snap_gross_income_limit(h.household_size)
+        else return $0.00;
+
+    // 5. Net monthly income after statutory deductions (§ 2014(e))
     let net_income = snap_net_income(h);
 
-    // 4. Net monthly income test (100% FPL; waived for categorically eligible households within BBCE cap)
-    require h.categorically_eligible || net_income <= snap_net_income_limit(h.household_size)
+    // 6. Net monthly income test (100% FPL; waived ONLY when bbce_effective holds)
+    require bbce_effective || net_income <= snap_net_income_limit(h.household_size)
         else return $0.00;
 
     // 5. Benefit formula (§ 2017(a)): Max Allotment - ceil(30% * net_income), with FY 2026 $24 minimum for 1-2 persons
@@ -694,9 +736,9 @@ pure rule snap_monthly_allotment(h: SnapHousehold) -> Money<USD>
     }
 }
 
-#[cite("7 U.S.C. § 2015(d) & 7 C.F.R. § 273.7(f)(2)(ii), (i) — Head-of-Household Voluntary-Quit Good-Cause Discretion")]
+#[cite("7 U.S.C. § 2015(d) & 7 C.F.R. § 273.7(f)(5), (i) — Head-of-Household Voluntary-Quit Good-Cause Discretion")]
 rule snap_determination_with_good_cause(h: SnapHousehold) -> Money<USD> ! Discretionary<StateSnapAgency>
-    effective 2025-10-01..2026-10-01
+    effective 2025-10-01..2026-09-30
 {
     let base_benefit = snap_monthly_allotment(h);
     require base_benefit > $0.00 else return $0.00;
@@ -724,8 +766,6 @@ rule snap_determination_with_good_cause(h: SnapHousehold) -> Money<USD> ! Discre
     if eligible_work { base_benefit } else { $0.00 }
 }
 \`\`\`
-
----
 
 ---
 
@@ -778,8 +818,8 @@ test "1-person household with high net income still receives FY 2026 $24 statuto
     assert_eq(snap_monthly_allotment(h), $24.00);
 }
 
-test "High-income ($20k/mo) categorically eligible household is barred by 200% FPL BBCE ceiling" {
-    let h = SnapHousehold {
+test "High-income ($20k-$40k/mo) categorically eligible households (including elderly) are barred by 200% FPL BBCE ceiling" {
+    let h_std = SnapHousehold {
         household_size: 1,
         categorically_eligible: true,
         has_elderly_or_disabled: false,
@@ -794,7 +834,25 @@ test "High-income ($20k/mo) categorically eligible household is barred by 200% F
         recent_voluntary_quit: false,
         has_work_registration_exemption: false,
     };
-    assert_eq(snap_monthly_allotment(h), $0.00);
+    assert_eq(snap_monthly_allotment(h_std), $0.00);
+
+    // Elderly/disabled household earning $480k/yr cannot bypass asset & 100% net tests via BBCE
+    let h_elderly = SnapHousehold {
+        household_size: 1,
+        categorically_eligible: true,
+        has_elderly_or_disabled: true,
+        countable_assets: $50_000.00,
+        earned_income: $20_000.00,
+        unearned_income: $20_000.00,
+        legally_obligated_child_support: $0.00,
+        dependent_care: $0.00,
+        elderly_or_disabled_medical_expenses: $0.00,
+        is_homeless: false,
+        shelter_costs: $0.00,
+        recent_voluntary_quit: false,
+        has_work_registration_exemption: false,
+    };
+    assert_eq(snap_monthly_allotment(h_elderly), $0.00);
 }
 
 test "Elderly household bypasses 130% gross cap and $744 shelter cap" {
@@ -821,8 +879,30 @@ test "Elderly household bypasses 130% gross cap and $744 shelter cap" {
     assert_eq(snap_monthly_allotment(h), $77.00);
 }
 
-test "Homeless 1-person household receives FY 2026 $198.99 homeless shelter deduction" {
-    let h = SnapHousehold {
+test "Homeless 1-person household receives FY 2026 $198.99 deduction only when incurring shelter costs" {
+    let h_incurred = SnapHousehold {
+        household_size: 1,
+        categorically_eligible: false,
+        has_elderly_or_disabled: false,
+        countable_assets: $100.00,
+        earned_income: $1_000.00,
+        unearned_income: $0.00,
+        legally_obligated_child_support: $0.00,
+        dependent_care: $0.00,
+        elderly_or_disabled_medical_expenses: $0.00,
+        is_homeless: true,
+        shelter_costs: $50.00,
+        recent_voluntary_quit: false,
+        has_work_registration_exemption: false,
+    };
+    // Incurs $50 shelter cost -> eligible for $198.99 homeless deduction (7 U.S.C. § 2014(e)(6)(D))
+    // Std ded = $209; 20% earned = $200 -> adj = $591; homeless ded = $198.99 -> net = $392.01
+    // 30% * $392.01 = $117.603 -> ceil = $118 -> $298 - $118 = $180.00
+    assert_eq(snap_monthly_allotment(h_incurred), $180.00);
+
+    // Receiving free shelter all month ($0.00) -> disqualified from $198.99 homeless deduction
+    // Net = $591 -> 30% * $591 = $177.30 -> ceil = $178 -> $298 - $178 = $120.00
+    let h_free = SnapHousehold {
         household_size: 1,
         categorically_eligible: false,
         has_elderly_or_disabled: false,
@@ -837,9 +917,7 @@ test "Homeless 1-person household receives FY 2026 $198.99 homeless shelter dedu
         recent_voluntary_quit: false,
         has_work_registration_exemption: false,
     };
-    // Std ded = $209; 20% earned = $200 -> adj = $591; homeless ded = $198.99 -> net = $392.01
-    // 30% * $392.01 = $117.603 -> ceil = $118 -> $298 - $118 = $180.00
-    assert_eq(snap_monthly_allotment(h), $180.00);
+    assert_eq(snap_monthly_allotment(h_free), $120.00);
 }
 
 test "Non-exempt applicant with recent voluntary quit suspends for StateSnapAgency good-cause review" {
@@ -866,17 +944,32 @@ test "Non-exempt applicant with recent voluntary quit suspends for StateSnapAgen
   },
   {
     id: "ttb_cola",
-    label: "9. TTB Malt Beverage COLA Pre-Flight & Specialist Review (.law.md)",
+    label: "9. TTB Malt Beverage COLA Pre-Flight (27 C.F.R. Parts 7 & 16)",
     filename: "ttb_cola_malt_beverage.law.md",
     rule: "cola_preflight_review",
     asOf: "2026-01-01",
     court: "",
-    facts: "{\n  \"label\": {\n    \"interstate_commerce\": true,\n    \"destination_state_requires_cola\": true,\n    \"container_ml\": 473,\n    \"has_mandatory_core_info\": true,\n    \"mandatory_font_mm\": \"2.5\",\n    \"actual_abv\": \"6.2%\",\n    \"abv_stated\": true,\n    \"stated_abv\": \"6.0%\",\n    \"abv_font_mm\": \"2.5\",\n    \"has_nonbeverage_flavor_alcohol\": false,\n    \"uses_beer_class_name\": true,\n    \"has_verbatim_health_warning\": true,\n    \"warning_header_bold_only\": true,\n    \"warning_font_mm\": \"2.0\",\n    \"warning_chars_per_inch\": 20,\n    \"sulfites_ppm\": 12,\n    \"declares_sulfites\": true,\n    \"ingredient_profile\": \"NonExemptSpecialty\",\n    \"has_adjunct_modifier\": false,\n    \"has_approved_formula\": true,\n    \"has_statement_of_composition\": true,\n    \"geo_claim\": \"NonGenericRegional\",\n    \"has_geo_qualifier_or_origin\": true,\n    \"has_explicit_disease_claim\": false,\n    \"has_implied_wellness_claim\": false,\n    \"has_calorie_or_carb_claim\": false,\n    \"has_serving_facts_panel\": false,\n    \"implies_contains_spirits\": false,\n    \"references_barrel_or_cocktail\": false,\n    \"spirits_term_overshadows_class\": false,\n    \"llm_cola_precedent_flag\": true\n  }\n}",
+    facts: "{\n  \"label\": {\n    \"interstate_commerce\": true,\n    \"destination_state_requires_cola\": true,\n    \"destination_state_has_similar_labeling_law\": true,\n    \"container_ml\": 473,\n    \"has_mandatory_core_info\": true,\n    \"mandatory_font_mm\": \"2.5\",\n    \"actual_abv\": \"6.2%\",\n    \"abv_stated\": true,\n    \"stated_abv\": \"6.0%\",\n    \"abv_font_mm\": \"2.5\",\n    \"has_nonbeverage_flavor_alcohol\": false,\n    \"uses_beer_class_name\": true,\n    \"has_verbatim_health_warning\": true,\n    \"warning_header_bold_only\": true,\n    \"warning_font_mm\": \"2.0\",\n    \"warning_chars_per_inch\": 20,\n    \"sulfites_ppm\": 12,\n    \"declares_sulfites\": true,\n    \"ingredient_profile\": \"NonExemptSpecialty\",\n    \"has_adjunct_modifier\": false,\n    \"has_approved_formula\": true,\n    \"has_statement_of_composition\": true,\n    \"geo_claim\": \"NonGenericRegional\",\n    \"has_geo_qualifier_or_origin\": true,\n    \"has_explicit_disease_claim\": false,\n    \"has_implied_wellness_claim\": false,\n    \"has_calorie_or_carb_claim\": false,\n    \"has_average_analysis_or_serving_facts\": false,\n    \"implies_contains_spirits\": false,\n    \"references_barrel_or_cocktail\": false,\n    \"spirits_term_overshadows_class\": false,\n    \"llm_cola_precedent_flag\": true\n  }\n}",
     events: "[]",
     defaultTab: "tab-intake",
     source: `# Showcase 15: TTB Malt Beverage COLA Pre-Flight Compliance & Specialist Review (27 C.F.R. Parts 7 & 16)
 
-Try the **Adaptive Intake** tab: enter \`actual_abv = 0.4%\` and \`interstate_commerce = false\` (or \`destination_state_requires_cola = false\`) to resolve \`NoFederalColaRequired\` immediately, or switch to **Evaluate** to see a clean 16 oz specialty label with \`llm_cola_precedent_flag: true\` escalate to \`TtbAlfdSpecialist\` (flip it to \`false\` for advisory \`ColaOutcome::PreFlightPassedNoFlags\`).
+Try the **Adaptive Intake** tab (\`actual_abv = 0.4%\`, \`interstate_commerce = false\`) to see Kleene 3-valued logic resolve \`ColaOutcome::NoFederalColaRequired\` while skipping 28 of 32 fields, or click **Eval (Kleene)** to trigger structured \`TtbAlfdSpecialist\` escalation when an LLM COLA Registry precedent risk flag fires.
+
+This literate \`.law.md\` specification encodes a **post-classification pre-flight screening model** for
+federal Alcohol and Tobacco Tax and Trade Bureau (TTB) Certificate of Label Approval (COLA) rules
+governing malt beverages under **27 C.F.R. Part 7** (T.D. TTB-176 Modernization) and the Alcoholic
+Beverage Labeling Act Health Warning rules under **27 C.F.R. Part 16** (\`27 U.S.C. §§ 205(e), 215\`).
+
+> **Upstream Classification & Non-Authoritative Scope Notice:**
+> Input booleans and enums (e.g., \`has_mandatory_core_info\`, \`ingredient_profile\`, \`geo_claim\`,
+> \`has_explicit_disease_claim\`, \`implies_contains_spirits\`) represent **pre-classified facts** supplied
+> by a compliance reviewer, lab report, or PDF/vision extractor. \`juris\` verifies downstream numeric
+> thresholds, tolerances, and structural requirements over those inputs—it cannot inspect artwork
+> legibility/contrast or grant legal safe harbor with TTB. A \`PreFlightPassedNoFlags\` outcome is an
+> advisory pre-flight pass only, **not** TTB COLA approval.
+
+---
 
 ## 1. Regulatory Authority, Fact Schema & Adjudicator
 
@@ -907,6 +1000,7 @@ enum ColaOutcome {
 struct MaltBeverageLabel {
     interstate_commerce: Bool,
     destination_state_requires_cola: Bool,
+    destination_state_has_similar_labeling_law: Bool,
     container_ml: Int in 50..=50_000,
     has_mandatory_core_info: Bool,
     mandatory_font_mm: Decimal in 0.0..=20.0,
@@ -931,7 +1025,7 @@ struct MaltBeverageLabel {
     has_explicit_disease_claim: Bool,
     has_implied_wellness_claim: Bool,
     has_calorie_or_carb_claim: Bool,
-    has_serving_facts_panel: Bool,
+    has_average_analysis_or_serving_facts: Bool,
     implies_contains_spirits: Bool,
     references_barrel_or_cocktail: Bool,
     spirits_term_overshadows_class: Bool,
@@ -1024,7 +1118,7 @@ pure rule abv_max_font_mm(container_ml: Int in 50..=50_000) -> Decimal {
 ### 3.2 Alcohol Content Statements, Asymmetric Tolerances & \`< 0.5%\` Class Ban (\`27 C.F.R. §§ 7.65, 7.145\`)
 
 \`\`\`juris
-#[cite("27 C.F.R. § 7.65(b)-(c) — Alcohol Content Statement & Asymmetric Tolerance Rules")]
+#[cite("27 C.F.R. §§ 7.53(a)-(b), 7.65(b)-(c) — Alcohol Content Statement, Type-Size Bounds & Tolerances")]
 #[cfr("/us/cfr/t27/s7.65")]
 #[provision_hash("a88eec5e7c75c0b4")]
 pure rule abv_statement_compliant(label: MaltBeverageLabel) -> Bool {
@@ -1032,16 +1126,23 @@ pure rule abv_statement_compliant(label: MaltBeverageLabel) -> Bool {
         false
     } else if !label.abv_stated {
         true
-    } else if label.abv_font_mm < mandatory_min_font_mm(label.container_ml)
-        || label.abv_font_mm > abv_max_font_mm(label.container_ml)
+    } else if label.abv_font_mm > abv_max_font_mm(label.container_ml)
+        || (label.has_nonbeverage_flavor_alcohol
+            && label.abv_font_mm < mandatory_min_font_mm(label.container_ml))
     {
+        // § 7.53(b) maximum (3 mm / 4 mm) applies whether required or optional;
+        // § 7.53(a) minimum (1 mm / 2 mm) applies only to mandatory ABV (§ 7.63(a)(3)).
         false
     } else if label.stated_abv >= 0.5% {
         label.actual_abv >= 0.5%
             && (label.actual_abv - label.stated_abv) <= 0.3%
             && (label.stated_abv - label.actual_abv) <= 0.3%
     } else {
-        label.actual_abv < 0.5% && label.actual_abv == label.stated_abv
+        // § 7.65(b)(2): below 0.5% ABV, statement may be rounded to the nearest tenth (0.05% rounding)
+        // with no additional tolerance beyond rounding and actual ABV strictly below 0.5%.
+        label.actual_abv < 0.5%
+            && (label.actual_abv - label.stated_abv) <= 0.05%
+            && (label.stated_abv - label.actual_abv) <= 0.05%
     }
 }
 
@@ -1112,35 +1213,38 @@ stricter TTB ALFD specialist Needs Correction practice (TTB Rulings 2004-1 / 201
 specialist pushback.
 
 \`\`\`juris
-#[cite("27 C.F.R. § 7.129 — Health-Related Statements (Literal Regulatory Baseline)")]
+#[cite("27 C.F.R. § 7.129(a)-(b) — Health-Related Statements (Express & Implied CFR Baseline)")]
 #[cfr("/us/cfr/t27/s7.129")]
 #[provision_hash("9660f8ecb5afb516")]
 pure rule health_claim_compliant(
     has_explicit_disease_claim: Bool,
     has_implied_wellness_claim: Bool,
     has_calorie_or_carb_claim: Bool,
-    has_serving_facts_panel: Bool,
+    has_average_analysis_or_serving_facts: Bool,
 ) -> Bool {
-    // Literal § 7.129(a)(1) excludes numerical calorie/carb/protein/fat statements from nutritional claims
-    // and § 7.129(b)(2) bars unsubstantiated disease/therapeutic claims.
-    !has_explicit_disease_claim
+    // Verbatim § 7.129(a)(1) & (b)(1)-(2) bars untrue/misleading health-related statements made
+    // "expressly or by implication" as well as unsubstantiated specific health/disease claims,
+    // while excluding numerical calorie/carb/protein/fat statements from § 7.129(a)(1).
+    !has_explicit_disease_claim && !has_implied_wellness_claim
 }
 
-#[cite("27 C.F.R. § 7.129 & TTB Rulings 2004-1 / 2013-2 — Strict Specialist Review")]
+#[cite("27 C.F.R. § 7.129 & TTB Rulings 2004-1 / 2013-2 — Calorie/Carb Average Analysis or Serving Facts")]
 #[cfr("/us/cfr/t27/s7.129")]
 #[provision_hash("9660f8ecb5afb516")]
 interpretation ttb_specialist_health_review of health_claim_compliant
-  by "TTB ALFD Specialist Practice (Rulings 2004-1 & 2013-2)"
+  by "TTB Rulings 2004-1 (Statement of Average Analysis) & 2013-2 (Optional Serving Facts)"
 (
     has_explicit_disease_claim: Bool,
     has_implied_wellness_claim: Bool,
     has_calorie_or_carb_claim: Bool,
-    has_serving_facts_panel: Bool,
+    has_average_analysis_or_serving_facts: Bool,
 ) -> Bool
 {
+    // Under TTB Ruling 2004-1, calorie/carb claims require a Statement of Average Analysis;
+    // TTB Ruling 2013-2 authorizes an optional Serving Facts panel as an alternative.
     !has_explicit_disease_claim
         && !has_implied_wellness_claim
-        && (!has_calorie_or_carb_claim || has_serving_facts_panel)
+        && (!has_calorie_or_carb_claim || has_average_analysis_or_serving_facts)
 }
 
 #[cite("27 C.F.R. § 7.128 — Distilled Spirits & Barrel-Aged References (Literal Regulatory Baseline)")]
@@ -1176,23 +1280,30 @@ interpretation ttb_specialist_barrel_review of spirits_reference_compliant
 
 ## 5. Master Deterministic Gate & Advisory Pre-Flight Screen (\`27 C.F.R. §§ 7.4, 7.21\`)
 
-Under the penultimate paragraph of \`27 U.S.C. § 205(e)\` (codified at \`27 C.F.R. §§ 7.4, 7.21(b)-(c)\`),
-federal Part 7 COLA requirements apply to domestically bottled malt beverages **only** when shipped in
-interstate commerce **and** the destination state imposes identical-in-effect labeling requirements
-(\`label.interstate_commerce && label.destination_state_requires_cola\`). Part 16 Health Warnings still
-apply to all beverages \`>= 0.5% ABV\` regardless of state law.
+Under the penultimate paragraph of \`27 U.S.C. § 205(e)\` (codified at \`27 C.F.R. §§ 7.4(a), 7.21(b)-(c)\`),
+Part 7 distinguishes two separate federal triggers for domestically bottled malt beverages shipped in
+interstate commerce:
+1. **Substantive Part 7 labeling compliance (\`27 C.F.R. § 7.4(a)\`)** applies whenever the destination
+   state imposes *similar* labeling or misbranding requirements—they need not be identical
+   (\`label.interstate_commerce && (label.destination_state_requires_cola || label.destination_state_has_similar_labeling_law)\`).
+2. **A federal COLA certificate (\`27 C.F.R. § 7.21(b)\`)** is required only when the destination state
+   imposes identical-in-effect requirements for Subparts D–I (\`label.interstate_commerce && label.destination_state_requires_cola\`).
+Part 16 Health Warnings still apply to all beverages \`>= 0.5% ABV\` regardless of state law.
 
 Notice that \`!label.llm_cola_precedent_flag\` yields **\`ColaOutcome::PreFlightPassedNoFlags\`**—explicitly
 an advisory pre-flight signal (NOT TTB approval), because an LLM false negative never confers legal
 safe harbor with TTB.
 
 \`\`\`juris
-#[cite("27 C.F.R. §§ 7.4, 7.21 & Part 16 — Deterministic Federal Label Compliance Gate")]
+#[cite("27 C.F.R. §§ 7.4(a), 7.21(b) & Part 16 — Deterministic Federal Label Compliance Gate")]
 #[cfr("/us/cfr/t27/s7.21")]
 #[provision_hash("6c7ffebd9c6c0003")]
 pure rule cola_deterministic_compliant(label: MaltBeverageLabel) -> Bool {
     require health_warning_compliant(label) else return false;
-    if !label.interstate_commerce || !label.destination_state_requires_cola {
+    let part7_substantive_applies = label.interstate_commerce
+        && (label.destination_state_requires_cola
+            || label.destination_state_has_similar_labeling_law);
+    if !part7_substantive_applies {
         true
     } else {
         mandatory_disclosures_compliant(label)
@@ -1204,7 +1315,7 @@ pure rule cola_deterministic_compliant(label: MaltBeverageLabel) -> Bool {
                 label.has_explicit_disease_claim,
                 label.has_implied_wellness_claim,
                 label.has_calorie_or_carb_claim,
-                label.has_serving_facts_panel,
+                label.has_average_analysis_or_serving_facts,
             )
             && spirits_reference_compliant(
                 label.implies_contains_spirits,
@@ -1242,8 +1353,6 @@ rule cola_preflight_review(label: MaltBeverageLabel) -> ColaOutcome ! Discretion
 
 ---
 
----
-
 ## 6. Concrete TTB COLA Regression Tests
 
 \`\`\`juris
@@ -1251,6 +1360,7 @@ test "Compliant 16 oz (473 mL) U.S. craft Pilsner clears deterministic and advis
     let label = MaltBeverageLabel {
         interstate_commerce: true,
         destination_state_requires_cola: true,
+        destination_state_has_similar_labeling_law: true,
         container_ml: 473,
         has_mandatory_core_info: true,
         mandatory_font_mm: 2.5,
@@ -1275,7 +1385,7 @@ test "Compliant 16 oz (473 mL) U.S. craft Pilsner clears deterministic and advis
         has_explicit_disease_claim: false,
         has_implied_wellness_claim: false,
         has_calorie_or_carb_claim: false,
-        has_serving_facts_panel: false,
+        has_average_analysis_or_serving_facts: false,
         implies_contains_spirits: false,
         references_barrel_or_cocktail: false,
         spirits_term_overshadows_class: false,
@@ -1289,6 +1399,7 @@ test "TTB Ruling 2015-1 exempt cherry ale clears without a TTB formula when ingr
     let label = MaltBeverageLabel {
         interstate_commerce: true,
         destination_state_requires_cola: true,
+        destination_state_has_similar_labeling_law: true,
         container_ml: 355,
         has_mandatory_core_info: true,
         mandatory_font_mm: 2.0,
@@ -1313,7 +1424,7 @@ test "TTB Ruling 2015-1 exempt cherry ale clears without a TTB formula when ingr
         has_explicit_disease_claim: false,
         has_implied_wellness_claim: false,
         has_calorie_or_carb_claim: false,
-        has_serving_facts_panel: false,
+        has_average_analysis_or_serving_facts: false,
         implies_contains_spirits: false,
         references_barrel_or_cocktail: false,
         spirits_term_overshadows_class: false,
@@ -1327,6 +1438,7 @@ test "Bold health warning body fails 27 CFR 16.22(a)(2) even when text and size 
     let label = MaltBeverageLabel {
         interstate_commerce: true,
         destination_state_requires_cola: true,
+        destination_state_has_similar_labeling_law: true,
         container_ml: 355,
         has_mandatory_core_info: true,
         mandatory_font_mm: 2.0,
@@ -1351,7 +1463,7 @@ test "Bold health warning body fails 27 CFR 16.22(a)(2) even when text and size 
         has_explicit_disease_claim: false,
         has_implied_wellness_claim: false,
         has_calorie_or_carb_claim: false,
-        has_serving_facts_panel: false,
+        has_average_analysis_or_serving_facts: false,
         implies_contains_spirits: false,
         references_barrel_or_cocktail: false,
         spirits_term_overshadows_class: false,
@@ -1365,6 +1477,7 @@ test "Oversized 4.5 mm ABV font on a 16 oz can fails 27 CFR 7.53(b)(2) 3 mm ceil
     let label = MaltBeverageLabel {
         interstate_commerce: true,
         destination_state_requires_cola: true,
+        destination_state_has_similar_labeling_law: true,
         container_ml: 473,
         has_mandatory_core_info: true,
         mandatory_font_mm: 2.5,
@@ -1389,7 +1502,7 @@ test "Oversized 4.5 mm ABV font on a 16 oz can fails 27 CFR 7.53(b)(2) 3 mm ceil
         has_explicit_disease_claim: false,
         has_implied_wellness_claim: false,
         has_calorie_or_carb_claim: false,
-        has_serving_facts_panel: false,
+        has_average_analysis_or_serving_facts: false,
         implies_contains_spirits: false,
         references_barrel_or_cocktail: false,
         spirits_term_overshadows_class: false,
@@ -1402,6 +1515,7 @@ test "Asymmetric 0.5% ABV cliff rejects 0.6% stated / 0.4% actual despite 0.2% d
     let label = MaltBeverageLabel {
         interstate_commerce: true,
         destination_state_requires_cola: true,
+        destination_state_has_similar_labeling_law: true,
         container_ml: 355,
         has_mandatory_core_info: true,
         mandatory_font_mm: 2.0,
@@ -1426,7 +1540,7 @@ test "Asymmetric 0.5% ABV cliff rejects 0.6% stated / 0.4% actual despite 0.2% d
         has_explicit_disease_claim: false,
         has_implied_wellness_claim: false,
         has_calorie_or_carb_claim: false,
-        has_serving_facts_panel: false,
+        has_average_analysis_or_serving_facts: false,
         implies_contains_spirits: false,
         references_barrel_or_cocktail: false,
         spirits_term_overshadows_class: false,
@@ -1435,10 +1549,89 @@ test "Asymmetric 0.5% ABV cliff rejects 0.6% stated / 0.4% actual despite 0.2% d
     assert_eq(cola_deterministic_compliant(label), false);
 }
 
-test "Intrastate or non-conforming-destination-state shipment requires no federal COLA when Part 16 passes" {
-    let label = MaltBeverageLabel {
+test "Optional 1.5 mm ABV statement and 0.42% rounded to 0.4% both comply with 27 CFR 7.53(a) & 7.65(b)(2)" {
+    // 1. Optional ABV (has_nonbeverage_flavor_alcohol == false) at 1.5 mm on a 355 mL can:
+    //    § 7.53(a) 2 mm minimum applies only to mandatory ABV; § 7.53(b) 3 mm ceiling is respected.
+    let optional_abv = MaltBeverageLabel {
+        interstate_commerce: true,
+        destination_state_requires_cola: true,
+        destination_state_has_similar_labeling_law: true,
+        container_ml: 355,
+        has_mandatory_core_info: true,
+        mandatory_font_mm: 2.0,
+        actual_abv: 5.5%,
+        abv_stated: true,
+        stated_abv: 5.5%,
+        abv_font_mm: 1.5,
+        has_nonbeverage_flavor_alcohol: false,
+        uses_beer_class_name: true,
+        has_verbatim_health_warning: true,
+        warning_header_bold_only: true,
+        warning_font_mm: 2.0,
+        warning_chars_per_inch: 20,
+        sulfites_ppm: 0,
+        declares_sulfites: false,
+        ingredient_profile: IngredientProfile::Traditional,
+        has_adjunct_modifier: false,
+        has_approved_formula: false,
+        has_statement_of_composition: false,
+        geo_claim: GeoOriginClaim::NoGeoClaim,
+        has_geo_qualifier_or_origin: false,
+        has_explicit_disease_claim: false,
+        has_implied_wellness_claim: false,
+        has_calorie_or_carb_claim: false,
+        has_average_analysis_or_serving_facts: false,
+        implies_contains_spirits: false,
+        references_barrel_or_cocktail: false,
+        spirits_term_overshadows_class: false,
+        llm_cola_precedent_flag: false,
+    };
+    assert_eq(cola_deterministic_compliant(optional_abv), true);
+
+    // 2. Non-alcoholic malt beverage at 0.42% actual ABV rounded to 0.4% stated (§ 7.65(b)(2)):
+    let na_rounded = MaltBeverageLabel {
+        interstate_commerce: true,
+        destination_state_requires_cola: true,
+        destination_state_has_similar_labeling_law: true,
+        container_ml: 355,
+        has_mandatory_core_info: true,
+        mandatory_font_mm: 2.0,
+        actual_abv: 0.42%,
+        abv_stated: true,
+        stated_abv: 0.4%,
+        abv_font_mm: 2.0,
+        has_nonbeverage_flavor_alcohol: false,
+        uses_beer_class_name: false,
+        has_verbatim_health_warning: false,
+        warning_header_bold_only: false,
+        warning_font_mm: 0.0,
+        warning_chars_per_inch: 20,
+        sulfites_ppm: 0,
+        declares_sulfites: false,
+        ingredient_profile: IngredientProfile::Traditional,
+        has_adjunct_modifier: false,
+        has_approved_formula: false,
+        has_statement_of_composition: false,
+        geo_claim: GeoOriginClaim::NoGeoClaim,
+        has_geo_qualifier_or_origin: false,
+        has_explicit_disease_claim: false,
+        has_implied_wellness_claim: false,
+        has_calorie_or_carb_claim: false,
+        has_average_analysis_or_serving_facts: false,
+        implies_contains_spirits: false,
+        references_barrel_or_cocktail: false,
+        spirits_term_overshadows_class: false,
+        llm_cola_precedent_flag: false,
+    };
+    assert_eq(cola_deterministic_compliant(na_rounded), true);
+}
+
+test "Distinguishes § 7.21(b) COLA trigger from § 7.4(a) substantive Part 7 similar-state-law jurisdiction" {
+    // No identical COLA rule and no similar state labeling law -> NoFederalColaRequired when Part 16 passes
+    let no_part7 = MaltBeverageLabel {
         interstate_commerce: true,
         destination_state_requires_cola: false,
+        destination_state_has_similar_labeling_law: false,
         container_ml: 473,
         has_mandatory_core_info: false,
         mandatory_font_mm: 0.0,
@@ -1463,19 +1656,58 @@ test "Intrastate or non-conforming-destination-state shipment requires no federa
         has_explicit_disease_claim: false,
         has_implied_wellness_claim: false,
         has_calorie_or_carb_claim: false,
-        has_serving_facts_panel: false,
+        has_average_analysis_or_serving_facts: false,
         implies_contains_spirits: false,
         references_barrel_or_cocktail: false,
         spirits_term_overshadows_class: false,
         llm_cola_precedent_flag: true,
     };
-    assert_eq(cola_preflight_review(label), ColaOutcome::NoFederalColaRequired);
+    assert_eq(cola_preflight_review(no_part7), ColaOutcome::NoFederalColaRequired);
+
+    // No COLA certificate required (§ 7.21(b)), BUT destination state has similar labeling law (§ 7.4(a)):
+    // substantive Part 7 violation still returns DeterministicViolation!
+    let similar_state = MaltBeverageLabel {
+        interstate_commerce: true,
+        destination_state_requires_cola: false,
+        destination_state_has_similar_labeling_law: true,
+        container_ml: 473,
+        has_mandatory_core_info: false,
+        mandatory_font_mm: 0.0,
+        actual_abv: 5.5%,
+        abv_stated: false,
+        stated_abv: 0.0%,
+        abv_font_mm: 0.0,
+        has_nonbeverage_flavor_alcohol: false,
+        uses_beer_class_name: true,
+        has_verbatim_health_warning: true,
+        warning_header_bold_only: true,
+        warning_font_mm: 2.0,
+        warning_chars_per_inch: 22,
+        sulfites_ppm: 0,
+        declares_sulfites: false,
+        ingredient_profile: IngredientProfile::Traditional,
+        has_adjunct_modifier: false,
+        has_approved_formula: false,
+        has_statement_of_composition: false,
+        geo_claim: GeoOriginClaim::NoGeoClaim,
+        has_geo_qualifier_or_origin: false,
+        has_explicit_disease_claim: false,
+        has_implied_wellness_claim: false,
+        has_calorie_or_carb_claim: false,
+        has_average_analysis_or_serving_facts: false,
+        implies_contains_spirits: false,
+        references_barrel_or_cocktail: false,
+        spirits_term_overshadows_class: false,
+        llm_cola_precedent_flag: false,
+    };
+    assert_eq(cola_preflight_review(similar_state), ColaOutcome::DeterministicViolation);
 }
 
 test "Deterministically clean label with LLM COLA Registry precedent risk suspends for specialist review" {
     let label = MaltBeverageLabel {
         interstate_commerce: true,
         destination_state_requires_cola: true,
+        destination_state_has_similar_labeling_law: true,
         container_ml: 473,
         has_mandatory_core_info: true,
         mandatory_font_mm: 2.5,
@@ -1500,7 +1732,7 @@ test "Deterministically clean label with LLM COLA Registry precedent risk suspen
         has_explicit_disease_claim: false,
         has_implied_wellness_claim: false,
         has_calorie_or_carb_claim: false,
-        has_serving_facts_panel: false,
+        has_average_analysis_or_serving_facts: false,
         implies_contains_spirits: false,
         references_barrel_or_cocktail: false,
         spirits_term_overshadows_class: false,

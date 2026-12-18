@@ -77,7 +77,7 @@ fn showcase_13_checks_verifies_tests_exposes_and_cascades() {
     assert_eq!(
         cascade.total_invalidated,
         4,
-        "expected 4 invalidated downstream provisions:\n{}",
+        "expected 4 invalidated/mooted downstream provisions (EPA rule, delegated SIP, EPA reading, and challenger reading of the vacated rule):\n{}",
         cascade.render_pretty()
     );
     let names: Vec<&str> = cascade.impacts.iter().map(|i| i.name.as_str()).collect();

@@ -60,7 +60,7 @@ verify "NO INVESTMENT CLIFF: +$1 of investment income never lowers a working par
     }
 }
 
-// HUNT 2: Should FAIL with a concrete counterexample right at the § 36B 400% FPL ($124,800) cliff!
+// HUNT 2: Should FAIL with a concrete counterexample right at the § 36B 400% FPL ($128,600) cliff!
 verify "NO ACA 400% CLIFF: +$1 of wages never lowers a family of 4's after-tax-and-ACA income" {
     forall earned: Money<USD> in $100_000.00..=$140_000.00 {
         family_of_4_after_tax_and_aca(earned + $1.00)
@@ -68,7 +68,7 @@ verify "NO ACA 400% CLIFF: +$1 of wages never lowers a family of 4's after-tax-a
     }
 }
 
-// HUNT 3: Should FAIL with a concrete counterexample right at the § 36B 133% FPL ($41,496) jump!
+// HUNT 3: Should FAIL with a concrete counterexample right at the § 36B 133% FPL ($42,759.50) jump!
 verify "NO ACA 133% JUMP: +$1 of wages near 133% FPL never lowers a family of 4's net income" {
     forall earned: Money<USD> in $35_000.00..=$50_000.00 {
         family_of_4_after_tax_and_aca(earned + $1.00)

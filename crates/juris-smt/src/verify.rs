@@ -601,13 +601,11 @@ fn verify_non_forall(program: &CheckedProgram, decl: &VerifyDecl) -> PropertyRes
                 },
                 (Ok(_), Ok(smt_report)) => PropertyResult {
                     name: decl.name.clone(),
-                    outcome: VerifyOutcome::Proved,
-                    engine: format!(
-                        "deontic static verifier (symbolic SMT unavailable: {})",
-                        smt_report.engine
-                    ),
+                    outcome: VerifyOutcome::Inconclusive,
+                    engine: format!("deontic symbolic SMT model checker ({})", smt_report.engine),
                     summary: format!(
-                        "deontic contract `{target}` passed static consistency checks (install `z3` for K-step symbolic interleaving proofs)"
+                        "deontic contract `{target}` passed static checks, but K-step symbolic interleaving proof is inconclusive (solver unavailable, timed out, or returned unknown: {})",
+                        smt_report.engine
                     ),
                     counterexample: None,
                     smt2_script: smt_report.smt2_script,
@@ -1019,8 +1017,9 @@ fn verify_preemption_sound(
 
         let mut emitter = SmtEmitter::new(program);
         let mut shared_vals = Vec::with_capacity(higher.param_types.len());
-        for (pname, pty) in &higher.param_types {
-            match emitter.declare_var(pname, pty) {
+        for ((pname, hty), (_, lty)) in higher.param_types.iter().zip(&lower.param_types) {
+            let widened = widen_preemption_param_type(hty, lty);
+            match emitter.declare_var(pname, &widened) {
                 Ok(v) => shared_vals.push((pname.clone(), v)),
                 Err(e) => {
                     return PropertyResult {
@@ -1217,4 +1216,76 @@ fn verify_preemption_sound(
         counterexample: None,
         smt2_script: last_script,
     }
+}
+
+/// Compute the union (wider) domain of two compatible parameter types so `verify_preemption_sound`
+/// never ignores inputs accepted by a lower-authority rule whose bounds are wider than the higher rule's.
+fn widen_preemption_param_type(higher: &Ty, lower: &Ty) -> Ty {
+    match (higher, lower) {
+        (
+            Ty::Bounded {
+                inner: h_inner,
+                min: h_min,
+                max: h_max,
+                inclusive: h_inc,
+            },
+            Ty::Bounded {
+                min: l_min,
+                max: l_max,
+                inclusive: l_inc,
+                ..
+            },
+        ) => {
+            let base = h_inner.base_type();
+            let (Some(hv_lo), Some(lv_lo), Some(hv_hi), Some(lv_hi)) = (
+                parse_bound_numeric(h_min, base),
+                parse_bound_numeric(l_min, base),
+                parse_bound_numeric(h_max, base),
+                parse_bound_numeric(l_max, base),
+            ) else {
+                return (**h_inner).clone();
+            };
+            let min = if lv_lo < hv_lo {
+                l_min.clone()
+            } else {
+                h_min.clone()
+            };
+            let (max, inclusive) = match lv_hi.cmp(&hv_hi) {
+                std::cmp::Ordering::Greater => (l_max.clone(), *l_inc),
+                std::cmp::Ordering::Less => (h_max.clone(), *h_inc),
+                std::cmp::Ordering::Equal => (h_max.clone(), *h_inc || *l_inc),
+            };
+            Ty::Bounded {
+                inner: h_inner.clone(),
+                min,
+                max,
+                inclusive,
+            }
+        }
+        (Ty::Bounded { inner, .. }, _) | (_, Ty::Bounded { inner, .. }) => (**inner).clone(),
+        _ => higher.clone(),
+    }
+}
+
+fn parse_bound_numeric(raw: &str, base: &Ty) -> Option<i128> {
+    let s = raw.trim().replace('_', "");
+    if *base == Ty::Int {
+        return s.parse::<i128>().ok();
+    }
+    if *base == Ty::Percent {
+        return juris_core::decimal::ExactDecimal::parse_percent(&s)
+            .ok()
+            .map(juris_core::decimal::ExactDecimal::raw);
+    }
+    let stripped = s
+        .trim_start_matches('$')
+        .split_whitespace()
+        .last()
+        .unwrap_or(&s);
+    let num_part = stripped.split('.').next().map_or(stripped, |_| {
+        stripped.trim_end_matches(|c: char| c.is_ascii_alphabetic() || c == '.')
+    });
+    juris_core::decimal::ExactDecimal::parse(num_part)
+        .ok()
+        .map(juris_core::decimal::ExactDecimal::raw)
 }

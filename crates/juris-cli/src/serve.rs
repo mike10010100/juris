@@ -200,7 +200,10 @@ fn parse_request_body(body_str: &str) -> Result<JsonValue, (u16, JsonValue)> {
     })
 }
 
-fn parse_eval_options_from_json(body: &JsonValue) -> Result<EvalOptions, String> {
+fn parse_eval_options_from_json(
+    program: &CheckedProgram,
+    body: &JsonValue,
+) -> Result<EvalOptions, String> {
     let mut opts = EvalOptions {
         event_date: default_today(),
         as_of: default_today(),
@@ -223,7 +226,7 @@ fn parse_eval_options_from_json(body: &JsonValue) -> Result<EvalOptions, String>
     }
     if let Some(oracles) = body.get("oracles").and_then(JsonValue::as_object) {
         for (k, v) in oracles {
-            let val = json_to_oracle_val(v)?;
+            let val = json_to_oracle_val(program, k, v)?;
             opts.oracles
                 .insert(k.clone(), val, Some("HTTP API oracle".to_string()));
         }
@@ -231,22 +234,87 @@ fn parse_eval_options_from_json(body: &JsonValue) -> Result<EvalOptions, String>
     Ok(opts)
 }
 
-fn json_to_oracle_val(v: &JsonValue) -> Result<Value, String> {
+fn json_to_oracle_val(
+    program: &CheckedProgram,
+    oracle_key: &str,
+    v: &JsonValue,
+) -> Result<Value, String> {
+    let expected_return = program
+        .all_discretionary_sites()
+        .into_iter()
+        .find(|s| {
+            s.citation == oracle_key || format!("{}@{}", s.citation, s.adjudicator) == oracle_key
+        })
+        .map(|s| s.return_type.as_str());
+
     if let Some(b) = v.as_bool() {
         Ok(Value::Bool(b))
     } else if let Some(i) = v.as_i64() {
-        Ok(Value::Int(i128::from(i)))
+        if expected_return.is_some_and(|rt| rt.starts_with("Decimal")) {
+            Ok(Value::Decimal(juris_core::decimal::ExactDecimal::from_int(
+                i128::from(i),
+            )))
+        } else {
+            Ok(Value::Int(i128::from(i)))
+        }
+    } else if let Some(f) = v.as_f64() {
+        let dec = juris_core::decimal::ExactDecimal::parse(&f.to_string())?;
+        Ok(Value::Decimal(dec))
     } else if let Some(s) = v.as_str() {
         let t = s.trim();
+        if let Some((ename, variant)) = t.split_once("::")
+            && program.enums.contains_key(ename)
+        {
+            return Ok(Value::Enum {
+                enum_name: ename.to_string(),
+                variant: variant.to_string(),
+                payload: None,
+            });
+        }
+        if let Some(rt) = expected_return
+            && let Some(einfo) = program.enums.get(rt)
+            && einfo.variants.iter().any(|(vn, _)| vn == t)
+        {
+            return Ok(Value::Enum {
+                enum_name: einfo.name.clone(),
+                variant: t.to_string(),
+                payload: None,
+            });
+        }
         if let Some(rest) = t.strip_prefix('$') {
             let dec = juris_core::decimal::ExactDecimal::parse(&rest.replace(',', ""))?;
-            Ok(Value::Money {
+            return Ok(Value::Money {
                 currency: "USD".to_string(),
                 amount: dec,
-            })
-        } else {
-            Ok(Value::String(t.to_string()))
+            });
         }
+        if let Some((cur, rest)) = t.split_once(' ')
+            && cur.len() == 3
+            && cur.chars().all(|c| c.is_ascii_uppercase())
+            && let Ok(dec) = juris_core::decimal::ExactDecimal::parse(&rest.trim().replace(',', ""))
+        {
+            return Ok(Value::Money {
+                currency: cur.to_string(),
+                amount: dec,
+            });
+        }
+        if let Some(pct) = t.strip_suffix('%') {
+            let dec = juris_core::decimal::ExactDecimal::parse_percent(pct)?;
+            return Ok(Value::Percent(dec));
+        }
+        if t.len() == 10
+            && t.as_bytes().get(4) == Some(&b'-')
+            && t.as_bytes().get(7) == Some(&b'-')
+            && let Ok(d) = parse_iso_date(t)
+        {
+            return Ok(Value::Date(d));
+        }
+        if expected_return.is_some_and(|rt| rt.starts_with("Decimal"))
+            && let Ok(dec) = juris_core::decimal::ExactDecimal::parse(t)
+        {
+            return Ok(Value::Decimal(dec));
+        }
+        Ok(Value::String(t.to_string()))
     } else {
         Err(format!("unsupported oracle JSON value: {v}"))
     }
@@ -268,12 +336,17 @@ fn handle_post_intake(program: &CheckedProgram, body_str: &str) -> (u16, JsonVal
         .and_then(JsonValue::as_object)
         .cloned()
         .unwrap_or_default();
-    let opts = match parse_eval_options_from_json(&body) {
+    let opts = match parse_eval_options_from_json(program, &body) {
         Ok(o) => o,
         Err(e) => return (400, json!({"ok": false, "error": e})),
     };
+    let event_date = opts.event_date.to_string();
+    let as_of = opts.as_of.to_string();
     match next_questions(program, rule, &inputs, opts) {
-        Ok(res) => (200, json!({"ok": true, "intake": res})),
+        Ok(res) => (
+            200,
+            json!({"ok": true, "event_date": event_date, "as_of": as_of, "intake": res}),
+        ),
         Err(e) => (422, json!({"ok": false, "error": e.to_string()})),
     }
 }
@@ -294,10 +367,12 @@ fn handle_post_decide(program: &CheckedProgram, body_str: &str) -> (u16, JsonVal
         .and_then(JsonValue::as_object)
         .cloned()
         .unwrap_or_default();
-    let opts = match parse_eval_options_from_json(&body) {
+    let opts = match parse_eval_options_from_json(program, &body) {
         Ok(o) => o,
         Err(e) => return (400, json!({"ok": false, "error": e})),
     };
+    let event_date = opts.event_date.to_string();
+    let as_of = opts.as_of.to_string();
     match eval_rule_from_json(program, rule, &inputs, opts) {
         Ok(out) => {
             let (status, value, adjudication, missing_facts) = match &out.result {
@@ -313,6 +388,8 @@ fn handle_post_decide(program: &CheckedProgram, body_str: &str) -> (u16, JsonVal
                 json!({
                     "ok": true,
                     "rule": rule,
+                    "event_date": event_date,
+                    "as_of": as_of,
                     "status": status,
                     "value": value,
                     "adjudication": adjudication,
@@ -342,7 +419,7 @@ fn handle_post_recourse(program: &CheckedProgram, body_str: &str) -> (u16, JsonV
         .and_then(JsonValue::as_object)
         .cloned()
         .unwrap_or_default();
-    let opts = match parse_eval_options_from_json(&body) {
+    let opts = match parse_eval_options_from_json(program, &body) {
         Ok(o) => o,
         Err(e) => return (400, json!({"ok": false, "error": e})),
     };

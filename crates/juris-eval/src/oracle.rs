@@ -56,35 +56,116 @@ impl OracleMap {
     }
 }
 
-/// Validate that a supplied Oracle ruling obeys the bounded return-type contract of a `discretionary` block.
+/// Validate that a supplied Oracle ruling obeys both the exact runtime type and any bounded
+/// refinement contract of a `discretionary` block.
 pub fn validate_ruling_bounds(value: &Value, expected: &Ty, citation: &str) -> Result<(), String> {
-    if let Ty::Bounded {
-        inner,
-        min,
-        max,
-        inclusive,
-    } = expected
-    {
-        validate_ruling_bounds(value, inner, citation)?;
-        let Some(actual) = value.as_numeric_decimal() else {
-            return Err(format!(
-                "oracle ruling for `{citation}` returned non-numeric `{value}` for bounded type `{expected}`"
-            ));
-        };
-        let min_d = parse_bound_number(min)?;
-        let max_d = parse_bound_number(max)?;
-        let ok = if *inclusive {
-            actual >= min_d && actual <= max_d
-        } else {
-            actual >= min_d && actual < max_d
-        };
-        if !ok {
-            return Err(format!(
-                "oracle ruling for `{citation}` violates statutory bounds: `{value}` is outside `{expected}`"
-            ));
+    match expected {
+        Ty::Proven(inner, _) | Ty::Presumed { inner, .. } => {
+            validate_ruling_bounds(value, inner, citation)
         }
+        Ty::Bounded {
+            inner,
+            min,
+            max,
+            inclusive,
+        } => {
+            validate_ruling_bounds(value, inner, citation)?;
+            let Some(actual) = value.as_numeric_decimal() else {
+                return Err(format!(
+                    "oracle ruling for `{citation}` returned non-numeric `{value}` for bounded type `{expected}`"
+                ));
+            };
+            let min_d = parse_bound_number(min)?;
+            let max_d = parse_bound_number(max)?;
+            let ok = if *inclusive {
+                actual >= min_d && actual <= max_d
+            } else {
+                actual >= min_d && actual < max_d
+            };
+            if !ok {
+                return Err(format!(
+                    "oracle ruling for `{citation}` violates statutory bounds: `{value}` is outside `{expected}`"
+                ));
+            }
+            Ok(())
+        }
+        Ty::Bool => match value {
+            Value::Bool(_) => Ok(()),
+            _ => Err(format!(
+                "oracle ruling for `{citation}` has wrong type: expected `Bool`, got `{value}`"
+            )),
+        },
+        Ty::Int => match value {
+            Value::Int(_) => Ok(()),
+            _ => Err(format!(
+                "oracle ruling for `{citation}` has wrong type: expected `Int`, got `{value}`"
+            )),
+        },
+        Ty::Decimal => match value {
+            Value::Decimal(_) | Value::Int(_) => Ok(()),
+            _ => Err(format!(
+                "oracle ruling for `{citation}` has wrong type: expected `Decimal`, got `{value}`"
+            )),
+        },
+        Ty::Percent => match value {
+            Value::Percent(_) => Ok(()),
+            _ => Err(format!(
+                "oracle ruling for `{citation}` has wrong type: expected `Percent`, got `{value}`"
+            )),
+        },
+        Ty::Money(expected_cur) => match value {
+            Value::Money { currency, .. } if currency == expected_cur => Ok(()),
+            Value::Money { currency, .. } => Err(format!(
+                "oracle ruling for `{citation}` has wrong currency: expected `Money<{expected_cur}>`, got `Money<{currency}>`"
+            )),
+            _ => Err(format!(
+                "oracle ruling for `{citation}` has wrong type: expected `Money<{expected_cur}>`, got `{value}`"
+            )),
+        },
+        Ty::Date => match value {
+            Value::Date(_) => Ok(()),
+            _ => Err(format!(
+                "oracle ruling for `{citation}` has wrong type: expected `Date`, got `{value}`"
+            )),
+        },
+        Ty::Duration => match value {
+            Value::Duration { .. } => Ok(()),
+            _ => Err(format!(
+                "oracle ruling for `{citation}` has wrong type: expected `Duration`, got `{value}`"
+            )),
+        },
+        Ty::Physical(expected_unit) => match value {
+            Value::Physical { unit, .. } if unit == expected_unit => Ok(()),
+            _ => Err(format!(
+                "oracle ruling for `{citation}` has wrong type: expected `{expected}`, got `{value}`"
+            )),
+        },
+        Ty::String => match value {
+            Value::String(_) => Ok(()),
+            _ => Err(format!(
+                "oracle ruling for `{citation}` has wrong type: expected `String`, got `{value}`"
+            )),
+        },
+        Ty::Party => match value {
+            Value::Party(_) | Value::String(_) => Ok(()),
+            _ => Err(format!(
+                "oracle ruling for `{citation}` has wrong type: expected `Party`, got `{value}`"
+            )),
+        },
+        Ty::Enum(expected_enum) => match value {
+            Value::Enum { enum_name, .. } if enum_name == expected_enum => Ok(()),
+            _ => Err(format!(
+                "oracle ruling for `{citation}` has wrong type: expected enum `{expected_enum}`, got `{value}`"
+            )),
+        },
+        Ty::Struct(expected_struct) => match value {
+            Value::Struct { name, .. } if name == expected_struct => Ok(()),
+            _ => Err(format!(
+                "oracle ruling for `{citation}` has wrong type: expected struct `{expected_struct}`, got `{value}`"
+            )),
+        },
+        Ty::Any | Ty::Norm | Ty::Unit | Ty::List(_) | Ty::Map(_, _) => Ok(()),
     }
-    Ok(())
 }
 
 fn parse_bound_number(raw: &str) -> Result<ExactDecimal, String> {
@@ -101,4 +182,48 @@ fn parse_bound_number(raw: &str) -> Result<ExactDecimal, String> {
         .trim_end_matches(".mph")
         .trim_end_matches(".acres");
     ExactDecimal::parse(clean)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rejects_mismatched_types_on_unbounded_bool_enum_and_money_oracles() {
+        assert!(
+            validate_ruling_bounds(&Value::String("Garbage".to_string()), &Ty::Bool, "TestCite")
+                .is_err()
+        );
+        assert!(
+            validate_ruling_bounds(
+                &Value::String("PreFlightPassedNoFlags".to_string()),
+                &Ty::Enum("ColaOutcome".to_string()),
+                "TestCite"
+            )
+            .is_err()
+        );
+        assert!(
+            validate_ruling_bounds(
+                &Value::Enum {
+                    enum_name: "ColaOutcome".to_string(),
+                    variant: "PreFlightPassedNoFlags".to_string(),
+                    payload: None,
+                },
+                &Ty::Enum("ColaOutcome".to_string()),
+                "TestCite"
+            )
+            .is_ok()
+        );
+        assert!(
+            validate_ruling_bounds(
+                &Value::Money {
+                    currency: "EUR".to_string(),
+                    amount: ExactDecimal::from_int(10),
+                },
+                &Ty::Money("USD".to_string()),
+                "TestCite"
+            )
+            .is_err()
+        );
+    }
 }

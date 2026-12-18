@@ -45,11 +45,11 @@
 
 use juris_core::decimal::ExactDecimal;
 use juris_core::ir::{CheckedHolding, CheckedProgram, CheckedRule, PrecedentStatus};
-use juris_core::precedent::{find_appellate_split_candidates, find_zombie_precedents};
+use juris_core::precedent::find_appellate_split_candidates;
 use juris_core::types::Ty;
 use juris_syntax::ast::{
-    BinaryOp, Block, CourtTier, Expr, ExprKind, MatchArm, Pattern, Stmt, TypeExpr, UnaryOp,
-    VerifyKind,
+    BinaryOp, Block, CourtTier, Expr, ExprKind, MatchArm, Pattern, PreemptionMode, Stmt, TypeExpr,
+    UnaryOp, VerifyKind,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -71,6 +71,10 @@ pub struct LeanVerifyReport {
     pub warnings: Vec<String>,
     /// Errors reported by the Lean kernel.
     pub errors: Vec<String>,
+    /// Properties in the source `juris` program that are verified by Z3/core rather than Lean 4
+    /// (e.g., `deontic_consistent`, `no_conflicts`, `forbid_retroactive`, non-executable splits).
+    #[serde(default)]
+    pub non_lean_properties: Vec<String>,
 }
 
 /// Metadata tracking each emitted `discretionary` axiom for proof synthesis.
@@ -78,6 +82,7 @@ pub struct LeanVerifyReport {
 struct DiscAxiomInfo {
     rule_name: String,
     ax_name: String,
+    param_names: Vec<String>,
     has_bounds_axiom: bool,
 }
 
@@ -410,7 +415,21 @@ noncomputable def jurisIndex {α : Type} (xs : List α) (i : Int) : α :=
         }
     }
 
-    // Emit explicit Lean 4 `axiom`s for every `discretionary` block (auditable via `#print axioms`!)
+    // Emit explicit Lean 4 `axiom`s for every `discretionary` block (auditable via `#print axioms`!),
+    // parameterized over the enclosing rule's inputs so distinct inputs never collapse to one constant.
+    let rule_params_map: BTreeMap<&str, Vec<(String, String)>> = program
+        .rules
+        .iter()
+        .map(|r| {
+            let ps = r
+                .decl
+                .params
+                .iter()
+                .map(|p| (sanitize_lean_id(&p.name), type_expr_to_lean(&p.ty)))
+                .collect();
+            (r.name.as_str(), ps)
+        })
+        .collect();
     let mut disc_index = 0usize;
     let mut disc_map: Vec<DiscAxiomInfo> = Vec::new();
     for site in program.all_discretionary_sites() {
@@ -421,6 +440,11 @@ noncomputable def jurisIndex {α : Type} (xs : List α) (i : Int) : α :=
             disc_index
         );
         let ret_lean = lean_type_from_str(&site.return_type, program);
+        let params = rule_params_map
+            .get(site.rule_name.as_str())
+            .cloned()
+            .unwrap_or_default();
+        let param_names: Vec<String> = params.iter().map(|(n, _)| n.clone()).collect();
         let _ = writeln!(
             out,
             "/-- Discretionary boundary [{}] adjudicated by `{}`.\n    Prompt: \"{}\"\n    Safe harbors: {} -/",
@@ -433,19 +457,43 @@ noncomputable def jurisIndex {α : Type} (xs : List α) (i : Int) : α :=
                 site.safe_harbor_names.join(", ")
             }
         );
-        let _ = writeln!(out, "axiom {ax_name} : {ret_lean}");
+        if params.is_empty() {
+            let _ = writeln!(out, "axiom {ax_name} : {ret_lean}");
+        } else {
+            let arg_sig = params
+                .iter()
+                .map(|(_, t)| t.as_str())
+                .collect::<Vec<_>>()
+                .join(" → ");
+            let _ = writeln!(out, "axiom {ax_name} : {arg_sig} → {ret_lean}");
+        }
 
         let has_bounds_axiom = parse_bounded_display(&site.return_type).is_some_and(|(lo, hi)| {
-            let _ = writeln!(
-                out,
-                "axiom {ax_name}_bounds : ({lo} : ExactNum) ≤ {ax_name} ∧ {ax_name} ≤ ({hi} : ExactNum)"
-            );
+            if params.is_empty() {
+                let _ = writeln!(
+                    out,
+                    "axiom {ax_name}_bounds : ({lo} : ExactNum) ≤ {ax_name} ∧ {ax_name} ≤ ({hi} : ExactNum)"
+                );
+            } else {
+                let binders = params
+                    .iter()
+                    .map(|(n, t)| format!("({n} : {t})"))
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                let args = param_names.join(" ");
+                let _ = writeln!(
+                    out,
+                    "axiom {ax_name}_bounds : ∀ {binders}, ({lo} : ExactNum) ≤ {ax_name} {args} ∧ {ax_name} {args} ≤ ({hi} : ExactNum)"
+                );
+                let _ = writeln!(out, "grind_pattern {ax_name}_bounds => {ax_name} {args}");
+            }
             true
         });
         out.push('\n');
         disc_map.push(DiscAxiomInfo {
             rule_name: site.rule_name.clone(),
             ax_name,
+            param_names,
             has_bounds_axiom,
         });
     }
@@ -680,18 +728,34 @@ noncomputable def jurisIndex {α : Type} (xs : List α) (i : Int) : α :=
                 .filter(|c| rule_map.contains_key(c.as_str()))
                 .cloned()
                 .collect();
+            let mut body_only_calls = BTreeSet::new();
+            collect_expr_calls(body, &mut body_only_calls);
+            let mut body_callees = BTreeSet::new();
+            for c in &body_only_calls {
+                if let Some(r) = rule_map.get(c.as_str()) {
+                    let mut sub = BTreeSet::new();
+                    collect_block_calls(&r.decl.body, &mut sub);
+                    body_callees.extend(collect_transitive_rules(&sub, &rule_map));
+                }
+            }
+            let root_body_rules: BTreeSet<String> = body_only_calls
+                .iter()
+                .filter(|c| rule_map.contains_key(c.as_str()) && !body_callees.contains(*c))
+                .cloned()
+                .collect();
             let mut helper_lemmas: Vec<String> = Vec::new();
             let mut abstracted_helpers: BTreeSet<String> = BTreeSet::new();
             for (prior_name, prior_rules) in &prior_theorems {
                 if prior_rules.is_empty()
                     || !prior_rules.iter().all(|r| transitive_rules.contains(r))
+                    || prior_rules.iter().any(|r| root_body_rules.contains(r))
                 {
                     continue;
                 }
                 let strictly_indirect = prior_rules.iter().all(|r| !direct_rule_calls.contains(r));
-                let auxiliary_direct = prior_rules.len() == 1
-                    && direct_rule_calls.len() > 1
-                    && prior_rules.iter().all(|r| direct_rule_calls.contains(r));
+                let auxiliary_direct = direct_rule_calls.len() > 1
+                    && prior_rules.iter().any(|r| direct_rule_calls.contains(r))
+                    && !direct_rule_calls.iter().all(|r| prior_rules.contains(r));
                 if strictly_indirect || auxiliary_direct {
                     helper_lemmas.push(prior_name.clone());
                     abstracted_helpers.extend(prior_rules.iter().cloned());
@@ -829,6 +893,11 @@ noncomputable def jurisIndex {α : Type} (xs : List α) (i : Int) : α :=
             } else {
                 for (cidx, cand) in candidates.iter().enumerate() {
                     if !cand.executable_compatible {
+                        let _ = writeln!(
+                            out,
+                            "-- [JURIS_NON_LEAN_PROPERTY] doctrinal_circuit_split `{}` vs `{}`: \"{}\" (non-executable doctrinal holdings; not Lean-verified)\n",
+                            cand.holding_a, cand.holding_b, v.name
+                        );
                         continue;
                     }
                     let (Some(ha), Some(hb)) = (
@@ -922,15 +991,159 @@ noncomputable def jurisIndex {α : Type} (xs : List α) (i : Int) : α :=
             }
         } else if let VerifyKind::PreemptionSound { target } = &v.kind {
             let base_thm = format!("verify_{}_{}", idx + 1, sanitize_lean_id(&v.name));
-            let label = target
-                .as_deref()
-                .map_or_else(|| "all floor/ceiling rules".to_string(), str::to_string);
+            let mut pairs: Vec<(&CheckedRule, &CheckedRule, PreemptionMode)> = Vec::new();
+            for lower in &program.rules {
+                for base_name in lower.decl.overrides.iter().chain(lower.decl.amends.iter()) {
+                    if target.as_deref().is_some_and(|t| t != base_name) {
+                        continue;
+                    }
+                    for higher in &program.rules {
+                        if &higher.name != base_name
+                            || lower.authority.rank() >= higher.authority.rank()
+                        {
+                            continue;
+                        }
+                        let mode = higher.preemption.normalize(higher.non_derogable);
+                        if matches!(mode, PreemptionMode::Floor | PreemptionMode::Ceiling) {
+                            pairs.push((lower, higher, mode));
+                        }
+                    }
+                }
+            }
+            if pairs.is_empty() {
+                let label = target
+                    .as_deref()
+                    .map_or_else(|| "all floor/ceiling rules".to_string(), str::to_string);
+                let _ = writeln!(
+                    out,
+                    "/-- 3D Preemption soundness verification ({label}, 0 overrides): \"{}\" -/",
+                    v.name
+                );
+                let _ = writeln!(out, "theorem {base_thm} : True := trivial\n");
+            } else {
+                for (pidx, (lower, higher, mode)) in pairs.iter().enumerate() {
+                    let thm_name = format!(
+                        "{base_thm}_{}_{}_vs_{}",
+                        pidx + 1,
+                        sanitize_lean_id(&lower.name),
+                        sanitize_lean_id(&higher.name)
+                    );
+                    let _ = writeln!(
+                        out,
+                        "/-- 3D Preemption soundness ({mode}): `{}` ({}) vs `{}` ({}) -/",
+                        lower.name, lower.authority, higher.name, higher.authority
+                    );
+                    let params_compatible = lower.param_types.len() == higher.param_types.len()
+                        && lower
+                            .param_types
+                            .iter()
+                            .zip(&higher.param_types)
+                            .all(|((_, ta), (_, tb))| ta.base_type() == tb.base_type());
+                    let ret_compatible =
+                        lower.return_type.base_type() == higher.return_type.base_type();
+                    if !params_compatible || !ret_compatible {
+                        let _ = writeln!(
+                            out,
+                            "theorem {thm_name} : False := by decide -- signature mismatch between `{}` and `{}`\n",
+                            lower.name, higher.name
+                        );
+                        continue;
+                    }
+                    let _ = write!(out, "theorem {thm_name}");
+                    let mut pnames = Vec::new();
+                    let mut enum_vars = Vec::new();
+                    let mut bound_hyps = Vec::new();
+                    let mut int_vars = BTreeSet::new();
+                    for (hp, lp) in higher.decl.params.iter().zip(&lower.decl.params) {
+                        let pn = sanitize_lean_id(&hp.name);
+                        let lt = type_expr_to_lean(&hp.ty);
+                        if lt == "Int" {
+                            int_vars.insert(hp.name.clone());
+                        }
+                        if let TypeExpr::Named(n, _) = unwrap_type_expr(&hp.ty)
+                            && program.enums.contains_key(n)
+                        {
+                            enum_vars.push(pn.clone());
+                        }
+                        let widened_ty = widen_type_expr(&hp.ty, &lp.ty);
+                        collect_type_bound_hyps(
+                            &widened_ty,
+                            &pn,
+                            program,
+                            &disc_map,
+                            &mut disc_cursor,
+                            &int_vars,
+                            &lean_ctx,
+                            &mut bound_hyps,
+                        );
+                        let _ = write!(out, " ({pn} : {lt})");
+                        pnames.push(pn);
+                    }
+                    let lower_id = sanitize_lean_id(&lower.name);
+                    let higher_id = sanitize_lean_id(&higher.name);
+                    let arg_list = if pnames.is_empty() {
+                        String::new()
+                    } else {
+                        format!(" {}", pnames.join(" "))
+                    };
+                    let op = if *mode == PreemptionMode::Floor {
+                        "≥"
+                    } else {
+                        "≤"
+                    };
+                    let goal = format!("({lower_id}{arg_list}) {op} ({higher_id}{arg_list})");
+                    if bound_hyps.is_empty() {
+                        let _ = writeln!(out, " :\n    {goal} := by");
+                    } else {
+                        let _ = writeln!(out, " :\n    {} → {goal} := by", bound_hyps.join(" → "));
+                    }
+                    let mut direct = BTreeSet::new();
+                    direct.insert(lower.name.clone());
+                    direct.insert(higher.name.clone());
+                    let transitive = collect_transitive_rules(&direct, &rule_map);
+                    let bound_axioms: Vec<&str> = disc_map
+                        .iter()
+                        .filter(|d| d.has_bounds_axiom && transitive.contains(&d.rule_name))
+                        .map(|d| d.ax_name.as_str())
+                        .collect();
+                    let shape = ProofShape {
+                        has_hyps: !bound_hyps.is_empty(),
+                        body_is_conj: false,
+                        uses_list_ops: false,
+                        arith: ArithProofStrategy::Standard,
+                    };
+                    emit_synthesized_proof(
+                        &mut out,
+                        shape,
+                        &enum_vars,
+                        &direct,
+                        &transitive,
+                        &transitive,
+                        &BTreeSet::new(),
+                        &[],
+                        &bound_axioms,
+                    );
+                }
+            }
+        } else if let VerifyKind::DeonticConsistent { target } = &v.kind {
             let _ = writeln!(
                 out,
-                "/-- 3D Preemption soundness verification ({label}): \"{}\" -/",
+                "-- [JURIS_NON_LEAN_PROPERTY] deontic_consistent `{target}`: \"{}\" (verified by Z3 K-step model checker, not Lean 4)\n",
                 v.name
             );
-            let _ = writeln!(out, "theorem {base_thm} : True := trivial\n");
+        } else if matches!(&v.kind, VerifyKind::NoConflicts) {
+            let _ = writeln!(
+                out,
+                "-- [JURIS_NON_LEAN_PROPERTY] no_conflicts: \"{}\" (verified by juris-core bitemporal analyzer, not Lean 4)\n",
+                v.name
+            );
+        } else if let VerifyKind::ForbidRetroactive { domain } = &v.kind {
+            let dlabel = domain.as_deref().unwrap_or("all");
+            let _ = writeln!(
+                out,
+                "-- [JURIS_NON_LEAN_PROPERTY] forbid_retroactive `{dlabel}`: \"{}\" (verified by juris-core bitemporal analyzer, not Lean 4)\n",
+                v.name
+            );
         }
     }
 
@@ -1017,22 +1230,64 @@ structure HoldingMeta where
     }
     out.push_str("]\n\n");
 
-    let zombies = find_zombie_precedents(program);
-    let zombie_list = zombies
-        .iter()
-        .map(|z| {
-            format!(
-                "\"{}::{} -> {}\"",
-                z.dependent_kind,
-                z.dependent_name.replace('"', "\\\""),
-                z.dead_holding.replace('"', "\\\"")
-            )
-        })
-        .collect::<Vec<_>>()
-        .join(", ");
-    let _ = writeln!(
-        out,
-        "def zombiePrecedents : List String := [{zombie_list}]\n"
+    out.push_str("def allPrecedentDependents : List (String × String × List String) := [\n");
+    let mut deps: Vec<(&str, &str, &[String])> = Vec::new();
+    for r in &program.rules {
+        if !r.decl.follows.is_empty() {
+            deps.push(("rule", &r.name, &r.decl.follows));
+        }
+    }
+    for interp in &program.interpretations {
+        if !interp.follows.is_empty() {
+            deps.push(("interpretation", &interp.name, &interp.follows));
+        }
+    }
+    for (idx, (kind, name, follows)) in deps.iter().enumerate() {
+        let flist = follows
+            .iter()
+            .map(|s| format!("\"{}\"", s.replace('"', "\\\"")))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let comma = if idx + 1 < deps.len() { "," } else { "" };
+        let _ = writeln!(
+            out,
+            "  (\"{kind}\", \"{}\", [{flist}]){comma}",
+            name.replace('"', "\\\"")
+        );
+    }
+    out.push_str("]\n\n");
+    out.push_str(
+        "def isDeadPrecedentStatus : PrecedentStatus → Bool
+  | PrecedentStatus.GoodLaw => false
+  | PrecedentStatus.Overruled _ => true
+  | PrecedentStatus.AbrogatedByStatute _ => true
+
+def findHoldingMeta (target : String) : Option HoldingMeta :=
+  allHoldings.find? (fun h => h.name == target)
+
+def reachesDeadHolding : Nat → List String → Bool
+  | 0, _ => false
+  | fuel + 1, targets =>
+    targets.any (fun t =>
+      match findHoldingMeta t with
+      | none => false
+      | some hm => isDeadPrecedentStatus hm.status || reachesDeadHolding fuel hm.follows)
+
+def zombiePrecedents : List String :=
+  let fuel := allHoldings.length + 1
+  let holdingZombies := allHoldings.filterMap (fun h =>
+    if !isDeadPrecedentStatus h.status && reachesDeadHolding fuel h.follows then
+      some s!\"holding::{h.name}\"
+    else
+      none)
+  let depZombies := allPrecedentDependents.filterMap (fun (kind, name, follows) =>
+    if reachesDeadHolding fuel follows then
+      some s!\"{kind}::{name}\"
+    else
+      none)
+  holdingZombies ++ depZombies
+
+",
     );
 
     // Emit executable judicial holdings as total Lean 4 defs
@@ -1080,6 +1335,14 @@ structure HoldingMeta where
 ///
 /// Never claims `verified == true` when `lean` is unavailable or when any `sorry` warning appears.
 pub fn verify_lean4(lean_source: &str) -> LeanVerifyReport {
+    let non_lean_properties: Vec<String> = lean_source
+        .lines()
+        .filter_map(|line| {
+            line.trim()
+                .strip_prefix("-- [JURIS_NON_LEAN_PROPERTY]")
+                .map(|rest| rest.trim().to_string())
+        })
+        .collect();
     let Some(lean_bin) = find_lean_binary() else {
         return LeanVerifyReport {
             verified: false,
@@ -1088,6 +1351,7 @@ pub fn verify_lean4(lean_source: &str) -> LeanVerifyReport {
             sorry_count: 0,
             warnings: Vec::new(),
             errors: vec!["`lean` binary not found on PATH or in ~/.elan/bin/lean".to_string()],
+            non_lean_properties,
         };
     };
 
@@ -1113,6 +1377,7 @@ pub fn verify_lean4(lean_source: &str) -> LeanVerifyReport {
             sorry_count: 0,
             warnings: Vec::new(),
             errors: vec![format!("failed to write temporary Lean file: {e}")],
+            non_lean_properties,
         };
     }
 
@@ -1129,6 +1394,7 @@ pub fn verify_lean4(lean_source: &str) -> LeanVerifyReport {
                 sorry_count: 0,
                 warnings: Vec::new(),
                 errors: vec![format!("failed to invoke `{lean_bin}`: {e}")],
+                non_lean_properties,
             };
         }
     };
@@ -1169,6 +1435,7 @@ pub fn verify_lean4(lean_source: &str) -> LeanVerifyReport {
         sorry_count,
         warnings,
         errors,
+        non_lean_properties,
     }
 }
 
@@ -1316,12 +1583,12 @@ fn emit_synthesized_proof(
         let _ = writeln!(out, "{indent}| rfl");
         let _ = writeln!(
             out,
-            "{indent}| (dsimp only [{direct_opaque_joined}] at *; grind [{helpers_joined}])"
+            "{indent}| (dsimp only [{direct_opaque_joined}] at *; grind (splits := 16) [{helpers_joined}])"
         );
         if compact_opaque_joined != direct_opaque_joined {
             let _ = writeln!(
                 out,
-                "{indent}| (dsimp only [{compact_opaque_joined}] at *; grind [{helpers_joined}])"
+                "{indent}| (dsimp only [{compact_opaque_joined}] at *; grind (splits := 16) [{helpers_joined}])"
             );
         }
         let _ = writeln!(
@@ -1418,6 +1685,73 @@ fn emit_synthesized_proof(
         let _ = writeln!(out, "{pad})");
     }
     out.push('\n');
+}
+
+fn widen_type_expr(higher: &TypeExpr, lower: &TypeExpr) -> TypeExpr {
+    match (higher, lower) {
+        (
+            TypeExpr::Bounded {
+                inner: h_inner,
+                min: h_min,
+                max: h_max,
+                inclusive: h_inc,
+                span,
+            },
+            TypeExpr::Bounded {
+                min: l_min,
+                max: l_max,
+                inclusive: l_inc,
+                ..
+            },
+        ) => {
+            let (Some(hv_lo), Some(lv_lo), Some(hv_hi), Some(lv_hi)) = (
+                expr_scaled_bound(h_min),
+                expr_scaled_bound(l_min),
+                expr_scaled_bound(h_max),
+                expr_scaled_bound(l_max),
+            ) else {
+                return (**h_inner).clone();
+            };
+            let min = if lv_lo < hv_lo {
+                l_min.clone()
+            } else {
+                h_min.clone()
+            };
+            let (max, inclusive) = match lv_hi.cmp(&hv_hi) {
+                std::cmp::Ordering::Greater => (l_max.clone(), *l_inc),
+                std::cmp::Ordering::Less => (h_max.clone(), *h_inc),
+                std::cmp::Ordering::Equal => (h_max.clone(), *h_inc || *l_inc),
+            };
+            TypeExpr::Bounded {
+                inner: h_inner.clone(),
+                min,
+                max,
+                inclusive,
+                span: span.clone(),
+            }
+        }
+        (TypeExpr::Bounded { inner, .. }, _) | (_, TypeExpr::Bounded { inner, .. }) => {
+            (**inner).clone()
+        }
+        _ => higher.clone(),
+    }
+}
+
+fn expr_scaled_bound(expr: &Expr) -> Option<i128> {
+    match &expr.kind {
+        ExprKind::IntLit(i) => Some(*i),
+        ExprKind::DecimalLit(s)
+        | ExprKind::MoneyLit { amount: s, .. }
+        | ExprKind::PhysicalLit { amount: s, .. } => {
+            ExactDecimal::parse(s).ok().map(ExactDecimal::raw)
+        }
+        ExprKind::PercentLit(s) => ExactDecimal::parse_percent(s).ok().map(ExactDecimal::raw),
+        ExprKind::Unary {
+            op: UnaryOp::Neg,
+            expr: inner,
+        } => expr_scaled_bound(inner).map(|v| -v),
+        _ => None,
+    }
 }
 
 fn emit_grind_pattern_arg<'a>(
@@ -2484,7 +2818,13 @@ fn emit_expr_lean(
         ExprKind::Discretionary(d) => {
             let ax = disc_map.get(*disc_cursor).map_or_else(
                 || format!("discretionary_{}", sanitize_lean_id(&d.adjudicator)),
-                |info| info.ax_name.clone(),
+                |info| {
+                    if info.param_names.is_empty() {
+                        info.ax_name.clone()
+                    } else {
+                        format!("({} {})", info.ax_name, info.param_names.join(" "))
+                    }
+                },
             );
             *disc_cursor += 1;
 
@@ -3248,7 +3588,8 @@ verify "CA2 and CA9 harmonized" { no_circuit_split on "IRC §162(a)" }
         let checked = check_program(&prog).unwrap();
         let lean = export_lean4(&checked);
         assert!(lean.contains("inductive CourtTier"));
-        assert!(lean.contains("def zombiePrecedents : List String := []"));
+        assert!(lean.contains("def zombiePrecedents : List String :="));
+        assert!(lean.contains("def reachesDeadHolding"));
         assert!(!lean.contains("sorry"));
 
         let report = verify_lean4(&lean);
@@ -3284,8 +3625,8 @@ rule review(ok: Bool, flagged: Bool) -> Outcome ! Discretionary<Specialist> {
         let checked = check_program(&prog).unwrap();
         let lean = export_lean4(&checked);
         assert!(
-            lean.contains("axiom discretionary_Specialist_1 : Outcome"),
-            "expected enum-typed discretionary axiom:\n{lean}"
+            lean.contains("axiom discretionary_Specialist_1 : Bool → Bool → Outcome"),
+            "expected parameterized enum-typed discretionary axiom:\n{lean}"
         );
         assert!(!lean.contains("sorry"));
 
@@ -3362,6 +3703,96 @@ verify "Elderly status never increases net income" {
                 report.errors
             );
             assert_eq!(report.sorry_count, 0);
+        }
+    }
+
+    #[test]
+    fn lean4_rejects_false_relational_discretionary_equality() {
+        let src = r#"
+adjudicator Court;
+
+rule agency_permit(income: Money<USD> in $0.00..=$1_000_000.00) -> Bool ! Discretionary<Court> {
+    discretionary("Permit Discretion")
+        adjudicator Court
+        returns Bool
+        factors ["public interest"]
+    {
+        ask("Grant permit?")
+    }
+}
+
+verify "Court must issue identical ruling for EVERY two different applicants" {
+    forall a: Money<USD> in $0.00..=$1_000_000.00, b: Money<USD> in $0.00..=$1_000_000.00 {
+        agency_permit(a) == agency_permit(b)
+    }
+}
+"#;
+        let prog = parse_source(src, "disc_soundness.law").unwrap();
+        let checked = check_program(&prog).unwrap();
+        let lean = export_lean4(&checked);
+        assert!(
+            lean.contains("axiom discretionary_Court_1 : ExactNum → Bool"),
+            "expected parameterized discretionary axiom:\n{lean}"
+        );
+        let report = verify_lean4(&lean);
+        if report.lean_available {
+            assert!(
+                !report.verified,
+                "Lean 4 MUST reject false relational equality on parameterized discretionary rule!"
+            );
+        }
+    }
+
+    #[test]
+    fn lean4_rejects_violated_floor_preemption_override() {
+        let src = r#"
+authority Statute(Federal) floor;
+pure rule fed_floor(hours: Int in 1..=40) -> Money<USD> {
+    $7.25 * hours
+}
+
+authority Statute(State:TX);
+pure rule bad_state_floor(hours: Int in 1..=40) -> Money<USD> overrides fed_floor {
+    $1.00 * hours
+}
+
+verify "Federal floor respected" { preemption_sound }
+"#;
+        let prog = parse_source(src, "bad_preemption.law").unwrap();
+        let checked = check_program(&prog).unwrap();
+        let lean = export_lean4(&checked);
+        assert!(
+            lean.contains("(bad_state_floor hours) ≥ (fed_floor hours)"),
+            "expected real floor inequality theorem in Lean:\n{lean}"
+        );
+        let report = verify_lean4(&lean);
+        if report.lean_available {
+            assert!(
+                !report.verified,
+                "Lean 4 MUST reject a $1.00 state override violating a $7.25 federal floor!"
+            );
+        }
+    }
+
+    #[test]
+    fn lean4_rejects_zombie_precedent_inside_kernel() {
+        let src = r#"
+holding old_case court SupremeCourt decided 1984-06-25;
+holding new_case court SupremeCourt decided 2024-06-28 overrules old_case;
+pure rule zombie_rule(x: Int) -> Int follows old_case { x }
+
+verify "No zombies" { no_zombie_precedent }
+"#;
+        let prog = parse_source(src, "zombie_kernel.law").unwrap();
+        let checked = check_program(&prog).unwrap();
+        let lean = export_lean4(&checked);
+        assert!(lean.contains("allPrecedentDependents"));
+        let report = verify_lean4(&lean);
+        if report.lean_available {
+            assert!(
+                !report.verified,
+                "Lean 4 kernel MUST fail `decide` when zombie_rule follows overruled old_case!"
+            );
         }
     }
 }

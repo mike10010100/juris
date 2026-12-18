@@ -2,22 +2,26 @@
 
 Formalization of Regulation (EU) 2016/679 core cross-border compliance rules:
 
-- **Articles 6 & 9 (Lawfulness & Special Categories)**: Distinguishes evidentiary proof
-  burdens (`ClearAndConvincing` explicit consent vs `Preponderance` contractual necessity)
-  and isolates the open-textured Art. 6(1)(f) legitimate-interest balancing test inside a
-  typed `discretionary` boundary adjudicated by `DataProtectionAuthority` (with Recital 47
-  fraud-prevention safe harbor).
-- **Article 33 (72-Hour Breach Notification)**: Models exact `72.hours` (= `3.days`)
-  supervisory-authority notification deadlines via canonical `Date`/`Duration` arithmetic
-  and a non-derogable deontic floor.
+- **Articles 6 & 9 (Lawfulness & Special Categories)**: Models static documentation-threshold
+  provenance tags (`Proven<Bool, ClearAndConvincing>` for explicit consent vs. `Proven<Bool, Preponderance>`
+  for contractual necessity—mapping GDPR's Art. 7 accountability documentation standard onto `juris`'s
+  provenance lattice rather than literal U.S. trial burdens), supports both explicit consent (`Art. 9(2)(a)`)
+  and statutory Art. 9(2)(b)–(j) exceptions (`has_art9_exception`) for special-category data, and isolates
+  the open-textured Art. 6(1)(f) legitimate-interest balancing test inside a typed `discretionary` boundary
+  adjudicated by `DataProtectionAuthority` (with Recital 47 fraud-prevention safe harbor).
+- **Article 33 (72-Hour Breach Notification)**: Models `72.hours` (= `3.days`) supervisory-authority
+  notification deadlines via whole-day `Date`/`Duration` arithmetic and a non-derogable deontic floor
+  (note: whole-day `Date` granularity has up to 23h59m calendar-day rounding; sub-day compliance requires
+  timestamp-level tooling).
 - **Articles 44–46 (Chapter V Adequacy & Onward Transfers)**: Encodes the European
   Commission adequacy registry as a `Map<String, Bool>`, returns tagged enum verdicts
   (`TransferVerdict`), and detects multi-hop onward-transfer data laundering through
   adequate transit jurisdictions via a monotonic `fixpoint` rule verified in both Z3
   (bounded unrolling) and Lean 4.36 (total fuel-bounded recursion).
 - **Article 83(4)–(5) (Two-Tier Administrative Fines)**: Returns typed tagged enum payloads
-  (`GdprFine::Tier1(Money<USD>)` / `GdprFine::Tier2(Money<USD>)`, expressed in 1:1
-  USD-equivalent compliance accounting units for cross-border EU+US aggregation).
+  (`GdprFine::Tier1(Money<USD>)` / `GdprFine::Tier2(Money<USD>)`); statutory Art. 83 caps are
+  €10M/€20M in EUR (supported natively via `Money<EUR>` for standalone EU models) and expressed here
+  in 1:1 USD-equivalent compliance accounting units for direct cross-border aggregation with CCPA `Money<USD>`.
 
 ```juris
 authority Statute(Federal) non_derogable;
@@ -91,31 +95,33 @@ rule gdpr_art6_lawful(
     explicit_consent: Proven<Bool, ClearAndConvincing>,
     contract_needed: Proven<Bool, Preponderance>,
     is_special_category: Bool,
+    has_art9_exception: Bool,
     fraud_prevention: Bool,
 ) -> Bool ! Discretionary<DataProtectionAuthority>
   effective 2018-05-25..
   enacted 2016-04-27
 {
+    let art6_ok = match basis {
+        LawfulBasis::Consent => evidence(explicit_consent),
+        LawfulBasis::ContractNecessity => evidence(contract_needed),
+        LawfulBasis::LegalObligation => true,
+        LawfulBasis::LegitimateInterest => discretionary("GDPR Art. 6(1)(f)")
+            adjudicator DataProtectionAuthority
+            returns Bool
+        {
+            safe_harbor "Recital 47 Fraud Prevention" when fraud_prevention => true;
+            ask("Do the controller's legitimate interests avoid being overridden by the data subject's fundamental rights and freedoms?")
+        },
+    };
     if is_special_category {
-        match basis {
-            LawfulBasis::Consent => evidence(explicit_consent),
-            LawfulBasis::ContractNecessity => false,
-            LawfulBasis::LegalObligation => false,
-            LawfulBasis::LegitimateInterest => false,
-        }
+        // GDPR Art. 9(2): requires BOTH an Art. 6 lawful basis AND either Art. 9(2)(a) explicit
+        // consent or another pre-classified Art. 9(2)(b)-(j) exception (employment, vital interests,
+        // legal claims, public health, etc.).
+        art6_ok
+            && ((basis == LawfulBasis::Consent && evidence(explicit_consent))
+                || has_art9_exception)
     } else {
-        match basis {
-            LawfulBasis::Consent => evidence(explicit_consent),
-            LawfulBasis::ContractNecessity => evidence(contract_needed),
-            LawfulBasis::LegalObligation => true,
-            LawfulBasis::LegitimateInterest => discretionary("GDPR Art. 6(1)(f)")
-                adjudicator DataProtectionAuthority
-                returns Bool
-            {
-                safe_harbor "Recital 47 Fraud Prevention" when fraud_prevention => true;
-                ask("Do the controller's legitimate interests avoid being overridden by the data subject's fundamental rights and freedoms?")
-            },
-        }
+        art6_ok
     }
 }
 

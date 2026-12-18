@@ -16,7 +16,7 @@ pure rule irc_36b_fpl_2025(household_size: Int) -> Money<USD>
   enacted 2025-01-15
 {
     let members = max(1, household_size);
-    $15_060.00 + $5_380.00 * (members - 1)
+    $15_650.00 + $5_500.00 * (members - 1)
 }
 
 pure rule irc_36b_required_contribution(
@@ -64,7 +64,7 @@ pure rule irc_36b_aca_ptc(
 
 verify "REFORMED § 36B: +$1 wages NEVER drops ACA PTC by more than $0.14 for a family of 4 (400% & 133% cliffs eliminated!)" {
     forall status: irc1::FilingStatus,
-           income: Money<USD> in $31_200.00..=$300_000.00,
+           income: Money<USD> in $32_150.00..=$300_000.00,
            slcsp: Money<USD> in $0.00..=$36_000.00
     {
         irc_36b_aca_ptc(status, income, 4, slcsp)

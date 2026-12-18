@@ -11,8 +11,11 @@ The EITC follows a trapezoid in earned income and AGI (`max(earned_income, agi)`
 ### Real Statutory Cliff — 26 U.S.C. § 32(i)
 If a taxpayer's **disqualified investment income** exceeds **$11,950** (2025 inflation-adjusted limit),
 the taxpayer is **100% disqualified** from the EITC—a sudden up to **$8,046 drop** triggered by a
-single extra dollar of interest, dividends, or capital gains. Married Filing Separately is also
-categorically disqualified under **26 U.S.C. § 32(d)**.
+single extra dollar of interest, dividends, or capital gains. Married Filing Separately is generally
+disqualified under **26 U.S.C. § 32(d)** unless the taxpayer qualifies for the permanent ARPA
+separated-spouse exception (`26 U.S.C. § 32(d)(2)(B)`, living apart for the last 6 months or under a
+separation agreement with a qualifying child; this baseline filing-status model covers non-separated
+MFS filers).
 
 ```juris
 import "irc1" as irc1;
@@ -30,7 +33,8 @@ pure rule irc_32_eitc(
   effective 2025-01-01..
   enacted 2024-10-22
 {
-    // 26 U.S.C. § 32(d): Married Filing Separately is statutorily ineligible
+    // 26 U.S.C. § 32(d): Non-separated Married Filing Separately is ineligible
+    // (absent the § 32(d)(2)(B) separated-spouse-with-child exception).
     require status != irc1::FilingStatus::MarriedFilingSeparately else return $0.00;
     // 26 U.S.C. § 32(i): Disqualified investment income cliff ($11,950 in 2025)
     require investment_income <= $11_950.00 else return $0.00;
@@ -73,7 +77,7 @@ verify "IRC § 32 EITC is always bounded between $0 and $8,046.00" {
     }
 }
 
-verify "IRC § 32(d) categorically bars Married Filing Separately from EITC" {
+verify "IRC § 32(d) bars non-separated Married Filing Separately filers from EITC" {
     forall earned: Money<USD> in $0.00..=$100_000.00,
            inv: Money<USD> in $0.00..=$20_000.00,
            kids: Int in 0..=4
