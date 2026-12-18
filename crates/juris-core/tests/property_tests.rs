@@ -1,6 +1,10 @@
 #![forbid(unsafe_code)]
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, missing_docs)]
 
+use juris_core::calendar::{
+    add_business_days, builtin_calendar, business_days_between, is_business_day, next_business_day,
+    prev_business_day,
+};
 use juris_core::date::{
     add_duration, civil_from_days, days_between, days_from_civil, days_in_month, duration_to_hours,
     is_leap_year, parse_iso_date,
@@ -293,5 +297,33 @@ proptest! {
         let r_ty = Ty::Proven(Box::new(Ty::Bool), required);
         let assignable = a_ty.is_assignable_to(&r_ty).is_ok();
         prop_assert_eq!(assignable, actual >= required);
+    }
+
+    #[test]
+    fn business_day_rollover_and_counting_invariants(
+        year in 1990_i32..=2040_i32,
+        month in 1_u8..=12_u8,
+        day_raw in 1_u8..=31_u8,
+        shift in -45_i64..=45_i64,
+        cal_idx in 0_usize..3_usize,
+    ) {
+        let cal_name = ["Weekdays", "USFederal", "USBanking"][cal_idx];
+        let cal = builtin_calendar(cal_name).expect("builtin calendar");
+        let day = day_raw.min(days_in_month(year, month));
+        let d = DateValue { year, month, day };
+
+        let nxt = next_business_day(d, &cal);
+        let prv = prev_business_day(d, &cal);
+        prop_assert!(nxt >= d);
+        prop_assert!(prv <= d);
+        prop_assert!(is_business_day(nxt, &cal));
+        prop_assert!(is_business_day(prv, &cal));
+        prop_assert_eq!(next_business_day(nxt, &cal), nxt);
+        prop_assert_eq!(prev_business_day(prv, &cal), prv);
+
+        let moved = add_business_days(nxt, shift, &cal);
+        prop_assert!(is_business_day(moved, &cal));
+        prop_assert_eq!(business_days_between(nxt, moved, &cal), shift);
+        prop_assert_eq!(business_days_between(moved, nxt, &cal), -shift);
     }
 }

@@ -457,6 +457,15 @@ impl LspServer {
                     5, // Class
                     &d.span,
                 ),
+                Item::Calendar(cal) => (
+                    cal.name.clone(),
+                    cal.extends.as_deref().map_or_else(
+                        || "calendar".to_string(),
+                        |p| format!("calendar extends {p}"),
+                    ),
+                    13, // Enum / Calendar
+                    &cal.span,
+                ),
                 Item::Verify(v) => (
                     format!("verify \"{}\"", v.name),
                     "formal verification".to_string(),
@@ -584,6 +593,13 @@ impl LspServer {
                     "detail": format!("enum ({} variants)", e.variants.len())
                 }));
             }
+            for cal in checked.calendars.values() {
+                items.push(json!({
+                    "label": cal.name,
+                    "kind": 21, // Constant / Calendar
+                    "detail": format!("calendar ({} holiday rules)", cal.holidays.len())
+                }));
+            }
         } else {
             for item in &doc.program.items {
                 match item {
@@ -594,9 +610,33 @@ impl LspServer {
                     Item::Holding(h) => items.push(json!({"label": h.name, "kind": 8})),
                     Item::Struct(s) => items.push(json!({"label": s.name, "kind": 22})),
                     Item::Enum(e) => items.push(json!({"label": e.name, "kind": 13})),
+                    Item::Calendar(c) => items.push(json!({"label": c.name, "kind": 21})),
                     _ => {}
                 }
             }
+        }
+
+        for builtin_cal in ["USFederal", "USBanking", "Weekdays"] {
+            items.push(json!({
+                "label": builtin_cal,
+                "kind": 21,
+                "detail": "built-in business-day calendar"
+            }));
+        }
+        for builtin_fn in [
+            "day_of_week",
+            "is_weekend",
+            "is_business_day",
+            "next_business_day",
+            "prev_business_day",
+            "add_business_days",
+            "business_days_between",
+        ] {
+            items.push(json!({
+                "label": builtin_fn,
+                "kind": 3,
+                "detail": "business-day date built-in"
+            }));
         }
 
         for kw in [
@@ -605,6 +645,10 @@ impl LspServer {
             "import",
             "adjudicator",
             "party",
+            "calendar",
+            "extends",
+            "rollover",
+            "business_days",
             "struct",
             "enum",
             "pure",
@@ -1125,6 +1169,9 @@ fn format_ast_hover(program: &Program, name: &str) -> Option<String> {
             Item::Enum(e) if e.name == name => {
                 return Some(format!("```juris\nenum {}\n```", e.name));
             }
+            Item::Calendar(c) if c.name == name => {
+                return Some(format!("```juris\ncalendar {}\n```", c.name));
+            }
             _ => {}
         }
     }
@@ -1164,6 +1211,7 @@ fn find_symbol_span_in_ast(program: &Program, name: &str) -> Option<Span> {
             Item::Struct(s) if s.name == name => return Some(s.span.clone()),
             Item::Enum(e) if e.name == name => return Some(e.span.clone()),
             Item::Deontic(d) if d.name == name => return Some(d.span.clone()),
+            Item::Calendar(c) if c.name == name => return Some(c.span.clone()),
             _ => {}
         }
     }

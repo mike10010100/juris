@@ -2,6 +2,10 @@ use crate::oracle::{OracleMap, validate_ruling_bounds};
 use crate::trace::{ProofTrace, TraceKind};
 use crate::value::{AdjudicationRequest, EvalVal, Value};
 use juris_core::bitemporal::resolve_rule_family;
+use juris_core::calendar::{
+    add_business_days, business_days_between, day_of_week_iso, is_business_day, is_weekend,
+    next_business_day, prev_business_day,
+};
 use juris_core::date::{add_duration, days_between, default_today, duration_to_hours};
 use juris_core::decimal::ExactDecimal;
 use juris_core::ir::{CheckedHolding, CheckedInterpretation, CheckedProgram, CheckedRule};
@@ -331,8 +335,9 @@ impl<'a> Evaluator<'a> {
                     Ty::Enum(segs[0].clone())
                 }
                 ExprKind::Ident(n) => match n.as_str() {
-                    "len" | "days_between" => Ty::Int,
-                    "contains_key" | "any" | "all" => Ty::Bool,
+                    "len" | "days_between" | "day_of_week" | "business_days_between" => Ty::Int,
+                    "contains_key" | "any" | "all" | "is_weekend" | "is_business_day" => Ty::Bool,
+                    "next_business_day" | "prev_business_day" | "add_business_days" => Ty::Date,
                     "filter" | "min" | "max" | "clamp" | "abs" | "floor_dollars"
                     | "ceil_dollars" | "round_half_up" | "evidence" => {
                         args.first().map_or(Ty::Any, |a| self.infer_expr_ty(a))
@@ -1756,6 +1761,15 @@ impl<'a> Evaluator<'a> {
                 }
                 return Ok(EvalVal::known(Value::Unit));
             }
+            "day_of_week"
+            | "is_weekend"
+            | "is_business_day"
+            | "next_business_day"
+            | "prev_business_day"
+            | "add_business_days"
+            | "business_days_between" => {
+                return self.eval_calendar_builtin(name, args, env);
+            }
             _ => {}
         }
 
@@ -2224,6 +2238,194 @@ impl<'a> Evaluator<'a> {
                 }
             }
             _ => Err(EvalError::Runtime(format!("unknown combinator `{name}`"))),
+        }
+    }
+
+    #[inline(never)]
+    fn eval_calendar_builtin(
+        &mut self,
+        name: &str,
+        args: &[Expr],
+        env: &mut BTreeMap<String, EvalVal>,
+    ) -> Result<EvalVal, EvalError> {
+        match name {
+            "day_of_week" => {
+                if args.len() != 1 {
+                    return Err(EvalError::Runtime(
+                        "day_of_week expects 1 Date argument".to_string(),
+                    ));
+                }
+                match self.eval_expr(&args[0], env)? {
+                    EvalVal::Known {
+                        value: Value::Date(d),
+                        evidence,
+                    } => Ok(EvalVal::known_with_evidence(
+                        Value::Int(i128::from(day_of_week_iso(d))),
+                        evidence,
+                    )),
+                    EvalVal::Unknown { missing_facts } => Ok(EvalVal::Unknown { missing_facts }),
+                    EvalVal::NeedsAdjudication(r) => Ok(EvalVal::NeedsAdjudication(r)),
+                    EvalVal::Known { .. } => Err(EvalError::Runtime(
+                        "day_of_week expects a Date argument".to_string(),
+                    )),
+                }
+            }
+            "is_weekend" => {
+                if args.len() != 1 {
+                    return Err(EvalError::Runtime(
+                        "is_weekend expects 1 Date argument".to_string(),
+                    ));
+                }
+                match self.eval_expr(&args[0], env)? {
+                    EvalVal::Known {
+                        value: Value::Date(d),
+                        evidence,
+                    } => Ok(EvalVal::known_with_evidence(
+                        Value::Bool(is_weekend(d)),
+                        evidence,
+                    )),
+                    EvalVal::Unknown { missing_facts } => Ok(EvalVal::Unknown { missing_facts }),
+                    EvalVal::NeedsAdjudication(r) => Ok(EvalVal::NeedsAdjudication(r)),
+                    EvalVal::Known { .. } => Err(EvalError::Runtime(
+                        "is_weekend expects a Date argument".to_string(),
+                    )),
+                }
+            }
+            "is_business_day" | "next_business_day" | "prev_business_day" => {
+                if !(1..=2).contains(&args.len()) {
+                    return Err(EvalError::Runtime(format!(
+                        "{name} expects 1 or 2 arguments (date [, calendar])"
+                    )));
+                }
+                let cal_name = extract_calendar_name(args.get(1))?;
+                let cal = self.program.resolve_calendar(cal_name).ok_or_else(|| {
+                    EvalError::Runtime(format!("unknown business-day calendar `{cal_name}`"))
+                })?;
+                match self.eval_expr(&args[0], env)? {
+                    EvalVal::Known {
+                        value: Value::Date(d),
+                        evidence,
+                    } => {
+                        let out = match name {
+                            "is_business_day" => Value::Bool(is_business_day(d, &cal)),
+                            "next_business_day" => Value::Date(next_business_day(d, &cal)),
+                            _ => Value::Date(prev_business_day(d, &cal)),
+                        };
+                        Ok(EvalVal::known_with_evidence(out, evidence))
+                    }
+                    EvalVal::Unknown { missing_facts } => Ok(EvalVal::Unknown { missing_facts }),
+                    EvalVal::NeedsAdjudication(r) => Ok(EvalVal::NeedsAdjudication(r)),
+                    EvalVal::Known { .. } => Err(EvalError::Runtime(format!(
+                        "{name} expects a Date as its first argument"
+                    ))),
+                }
+            }
+            "add_business_days" => {
+                if !(2..=3).contains(&args.len()) {
+                    return Err(EvalError::Runtime(
+                        "add_business_days expects 2 or 3 arguments (date, days [, calendar])"
+                            .to_string(),
+                    ));
+                }
+                let cal_name = extract_calendar_name(args.get(2))?;
+                let cal = self.program.resolve_calendar(cal_name).ok_or_else(|| {
+                    EvalError::Runtime(format!("unknown business-day calendar `{cal_name}`"))
+                })?;
+                let dv = self.eval_expr(&args[0], env)?;
+                let nv = self.eval_expr(&args[1], env)?;
+                match (dv, nv) {
+                    (EvalVal::NeedsAdjudication(r), _) | (_, EvalVal::NeedsAdjudication(r)) => {
+                        Ok(EvalVal::NeedsAdjudication(r))
+                    }
+                    (
+                        EvalVal::Unknown {
+                            missing_facts: mut a,
+                        },
+                        EvalVal::Unknown { missing_facts: b },
+                    ) => {
+                        a.extend(b);
+                        Ok(EvalVal::Unknown { missing_facts: a })
+                    }
+                    (EvalVal::Unknown { missing_facts }, _)
+                    | (_, EvalVal::Unknown { missing_facts }) => {
+                        Ok(EvalVal::Unknown { missing_facts })
+                    }
+                    (
+                        EvalVal::Known {
+                            value: Value::Date(d),
+                            evidence: e1,
+                        },
+                        EvalVal::Known {
+                            value: Value::Int(n),
+                            evidence: e2,
+                        },
+                    ) => {
+                        let shift = i64::try_from(n).map_err(|_| {
+                            EvalError::Runtime(format!(
+                                "add_business_days shift {n} out of i64 range"
+                            ))
+                        })?;
+                        Ok(EvalVal::known_with_evidence(
+                            Value::Date(add_business_days(d, shift, &cal)),
+                            e1.min(e2),
+                        ))
+                    }
+                    _ => Err(EvalError::Runtime(
+                        "add_business_days expects (Date, Int [, Calendar])".to_string(),
+                    )),
+                }
+            }
+            "business_days_between" => {
+                if !(2..=3).contains(&args.len()) {
+                    return Err(EvalError::Runtime(
+                        "business_days_between expects 2 or 3 arguments (start, end [, calendar])"
+                            .to_string(),
+                    ));
+                }
+                let cal_name = extract_calendar_name(args.get(2))?;
+                let cal = self.program.resolve_calendar(cal_name).ok_or_else(|| {
+                    EvalError::Runtime(format!("unknown business-day calendar `{cal_name}`"))
+                })?;
+                let av = self.eval_expr(&args[0], env)?;
+                let bv = self.eval_expr(&args[1], env)?;
+                match (av, bv) {
+                    (EvalVal::NeedsAdjudication(r), _) | (_, EvalVal::NeedsAdjudication(r)) => {
+                        Ok(EvalVal::NeedsAdjudication(r))
+                    }
+                    (
+                        EvalVal::Unknown {
+                            missing_facts: mut a,
+                        },
+                        EvalVal::Unknown { missing_facts: b },
+                    ) => {
+                        a.extend(b);
+                        Ok(EvalVal::Unknown { missing_facts: a })
+                    }
+                    (EvalVal::Unknown { missing_facts }, _)
+                    | (_, EvalVal::Unknown { missing_facts }) => {
+                        Ok(EvalVal::Unknown { missing_facts })
+                    }
+                    (
+                        EvalVal::Known {
+                            value: Value::Date(a),
+                            evidence: e1,
+                        },
+                        EvalVal::Known {
+                            value: Value::Date(b),
+                            evidence: e2,
+                        },
+                    ) => Ok(EvalVal::known_with_evidence(
+                        Value::Int(i128::from(business_days_between(a, b, &cal))),
+                        e1.min(e2),
+                    )),
+                    _ => Err(EvalError::Runtime(
+                        "business_days_between expects (Date, Date [, Calendar])".to_string(),
+                    )),
+                }
+            }
+            _ => Err(EvalError::Runtime(format!(
+                "unknown calendar builtin `{name}`"
+            ))),
         }
     }
 }
@@ -2714,6 +2916,7 @@ fn expr_to_bound_str(e: &Expr) -> String {
         ExprKind::DecimalLit(s) => s.clone(),
         ExprKind::MoneyLit { amount, .. } => format!("${amount}"),
         ExprKind::PercentLit(s) => format!("{s}%"),
+        ExprKind::DateLit(d) => d.to_string(),
         ExprKind::PhysicalLit { amount, unit } => format!("{amount}.{unit}"),
         ExprKind::Unary {
             op: UnaryOp::Neg,
@@ -2754,4 +2957,13 @@ fn expr_has_return(expr: &Expr) -> bool {
         ExprKind::Match { arms, .. } => arms.iter().any(|a| expr_has_return(&a.body)),
         _ => false,
     }
+}
+
+fn extract_calendar_name(arg: Option<&Expr>) -> Result<&str, EvalError> {
+    arg.map_or(Ok("USFederal"), |expr| match &expr.kind {
+        ExprKind::Ident(name) | ExprKind::StringLit(name) => Ok(name.as_str()),
+        _ => Err(EvalError::Runtime(
+            "calendar argument must be a calendar identifier or string literal".to_string(),
+        )),
+    })
 }

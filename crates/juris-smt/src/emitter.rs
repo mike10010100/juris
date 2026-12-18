@@ -1,14 +1,17 @@
 use juris_core::bitemporal::resolve_rule_family;
+use juris_core::calendar::{
+    ResolvedCalendar, holiday_epoch_days_in_range, max_non_business_streak,
+};
 use juris_core::date::duration_to_hours;
 use juris_core::decimal::ExactDecimal;
 use juris_core::ir::{CheckedHolding, CheckedInterpretation, CheckedProgram, CheckedRule};
 use juris_core::types::Ty;
 use juris_syntax::ast::{
-    BinaryOp, Block, DateValue, Expr, ExprKind, MatchArm, Pattern, PhysicalUnit, Stmt, TypeExpr,
-    UnaryOp,
+    BinaryOp, Block, DateValue, Expr, ExprKind, MatchArm, Pattern, PhysicalUnit, QuantVar, Stmt,
+    TypeExpr, UnaryOp,
 };
 use juris_syntax::span::Span;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 
 /// Classification of a structural branch or guard site recorded for dead-law hunting.
@@ -89,6 +92,14 @@ pub struct SmtEmitter<'a> {
     pub bounded_list_assumptions: Vec<(String, usize, bool)>,
     /// Bounded fixpoint unrolling assumptions introduced during lowering: `(rule_name, max_depth)`.
     pub bounded_fixpoint_assumptions: Vec<(String, usize)>,
+    /// Year horizon `(start_year, end_year)` over which statutory holidays are materialized in SMT.
+    pub calendar_horizon: (i32, i32),
+    /// `true` when all quantified `Date` variables have explicit bounds covered by `calendar_horizon`.
+    pub calendar_horizon_exact: bool,
+    /// Bounded calendar-horizon assumptions introduced when querying holiday calendars on unbounded dates.
+    pub bounded_calendar_assumptions: Vec<(String, i32, i32)>,
+    /// Calendar helper `(define-fun ...)` symbols already emitted into `declarations`.
+    emitted_calendar_helpers: BTreeSet<String>,
     /// Optional bitemporal `(event_date, as_of)` snapshot used to resolve rule calls.
     pub temporal_snapshot: Option<(DateValue, DateValue)>,
     /// Shared symbolic discretionary uninterpreted functions/constants keyed by
@@ -128,6 +139,10 @@ impl<'a> SmtEmitter<'a> {
             list_bounds: BTreeMap::new(),
             bounded_list_assumptions: Vec::new(),
             bounded_fixpoint_assumptions: Vec::new(),
+            calendar_horizon: (2020, 2035),
+            calendar_horizon_exact: false,
+            bounded_calendar_assumptions: Vec::new(),
+            emitted_calendar_helpers: BTreeSet::new(),
             temporal_snapshot: None,
             shared_discretionary: BTreeMap::new(),
             active_call_args: Vec::new(),
@@ -160,6 +175,10 @@ impl<'a> SmtEmitter<'a> {
             list_bounds: BTreeMap::new(),
             bounded_list_assumptions: Vec::new(),
             bounded_fixpoint_assumptions: Vec::new(),
+            calendar_horizon: (2020, 2035),
+            calendar_horizon_exact: false,
+            bounded_calendar_assumptions: Vec::new(),
+            emitted_calendar_helpers: BTreeSet::new(),
             temporal_snapshot,
             shared_discretionary,
             active_call_args: Vec::new(),
@@ -245,10 +264,53 @@ impl<'a> SmtEmitter<'a> {
                 .collect();
             parts.push(format!("bounded fixpoint unrolling ({})", fps.join(", ")));
         }
+        if !self.bounded_calendar_assumptions.is_empty() {
+            let cals: Vec<String> = self
+                .bounded_calendar_assumptions
+                .iter()
+                .map(|(name, lo, hi)| format!("`{name}` holidays materialized for {lo}..={hi}"))
+                .collect();
+            parts.push(format!("bounded calendar horizon ({})", cals.join(", ")));
+        }
         if parts.is_empty() {
             None
         } else {
             Some(parts.join("; "))
+        }
+    }
+
+    /// Infer an exact holiday materialization horizon from quantified `Date in lo..=hi` bounds.
+    ///
+    /// When every quantified `Date` variable carries explicit date bounds, marks the horizon exact
+    /// (covering `[min_year - 1 ..= max_year + 1]`) so Z3 emits zero bounded-horizon caveats.
+    pub fn infer_calendar_horizon_from_vars(&mut self, vars: &[QuantVar]) {
+        let mut saw_date = false;
+        let mut all_bounded = true;
+        let mut min_y = i32::MAX;
+        let mut max_y = i32::MIN;
+        for qv in vars {
+            match &qv.ty {
+                TypeExpr::Bounded {
+                    inner, min, max, ..
+                } if matches!(inner.as_ref(), TypeExpr::Named(name, _) if name == "Date") => {
+                    saw_date = true;
+                    if let (ExprKind::DateLit(lo), ExprKind::DateLit(hi)) = (&min.kind, &max.kind) {
+                        min_y = min_y.min(lo.year);
+                        max_y = max_y.max(hi.year);
+                    } else {
+                        all_bounded = false;
+                    }
+                }
+                TypeExpr::Named(name, _) if name == "Date" => {
+                    saw_date = true;
+                    all_bounded = false;
+                }
+                _ => {}
+            }
+        }
+        if saw_date && all_bounded && min_y <= max_y {
+            self.calendar_horizon = (min_y.saturating_sub(1), max_y.saturating_add(1));
+            self.calendar_horizon_exact = true;
         }
     }
 
@@ -987,6 +1049,13 @@ impl<'a> SmtEmitter<'a> {
                         let b = self.emit_expr(&args[1], env)?.as_atom()?;
                         Ok(SmtVal::Atom(format!("(- {b} {a})")))
                     }
+                    "day_of_week"
+                    | "is_weekend"
+                    | "is_business_day"
+                    | "next_business_day"
+                    | "prev_business_day"
+                    | "add_business_days"
+                    | "business_days_between" => self.emit_calendar_builtin(name, args, env),
                     "len" if args.len() == 1 => {
                         let lv = self.emit_expr(&args[0], env)?;
                         match lv {
@@ -1687,8 +1756,9 @@ impl<'a> SmtEmitter<'a> {
                     Ty::Enum(segs[0].clone())
                 }
                 ExprKind::Ident(n) => match n.as_str() {
-                    "len" | "days_between" => Ty::Int,
-                    "contains_key" | "any" | "all" => Ty::Bool,
+                    "len" | "days_between" | "day_of_week" | "business_days_between" => Ty::Int,
+                    "contains_key" | "any" | "all" | "is_weekend" | "is_business_day" => Ty::Bool,
+                    "next_business_day" | "prev_business_day" | "add_business_days" => Ty::Date,
                     "filter" | "insert" | "min" | "max" | "clamp" | "abs" | "floor_dollars"
                     | "ceil_dollars" | "round_half_up" | "evidence" => {
                         args.first().map_or(Ty::Any, |a| self.infer_expr_ty(a))
@@ -1781,6 +1851,14 @@ impl<'a> SmtEmitter<'a> {
                 right,
             } => self.expr_looks_date(left) && self.expr_looks_duration(right),
             ExprKind::Call { callee, .. } => match &callee.kind {
+                ExprKind::Ident(n)
+                    if matches!(
+                        n.as_str(),
+                        "next_business_day" | "prev_business_day" | "add_business_days"
+                    ) =>
+                {
+                    true
+                }
                 ExprKind::Ident(n) => self
                     .program
                     .rules
@@ -1820,6 +1898,14 @@ impl<'a> SmtEmitter<'a> {
                 right,
             } => self.expr_looks_duration(left) && self.expr_looks_duration(right),
             ExprKind::Call { callee, .. } => match &callee.kind {
+                ExprKind::Ident(n)
+                    if matches!(
+                        n.as_str(),
+                        "next_business_day" | "prev_business_day" | "add_business_days"
+                    ) =>
+                {
+                    true
+                }
                 ExprKind::Ident(n) => self
                     .program
                     .rules
@@ -2003,7 +2089,20 @@ impl<'a> SmtEmitter<'a> {
                     .any(|(f, t)| f == field && matches!(t.base_type(), Ty::Int | Ty::Date))
             }),
             ExprKind::Call { callee, .. } => match &callee.kind {
-                ExprKind::Ident(n) if n == "len" || n == "days_between" => true,
+                ExprKind::Ident(n)
+                    if matches!(
+                        n.as_str(),
+                        "len"
+                            | "days_between"
+                            | "day_of_week"
+                            | "business_days_between"
+                            | "next_business_day"
+                            | "prev_business_day"
+                            | "add_business_days"
+                    ) =>
+                {
+                    true
+                }
                 ExprKind::Ident(n) => self
                     .program
                     .rules
@@ -2433,6 +2532,250 @@ impl<'a> SmtEmitter<'a> {
         }
         self.program.rules.iter().find(|r| r.name == name)
     }
+
+    #[inline(never)]
+    fn emit_calendar_builtin(
+        &mut self,
+        name: &str,
+        args: &[Expr],
+        env: &BTreeMap<String, SmtVal>,
+    ) -> Result<SmtVal, String> {
+        match name {
+            "day_of_week" if args.len() == 1 => {
+                let d = self.emit_expr(&args[0], env)?.as_atom()?;
+                Ok(SmtVal::Atom(format!("(+ (mod (+ {d} 3) 7) 1)")))
+            }
+            "is_weekend" if args.len() == 1 => {
+                let d = self.emit_expr(&args[0], env)?.as_atom()?;
+                Ok(SmtVal::Atom(format!("(>= (+ (mod (+ {d} 3) 7) 1) 6)")))
+            }
+            "is_business_day" if (1..=2).contains(&args.len()) => {
+                let d = self.emit_expr(&args[0], env)?.as_atom()?;
+                let cal_name = smt_extract_calendar_name(args.get(1))?;
+                let fn_name = self.ensure_smt_is_bday(cal_name)?;
+                Ok(SmtVal::Atom(format!("({fn_name} {d})")))
+            }
+            "next_business_day" if (1..=2).contains(&args.len()) => {
+                let d = self.emit_expr(&args[0], env)?.as_atom()?;
+                let cal_name = smt_extract_calendar_name(args.get(1))?;
+                let fn_name = self.ensure_smt_rollover_bday(cal_name, true)?;
+                Ok(SmtVal::Atom(format!("({fn_name} {d})")))
+            }
+            "prev_business_day" if (1..=2).contains(&args.len()) => {
+                let d = self.emit_expr(&args[0], env)?.as_atom()?;
+                let cal_name = smt_extract_calendar_name(args.get(1))?;
+                let fn_name = self.ensure_smt_rollover_bday(cal_name, false)?;
+                Ok(SmtVal::Atom(format!("({fn_name} {d})")))
+            }
+            "add_business_days" if (2..=3).contains(&args.len()) => {
+                let d = self.emit_expr(&args[0], env)?.as_atom()?;
+                let n = self.emit_expr(&args[1], env)?.as_atom()?;
+                let cal_name = smt_extract_calendar_name(args.get(2))?;
+                if eval_const_int_expr(&args[1]) == Some(0) {
+                    return Ok(SmtVal::Atom(d));
+                }
+                if eval_const_int_expr(&args[1]).is_none()
+                    && self
+                        .program
+                        .resolve_calendar(cal_name)
+                        .is_some_and(|c| !c.holidays.is_empty())
+                {
+                    self.calendar_horizon_exact = false;
+                }
+                let is_bday_fn = self.ensure_smt_is_bday(cal_name)?;
+                let between_fn = self.ensure_smt_bdays_between(cal_name)?;
+                let res_sym = self.fresh_let("abd");
+                self.declarations
+                    .push(format!("(declare-const {res_sym} Int)"));
+                let def_body = match eval_const_int_expr(&args[1]) {
+                    Some(k) if k > 0 => format!(
+                        "(and (> {res_sym} {d}) ({is_bday_fn} {res_sym}) (= ({between_fn} {d} {res_sym}) {k}))"
+                    ),
+                    Some(k) if k < 0 => format!(
+                        "(and (< {res_sym} {d}) ({is_bday_fn} {res_sym}) (= ({between_fn} (- {res_sym} 1) (- {d} 1)) {}))",
+                        k.unsigned_abs()
+                    ),
+                    _ => format!(
+                        "(and (=> (= {n} 0) (= {res_sym} {d})) (=> (> {n} 0) (and (> {res_sym} {d}) ({is_bday_fn} {res_sym}) (= ({between_fn} {d} {res_sym}) {n}))) (=> (< {n} 0) (and (< {res_sym} {d}) ({is_bday_fn} {res_sym}) (= ({between_fn} (- {res_sym} 1) (- {d} 1)) (- {n})))))"
+                    ),
+                };
+                let wrapped = self.wrap_active_lets(def_body);
+                self.extra_assertions.push(format!("(assert {wrapped})"));
+                Ok(SmtVal::Atom(res_sym))
+            }
+            "business_days_between" if (2..=3).contains(&args.len()) => {
+                let a = self.emit_expr(&args[0], env)?.as_atom()?;
+                let b = self.emit_expr(&args[1], env)?.as_atom()?;
+                let cal_name = smt_extract_calendar_name(args.get(2))?;
+                let fn_name = self.ensure_smt_bdays_between(cal_name)?;
+                Ok(SmtVal::Atom(format!("({fn_name} {a} {b})")))
+            }
+            _ => Err(format!(
+                "invalid arguments to calendar builtin `{name}` in SMT lowering"
+            )),
+        }
+    }
+
+    fn resolve_smt_calendar(&mut self, cal_name: &str) -> Result<ResolvedCalendar, String> {
+        let cal = self
+            .program
+            .resolve_calendar(cal_name)
+            .ok_or_else(|| format!("unknown business-day calendar `{cal_name}`"))?;
+        if !cal.holidays.is_empty() && !self.calendar_horizon_exact {
+            let entry = (
+                cal.name.clone(),
+                self.calendar_horizon.0,
+                self.calendar_horizon.1,
+            );
+            if !self.bounded_calendar_assumptions.contains(&entry) {
+                self.bounded_calendar_assumptions.push(entry);
+            }
+        }
+        Ok(cal)
+    }
+
+    fn ensure_smt_is_bday(&mut self, cal_name: &str) -> Result<String, String> {
+        let cal = self.resolve_smt_calendar(cal_name)?;
+        let safe = sanitize_smt_cal_name(&cal.name);
+        let fn_name = format!("__juris_is_bday_{safe}");
+        if self.emitted_calendar_helpers.contains(&fn_name) {
+            return Ok(fn_name);
+        }
+        let mut clauses = Vec::new();
+        if cal.weekends.len() == 2
+            && cal.weekends.contains(&juris_syntax::ast::Weekday::Saturday)
+            && cal.weekends.contains(&juris_syntax::ast::Weekday::Sunday)
+        {
+            clauses.push("(< dow 6)".to_string());
+        } else {
+            for wd in &cal.weekends {
+                clauses.push(format!("(not (= dow {}))", wd.iso_number()));
+            }
+        }
+        let holidays =
+            holiday_epoch_days_in_range(&cal, self.calendar_horizon.0, self.calendar_horizon.1);
+        for h in holidays {
+            clauses.push(format!("(not (= d {}))", smt_int_lit(h)));
+        }
+        let inner_body = match clauses.len() {
+            0 => "true".to_string(),
+            1 => clauses.pop().unwrap_or_else(|| "true".to_string()),
+            _ => format!("(and {})", clauses.join(" ")),
+        };
+        let body = if cal.weekends.is_empty() {
+            inner_body
+        } else {
+            format!("(let ((dow (+ (mod (+ d 3) 7) 1))) {inner_body})")
+        };
+        self.declarations
+            .push(format!("(define-fun {fn_name} ((d Int)) Bool {body})"));
+        self.emitted_calendar_helpers.insert(fn_name.clone());
+        Ok(fn_name)
+    }
+
+    fn ensure_smt_rollover_bday(
+        &mut self,
+        cal_name: &str,
+        forward: bool,
+    ) -> Result<String, String> {
+        let is_bday_fn = self.ensure_smt_is_bday(cal_name)?;
+        let cal = self.resolve_smt_calendar(cal_name)?;
+        let safe = sanitize_smt_cal_name(&cal.name);
+        let fn_name = if forward {
+            format!("__juris_next_bday_{safe}")
+        } else {
+            format!("__juris_prev_bday_{safe}")
+        };
+        if self.emitted_calendar_helpers.contains(&fn_name) {
+            return Ok(fn_name);
+        }
+        let streak =
+            max_non_business_streak(&cal, self.calendar_horizon.0, self.calendar_horizon.1);
+        let max_k = streak.saturating_add(2).clamp(7, 31);
+        let mut acc = if forward {
+            format!("(+ d {max_k})")
+        } else {
+            format!("(- d {max_k})")
+        };
+        for k in (0..max_k).rev() {
+            let cand = if k == 0 {
+                "d".to_string()
+            } else if forward {
+                format!("(+ d {k})")
+            } else {
+                format!("(- d {k})")
+            };
+            acc = format!("(ite ({is_bday_fn} {cand}) {cand} {acc})");
+        }
+        self.declarations
+            .push(format!("(define-fun {fn_name} ((d Int)) Int {acc})"));
+        self.emitted_calendar_helpers.insert(fn_name.clone());
+        Ok(fn_name)
+    }
+
+    fn ensure_smt_bdays_between(&mut self, cal_name: &str) -> Result<String, String> {
+        let cal = self.resolve_smt_calendar(cal_name)?;
+        let safe = sanitize_smt_cal_name(&cal.name);
+        let fn_name = format!("__juris_bdays_between_{safe}");
+        if self.emitted_calendar_helpers.contains(&fn_name) {
+            return Ok(fn_name);
+        }
+        let non_weekends_per_week = 7_usize.saturating_sub(cal.weekends.len());
+        let not_weekend_expr = |day_expr: &str| -> String {
+            if cal.weekends.is_empty() {
+                return "true".to_string();
+            }
+            let conds: Vec<String> = cal
+                .weekends
+                .iter()
+                .map(|w| {
+                    format!(
+                        "(not (= (+ (mod (+ {day_expr} 3) 7) 1) {}))",
+                        w.iso_number()
+                    )
+                })
+                .collect();
+            if conds.len() == 1 {
+                conds[0].clone()
+            } else {
+                format!("(and {})", conds.join(" "))
+            }
+        };
+
+        let mut rem_terms = Vec::with_capacity(6);
+        for k in 1..=6 {
+            let nw = not_weekend_expr(&format!("(+ lo {k})"));
+            rem_terms.push(format!("(ite (and (<= {k} r) {nw}) 1 0)"));
+        }
+        let mut sum_terms = vec![format!("(* {non_weekends_per_week} w)")];
+        sum_terms.extend(rem_terms);
+        let non_wk_sum = format!("(+ {})", sum_terms.join(" "));
+
+        let holidays =
+            holiday_epoch_days_in_range(&cal, self.calendar_horizon.0, self.calendar_horizon.1);
+        let mut hol_terms = Vec::new();
+        for h in holidays {
+            let wd = juris_core::calendar::day_of_week(juris_core::date::civil_from_days(h));
+            if !cal.weekends.contains(&wd) {
+                let hs = smt_int_lit(h);
+                hol_terms.push(format!("(ite (and (< lo {hs}) (<= {hs} hi)) 1 0)"));
+            }
+        }
+        let count_expr = match hol_terms.len() {
+            0 => non_wk_sum,
+            1 => format!("(- {non_wk_sum} {})", hol_terms[0]),
+            _ => format!("(- {non_wk_sum} (+ {}))", hol_terms.join(" ")),
+        };
+
+        let body = format!(
+            "(ite (= a b) 0 (let ((lo (ite (< a b) a b)) (hi (ite (< a b) b a))) (let ((w (div (- hi lo) 7)) (r (mod (- hi lo) 7))) (let ((cnt {count_expr})) (ite (< a b) cnt (- cnt))))))"
+        );
+        self.declarations.push(format!(
+            "(define-fun {fn_name} ((a Int) (b Int)) Int {body})"
+        ));
+        self.emitted_calendar_helpers.insert(fn_name.clone());
+        Ok(fn_name)
+    }
 }
 
 /// Lowered SMT-LIB2 representation of a scalar formula, struct, tagged enum, list, or map.
@@ -2712,6 +3055,10 @@ fn bound_str_to_smt(raw: &str, ty: &Ty) -> Result<String, String> {
             i.to_string()
         });
     }
+    if *ty == Ty::Date {
+        let d = juris_core::date::parse_iso_date(s)?;
+        return Ok(smt_int_lit(juris_core::date::days_from_civil(d)));
+    }
     let clean = s
         .replace(['$', ','], "")
         .trim_end_matches(".ft")
@@ -2946,6 +3293,7 @@ fn bound_expr_str(e: &Expr) -> String {
         ExprKind::DecimalLit(s) => s.clone(),
         ExprKind::MoneyLit { amount, .. } => format!("${amount}"),
         ExprKind::PercentLit(s) => format!("{s}%"),
+        ExprKind::DateLit(d) => d.to_string(),
         ExprKind::PhysicalLit { amount, unit } => format!("{amount}.{unit}"),
         ExprKind::Unary {
             op: UnaryOp::Neg,
@@ -2976,4 +3324,42 @@ fn expr_returns_early(expr: &Expr) -> bool {
         }
         _ => false,
     }
+}
+
+fn smt_extract_calendar_name(arg: Option<&Expr>) -> Result<&str, String> {
+    arg.map_or(Ok("USFederal"), |e| match &e.kind {
+        ExprKind::Ident(s) | ExprKind::StringLit(s) => Ok(s.as_str()),
+        _ => Err("calendar argument must be a calendar identifier or string literal".to_string()),
+    })
+}
+
+fn eval_const_int_expr(expr: &Expr) -> Option<i64> {
+    match &expr.kind {
+        ExprKind::IntLit(v) => i64::try_from(*v).ok(),
+        ExprKind::Unary {
+            op: UnaryOp::Neg,
+            expr: inner,
+        } => eval_const_int_expr(inner).and_then(i64::checked_neg),
+        _ => None,
+    }
+}
+
+fn smt_int_lit(v: i64) -> String {
+    if v < 0 {
+        format!("(- {})", v.unsigned_abs())
+    } else {
+        v.to_string()
+    }
+}
+
+fn sanitize_smt_cal_name(name: &str) -> String {
+    name.chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect()
 }

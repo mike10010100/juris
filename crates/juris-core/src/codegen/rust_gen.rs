@@ -1,11 +1,13 @@
 use crate::codegen::{
-    TypeEnv, duration_to_hours, escape_str, is_int_like_ty, is_scaled_ty, parse_micros,
-    parse_percent_micros, rule_doc_summary,
+    TypeEnv, all_program_calendars, duration_to_hours, escape_str, extract_calendar_literal,
+    is_int_like_ty, is_scaled_ty, parse_micros, parse_percent_micros, program_uses_calendars,
+    rule_doc_summary,
 };
 use crate::ir::{CheckedProgram, CheckedRule, EnumInfo, StructInfo};
 use crate::types::Ty;
 use juris_syntax::ast::{
-    BinaryOp, Block, DiscretionaryExpr, Expr, ExprKind, MatchArm, Pattern, Stmt, UnaryOp,
+    BinaryOp, Block, DiscretionaryExpr, Expr, ExprKind, HolidayRule, MatchArm, ObservedPolicy,
+    Pattern, Stmt, UnaryOp,
 };
 use std::fmt::Write as _;
 
@@ -292,6 +294,9 @@ pub fn emit_rust(program: &CheckedProgram, active_rules: &[&CheckedRule]) -> Str
     }
     out.push('\n');
     out.push_str(RUST_PRELUDE);
+    if program_uses_calendars(program, active_rules) {
+        emit_calendar_runtime_rs(&mut out, program);
+    }
 
     if !program.parties.is_empty() {
         out.push_str("\n// Declared Legal Parties\n");
@@ -748,6 +753,49 @@ impl RsEmitter<'_> {
                     self.emit_expr(&args[0]),
                     self.emit_expr(&args[1])
                 ),
+                "day_of_week" if args.len() == 1 => {
+                    format!("juris_day_of_week({})", self.emit_expr(&args[0]))
+                }
+                "is_weekend" if args.len() == 1 => {
+                    format!("juris_is_weekend({})", self.emit_expr(&args[0]))
+                }
+                "is_business_day" if !args.is_empty() => {
+                    let cal = escape_str(extract_calendar_literal(args.get(1)));
+                    format!(
+                        "juris_is_business_day({}, \"{cal}\")",
+                        self.emit_expr(&args[0])
+                    )
+                }
+                "next_business_day" if !args.is_empty() => {
+                    let cal = escape_str(extract_calendar_literal(args.get(1)));
+                    format!(
+                        "juris_next_business_day({}, \"{cal}\")",
+                        self.emit_expr(&args[0])
+                    )
+                }
+                "prev_business_day" if !args.is_empty() => {
+                    let cal = escape_str(extract_calendar_literal(args.get(1)));
+                    format!(
+                        "juris_prev_business_day({}, \"{cal}\")",
+                        self.emit_expr(&args[0])
+                    )
+                }
+                "add_business_days" if args.len() >= 2 => {
+                    let cal = escape_str(extract_calendar_literal(args.get(2)));
+                    format!(
+                        "juris_add_business_days({}, {}, \"{cal}\")",
+                        self.emit_expr(&args[0]),
+                        self.emit_expr(&args[1])
+                    )
+                }
+                "business_days_between" if args.len() >= 2 => {
+                    let cal = escape_str(extract_calendar_literal(args.get(2)));
+                    format!(
+                        "juris_business_days_between({}, {}, \"{cal}\")",
+                        self.emit_expr(&args[0]),
+                        self.emit_expr(&args[1])
+                    )
+                }
                 "len" if args.len() == 1 => {
                     format!("(({}).len() as i128)", self.emit_expr(&args[0]))
                 }
@@ -936,4 +984,248 @@ fn emit_rule_rs(out: &mut String, rule: &CheckedRule, base_env: &TypeEnv<'_>) {
     };
     emitter.emit_block_stmts(&rule.decl.body, 4, out, true);
     out.push_str("}\n");
+}
+
+fn emit_calendar_runtime_rs(out: &mut String, program: &CheckedProgram) {
+    out.push_str(
+        r"
+// Business-day & legal-holiday calendar runtime
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum JurisObservedPolicy {
+    NearestWeekday,
+    MondayIfSunday,
+    None,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum JurisHolidayRule {
+    Fixed { month: i128, day: i128, since: Option<i128> },
+    NthWeekday { month: i128, weekday: i128, nth: i128, day_offset: i128, since: Option<i128> },
+    LastWeekday { month: i128, weekday: i128, day_offset: i128, since: Option<i128> },
+    SpecificDate { year: i128, month: i128, day: i128 },
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct JurisCalendarDef {
+    pub weekends: &'static [i128],
+    pub observed: JurisObservedPolicy,
+    pub holidays: &'static [JurisHolidayRule],
+}
+
+fn juris_calendar_by_name(name: &str) -> JurisCalendarDef {
+    match name {
+",
+    );
+    for cal in all_program_calendars(program) {
+        let weekends: Vec<String> = cal
+            .weekends
+            .iter()
+            .map(|w| format!("{}_i128", w.iso_number()))
+            .collect();
+        let obs = match cal.observed {
+            ObservedPolicy::NearestWeekday => "JurisObservedPolicy::NearestWeekday",
+            ObservedPolicy::MondayIfSunday => "JurisObservedPolicy::MondayIfSunday",
+            ObservedPolicy::None => "JurisObservedPolicy::None",
+        };
+        let mut rules_rs = Vec::new();
+        for rule in &cal.holidays {
+            match rule {
+                HolidayRule::Fixed { month, day, since } => {
+                    let s = since.map_or_else(|| "None".to_string(), |y| format!("Some({y})"));
+                    rules_rs.push(format!(
+                        "JurisHolidayRule::Fixed {{ month: {month}, day: {day}, since: {s} }}"
+                    ));
+                }
+                HolidayRule::NthWeekday {
+                    month,
+                    weekday,
+                    nth,
+                    day_offset,
+                    since,
+                } => {
+                    let s = since.map_or_else(|| "None".to_string(), |y| format!("Some({y})"));
+                    rules_rs.push(format!(
+                        "JurisHolidayRule::NthWeekday {{ month: {month}, weekday: {}, nth: {nth}, day_offset: {day_offset}, since: {s} }}",
+                        weekday.iso_number()
+                    ));
+                }
+                HolidayRule::LastWeekday {
+                    month,
+                    weekday,
+                    day_offset,
+                    since,
+                } => {
+                    let s = since.map_or_else(|| "None".to_string(), |y| format!("Some({y})"));
+                    rules_rs.push(format!(
+                        "JurisHolidayRule::LastWeekday {{ month: {month}, weekday: {}, day_offset: {day_offset}, since: {s} }}",
+                        weekday.iso_number()
+                    ));
+                }
+                HolidayRule::SpecificDate(d) => {
+                    rules_rs.push(format!(
+                        "JurisHolidayRule::SpecificDate {{ year: {}, month: {}, day: {} }}",
+                        d.year, d.month, d.day
+                    ));
+                }
+            }
+        }
+        let _ = writeln!(
+            out,
+            "        \"{}\" => JurisCalendarDef {{ weekends: &[{}], observed: {obs}, holidays: &[{}] }},",
+            escape_str(&cal.name),
+            weekends.join(", "),
+            rules_rs.join(", ")
+        );
+    }
+    out.push_str(
+        r"        _ => JurisCalendarDef {
+            weekends: &[6_i128, 7_i128],
+            observed: JurisObservedPolicy::None,
+            holidays: &[],
+        },
+    }
+}
+
+const fn juris_days_in_month(year: i128, month: i128) -> i128 {
+    match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        2 => {
+            if (year % 4 == 0 && year % 100 != 0) || year % 400 == 0 {
+                29
+            } else {
+                28
+            }
+        }
+        _ => 30,
+    }
+}
+
+pub const fn juris_day_of_week(d: JurisDate) -> i128 {
+    (d.to_days() + 3).rem_euclid(7) + 1
+}
+
+pub const fn juris_is_weekend(d: JurisDate) -> bool {
+    juris_day_of_week(d) >= 6
+}
+
+fn juris_eval_holiday(rule: JurisHolidayRule, year: i128, obs: JurisObservedPolicy) -> Option<JurisDate> {
+    match rule {
+        JurisHolidayRule::Fixed { month, day, since } => {
+            if since.is_some_and(|s| year < s) || day > juris_days_in_month(year, month) {
+                return None;
+            }
+            let raw = JurisDate::new(year, month, day);
+            let wd = juris_day_of_week(raw);
+            let shifted = match obs {
+                JurisObservedPolicy::NearestWeekday if wd == 6 => JurisDate::from_days(raw.to_days() - 1),
+                JurisObservedPolicy::NearestWeekday if wd == 7 => JurisDate::from_days(raw.to_days() + 1),
+                JurisObservedPolicy::MondayIfSunday if wd == 7 => JurisDate::from_days(raw.to_days() + 1),
+                _ => raw,
+            };
+            Some(shifted)
+        }
+        JurisHolidayRule::NthWeekday { month, weekday, nth, day_offset, since } => {
+            if since.is_some_and(|s| year < s) {
+                return None;
+            }
+            let first_wd = juris_day_of_week(JurisDate::new(year, month, 1));
+            let delta = (weekday - first_wd).rem_euclid(7);
+            let day_num = 1 + delta + (nth - 1) * 7;
+            if day_num > juris_days_in_month(year, month) {
+                return None;
+            }
+            let base = JurisDate::new(year, month, day_num);
+            Some(JurisDate::from_days(base.to_days() + day_offset))
+        }
+        JurisHolidayRule::LastWeekday { month, weekday, day_offset, since } => {
+            if since.is_some_and(|s| year < s) {
+                return None;
+            }
+            let dim = juris_days_in_month(year, month);
+            let last_wd = juris_day_of_week(JurisDate::new(year, month, dim));
+            let back = (last_wd - weekday).rem_euclid(7);
+            let base = JurisDate::new(year, month, dim - back);
+            Some(JurisDate::from_days(base.to_days() + day_offset))
+        }
+        JurisHolidayRule::SpecificDate { year: y, month, day } => {
+            (y == year).then_some(JurisDate::new(y, month, day))
+        }
+    }
+}
+
+pub fn juris_is_business_day(d: JurisDate, cal_name: &str) -> bool {
+    let cal = juris_calendar_by_name(cal_name);
+    let wd = juris_day_of_week(d);
+    if cal.weekends.contains(&wd) {
+        return false;
+    }
+    for probe in [d.year - 1, d.year, d.year + 1] {
+        for &rule in cal.holidays {
+            if juris_eval_holiday(rule, probe, cal.observed) == Some(d) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+pub fn juris_next_business_day(d: JurisDate, cal_name: &str) -> JurisDate {
+    let mut z = d.to_days();
+    for _ in 0..3660 {
+        let cur = JurisDate::from_days(z);
+        if juris_is_business_day(cur, cal_name) {
+            return cur;
+        }
+        z += 1;
+    }
+    d
+}
+
+pub fn juris_prev_business_day(d: JurisDate, cal_name: &str) -> JurisDate {
+    let mut z = d.to_days();
+    for _ in 0..3660 {
+        let cur = JurisDate::from_days(z);
+        if juris_is_business_day(cur, cal_name) {
+            return cur;
+        }
+        z -= 1;
+    }
+    d
+}
+
+pub fn juris_add_business_days(d: JurisDate, n: i128, cal_name: &str) -> JurisDate {
+    if n == 0 {
+        return d;
+    }
+    let step = if n > 0 { 1 } else { -1 };
+    let mut rem = n.abs();
+    let mut z = d.to_days();
+    while rem > 0 {
+        z += step;
+        if juris_is_business_day(JurisDate::from_days(z), cal_name) {
+            rem -= 1;
+        }
+    }
+    JurisDate::from_days(z)
+}
+
+pub fn juris_business_days_between(a: JurisDate, b: JurisDate, cal_name: &str) -> i128 {
+    let za = a.to_days();
+    let zb = b.to_days();
+    if za == zb {
+        return 0;
+    }
+    let (lo, hi, sign) = if zb > za { (za, zb, 1_i128) } else { (zb, za, -1_i128) };
+    let mut count = 0_i128;
+    let mut z = lo + 1;
+    while z <= hi {
+        if juris_is_business_day(JurisDate::from_days(z), cal_name) {
+            count += 1;
+        }
+        z += 1;
+    }
+    count * sign
+}
+",
+    );
 }

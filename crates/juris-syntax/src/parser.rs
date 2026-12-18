@@ -1,12 +1,12 @@
 use crate::ast::{
     AbrogationSpec, ActionPattern, AdjudicatorDecl, Attribute, AuthorityDecl, AuthorityTier,
-    BinaryOp, Block, BreachHandler, BurdenSpec, CourtTier, DateValue, DeadlineSpec, DeonticClause,
-    DeonticDecl, DiscretionaryExpr, DomainDecl, DurationUnit, EffectSpec, EnumDecl, EnumVariant,
-    EvidenceStandard, Expr, ExprKind, FieldDef, FixpointSpec, HoldingDecl, ImportDecl,
-    InterpretationDecl, Item, MatchArm, NormKind, OptimizeDecl, OptimizeDirection, Param,
-    PartyDecl, Pattern, PhysicalUnit, PreemptionMode, QuantVar, RepealDecl, RuleDecl, SafeHarbor,
-    SourceBinding, Stmt, StructDecl, TemporalSpec, TestDecl, TypeExpr, UnaryOp, VerifyDecl,
-    VerifyKind,
+    BinaryOp, Block, BreachHandler, BurdenSpec, CalendarDecl, CourtTier, DateValue,
+    DeadlineRollover, DeadlineSpec, DeonticClause, DeonticDecl, DiscretionaryExpr, DomainDecl,
+    DurationUnit, EffectSpec, EnumDecl, EnumVariant, EvidenceStandard, Expr, ExprKind, FieldDef,
+    FixpointSpec, HoldingDecl, HolidayRule, ImportDecl, InterpretationDecl, Item, MatchArm,
+    NormKind, ObservedPolicy, OptimizeDecl, OptimizeDirection, Param, PartyDecl, Pattern,
+    PhysicalUnit, PreemptionMode, QuantVar, RepealDecl, RuleDecl, SafeHarbor, SourceBinding, Stmt,
+    StructDecl, TemporalSpec, TestDecl, TypeExpr, UnaryOp, VerifyDecl, VerifyKind, Weekday,
 };
 use crate::span::Span;
 use crate::token::{Token, TokenKind};
@@ -282,7 +282,7 @@ impl Parser {
                 | TokenKind::Optimize
                 | TokenKind::Test
                 | TokenKind::Hash
-        ) || matches!(self.peek_kind(), TokenKind::Ident(s) if s == "holding" || s == "interpretation")
+        ) || matches!(self.peek_kind(), TokenKind::Ident(s) if s == "holding" || s == "interpretation" || s == "calendar")
     }
 
     fn parse_attributes(&mut self) -> Result<Vec<Attribute>, ParseError> {
@@ -361,6 +361,9 @@ impl Parser {
             TokenKind::Domain => self.parse_domain_decl().map(Item::Domain),
             TokenKind::Adjudicator => self.parse_adjudicator_decl().map(Item::Adjudicator),
             TokenKind::Party => self.parse_party_decl().map(Item::Party),
+            TokenKind::Ident(s) if s == "calendar" => {
+                self.parse_calendar_decl(attrs).map(Item::Calendar)
+            }
             TokenKind::Struct => self.parse_struct_decl(attrs).map(Item::Struct),
             TokenKind::Enum => self.parse_enum_decl(attrs).map(Item::Enum),
             TokenKind::Pure | TokenKind::Rule | TokenKind::Fixpoint => {
@@ -532,6 +535,275 @@ impl Parser {
             names,
             span: start.merge(&end),
         })
+    }
+
+    fn expect_int(&mut self, label: &str) -> Result<(i128, Span), ParseError> {
+        let neg = self.eat(&TokenKind::Minus);
+        let tok = self.peek().clone();
+        match tok.kind {
+            TokenKind::IntLit(v) => {
+                self.bump();
+                let val = if neg { -v } else { v };
+                Ok((val, tok.span))
+            }
+            _ => Err(ParseError {
+                message: format!("expected {label} integer literal, found {:?}", tok.kind),
+                span: tok.span,
+            }),
+        }
+    }
+
+    fn parse_calendar_decl(&mut self, attrs: &[Attribute]) -> Result<CalendarDecl, ParseError> {
+        let start = self.bump().span; // contextual 'calendar'
+        let (name, _) = self.expect_ident("calendar name")?;
+        let mut extends = if matches!(self.peek_kind(), TokenKind::Ident(s) if s == "extends") {
+            self.bump();
+            let (base, _) = self.expect_ident("parent calendar name")?;
+            Some(base)
+        } else {
+            None
+        };
+        self.expect(&TokenKind::LBrace, "'{'")?;
+
+        let mut weekends: Option<Vec<Weekday>> = None;
+        let mut observed: Option<ObservedPolicy> = None;
+        let mut holidays: Vec<HolidayRule> = Vec::new();
+        let mut exclude: Vec<HolidayRule> = Vec::new();
+
+        while !self.check(&TokenKind::RBrace) && !self.check(&TokenKind::Eof) {
+            let (field, fspan) = self.expect_ident("calendar property")?;
+            match field.as_str() {
+                "extends" => {
+                    let _ = self.eat(&TokenKind::Colon);
+                    let (base, _) = self.expect_ident("parent calendar name")?;
+                    extends = Some(base);
+                }
+                "weekends" => {
+                    self.expect(&TokenKind::Colon, "':'")?;
+                    self.expect(&TokenKind::LBracket, "'['")?;
+                    let mut days = Vec::new();
+                    while !self.check(&TokenKind::RBracket) && !self.check(&TokenKind::Eof) {
+                        let (wname, wspan) = self.expect_ident("weekday name")?;
+                        let wd = Weekday::from_name(&wname).ok_or_else(|| ParseError {
+                            message: format!(
+                                "unknown weekday `{wname}` (expected Monday..Sunday / Mon..Sun)"
+                            ),
+                            span: wspan,
+                        })?;
+                        days.push(wd);
+                        if !self.eat(&TokenKind::Comma) {
+                            break;
+                        }
+                    }
+                    self.expect(&TokenKind::RBracket, "']'")?;
+                    weekends = Some(days);
+                }
+                "observed" => {
+                    self.expect(&TokenKind::Colon, "':'")?;
+                    let (pname, pspan) = self.expect_ident("observed policy")?;
+                    let pol = ObservedPolicy::from_name(&pname).ok_or_else(|| ParseError {
+                        message: format!(
+                            "unknown observed policy `{pname}` (expected NearestWeekday, MondayIfSunday, or None)"
+                        ),
+                        span: pspan,
+                    })?;
+                    observed = Some(pol);
+                }
+                "holidays" => {
+                    self.expect(&TokenKind::Colon, "':'")?;
+                    holidays.extend(self.parse_holiday_rule_list()?);
+                }
+                "exclude" => {
+                    self.expect(&TokenKind::Colon, "':'")?;
+                    exclude.extend(self.parse_holiday_rule_list()?);
+                }
+                other => {
+                    return Err(ParseError {
+                        message: format!(
+                            "unknown calendar field `{other}` (expected extends, weekends, observed, holidays, or exclude)"
+                        ),
+                        span: fspan,
+                    });
+                }
+            }
+            let _ = self.eat(&TokenKind::Semi) || self.eat(&TokenKind::Comma);
+        }
+        let end = self.expect(&TokenKind::RBrace, "'}'")?.span;
+        Ok(CalendarDecl {
+            name,
+            extends,
+            weekends,
+            observed,
+            holidays,
+            exclude,
+            cite: self.resolve_cite(attrs),
+            source_binding: Self::resolve_source_binding(attrs),
+            span: start.merge(&end),
+        })
+    }
+
+    fn parse_holiday_rule_list(&mut self) -> Result<Vec<HolidayRule>, ParseError> {
+        self.expect(&TokenKind::LBracket, "'['")?;
+        let mut rules = Vec::new();
+        while !self.check(&TokenKind::RBracket) && !self.check(&TokenKind::Eof) {
+            rules.push(self.parse_holiday_rule()?);
+            if !self.eat(&TokenKind::Comma) {
+                break;
+            }
+        }
+        self.expect(&TokenKind::RBracket, "']'")?;
+        Ok(rules)
+    }
+
+    fn parse_holiday_rule(&mut self) -> Result<HolidayRule, ParseError> {
+        let (kind, kspan) =
+            self.expect_ident("holiday rule (fixed, nth_weekday, last_weekday, date)")?;
+        self.expect(&TokenKind::LParen, "'('")?;
+        let mut rule = match kind.as_str() {
+            "fixed" => {
+                let (m_raw, mspan) = self.expect_int("month (1..=12)")?;
+                let month = u8::try_from(m_raw)
+                    .ok()
+                    .filter(|m| (1..=12).contains(m))
+                    .ok_or_else(|| ParseError {
+                        message: format!("invalid holiday month {m_raw} (expected 1..=12)"),
+                        span: mspan,
+                    })?;
+                self.expect(&TokenKind::Comma, "','")?;
+                let (d_raw, dspan) = self.expect_int("day (1..=31)")?;
+                let day = u8::try_from(d_raw)
+                    .ok()
+                    .filter(|d| (1..=31).contains(d))
+                    .ok_or_else(|| ParseError {
+                        message: format!("invalid holiday day {d_raw} (expected 1..=31)"),
+                        span: dspan,
+                    })?;
+                let since = self.parse_optional_since_arg()?;
+                self.expect(&TokenKind::RParen, "')'")?;
+                HolidayRule::Fixed { month, day, since }
+            }
+            "nth_weekday" => {
+                let (m_raw, mspan) = self.expect_int("month (1..=12)")?;
+                let month = u8::try_from(m_raw)
+                    .ok()
+                    .filter(|m| (1..=12).contains(m))
+                    .ok_or_else(|| ParseError {
+                        message: format!("invalid holiday month {m_raw} (expected 1..=12)"),
+                        span: mspan,
+                    })?;
+                self.expect(&TokenKind::Comma, "','")?;
+                let (wname, wspan) = self.expect_ident("weekday name")?;
+                let weekday = Weekday::from_name(&wname).ok_or_else(|| ParseError {
+                    message: format!("unknown weekday `{wname}`"),
+                    span: wspan,
+                })?;
+                self.expect(&TokenKind::Comma, "','")?;
+                let (n_raw, nspan) = self.expect_int("occurrence (1..=5)")?;
+                let nth = u8::try_from(n_raw)
+                    .ok()
+                    .filter(|n| (1..=5).contains(n))
+                    .ok_or_else(|| ParseError {
+                        message: format!("invalid weekday occurrence {n_raw} (expected 1..=5)"),
+                        span: nspan,
+                    })?;
+                let since = self.parse_optional_since_arg()?;
+                self.expect(&TokenKind::RParen, "')'")?;
+                HolidayRule::NthWeekday {
+                    month,
+                    weekday,
+                    nth,
+                    day_offset: 0,
+                    since,
+                }
+            }
+            "last_weekday" => {
+                let (m_raw, mspan) = self.expect_int("month (1..=12)")?;
+                let month = u8::try_from(m_raw)
+                    .ok()
+                    .filter(|m| (1..=12).contains(m))
+                    .ok_or_else(|| ParseError {
+                        message: format!("invalid holiday month {m_raw} (expected 1..=12)"),
+                        span: mspan,
+                    })?;
+                self.expect(&TokenKind::Comma, "','")?;
+                let (wname, wspan) = self.expect_ident("weekday name")?;
+                let weekday = Weekday::from_name(&wname).ok_or_else(|| ParseError {
+                    message: format!("unknown weekday `{wname}`"),
+                    span: wspan,
+                })?;
+                let since = self.parse_optional_since_arg()?;
+                self.expect(&TokenKind::RParen, "')'")?;
+                HolidayRule::LastWeekday {
+                    month,
+                    weekday,
+                    day_offset: 0,
+                    since,
+                }
+            }
+            "date" => {
+                let (dt, _) = self.expect_date("holiday closure date")?;
+                self.expect(&TokenKind::RParen, "')'")?;
+                HolidayRule::SpecificDate(dt)
+            }
+            other => {
+                return Err(ParseError {
+                    message: format!(
+                        "unknown holiday rule `{other}` (expected fixed, nth_weekday, last_weekday, or date)"
+                    ),
+                    span: kspan,
+                });
+            }
+        };
+
+        // Optional trailing `+ k` or `- k` day offset on weekday rules (e.g. `nth_weekday(11, Thursday, 4) + 1`)
+        if matches!(
+            rule,
+            HolidayRule::NthWeekday { .. } | HolidayRule::LastWeekday { .. }
+        ) && (self.check(&TokenKind::Plus) || self.check(&TokenKind::Minus))
+        {
+            let sign: i128 = if self.eat(&TokenKind::Minus) {
+                -1
+            } else {
+                self.bump();
+                1
+            };
+            let (raw_off, ospan) = self.expect_int("day offset")?;
+            let signed = sign * raw_off;
+            let day_offset = i8::try_from(signed)
+                .ok()
+                .filter(|d| (-14..=14).contains(d))
+                .ok_or_else(|| ParseError {
+                    message: format!("holiday day offset {signed} out of range (-14..=14)"),
+                    span: ospan,
+                })?;
+            match &mut rule {
+                HolidayRule::NthWeekday { day_offset: d, .. }
+                | HolidayRule::LastWeekday { day_offset: d, .. } => *d = day_offset,
+                _ => {}
+            }
+        }
+        Ok(rule)
+    }
+
+    fn parse_optional_since_arg(&mut self) -> Result<Option<i32>, ParseError> {
+        if self.eat(&TokenKind::Comma) {
+            let (kw, kspan) = self.expect_ident("'since'")?;
+            if kw != "since" {
+                return Err(ParseError {
+                    message: format!("expected `since: <year>`, found `{kw}`"),
+                    span: kspan,
+                });
+            }
+            self.expect(&TokenKind::Colon, "':'")?;
+            let (y_raw, yspan) = self.expect_int("starting year")?;
+            let year = i32::try_from(y_raw).map_err(|_| ParseError {
+                message: format!("invalid starting year {y_raw}"),
+                span: yspan,
+            })?;
+            Ok(Some(year))
+        } else {
+            Ok(None)
+        }
     }
 
     fn parse_struct_decl(&mut self, attrs: &[Attribute]) -> Result<StructDecl, ParseError> {
@@ -1414,13 +1686,81 @@ impl Parser {
 
         let deadline = if self.eat(&TokenKind::Within) {
             let dstart = self.tokens[self.pos.saturating_sub(1)].span.clone();
-            let duration = self.parse_expr_no_struct()?;
+            let mut business_days_calendar: Option<String> = None;
+            let duration = if matches!(self.peek_kind(), TokenKind::IntLit(_))
+                && matches!(self.peek_at(1), TokenKind::Dot)
+                && matches!(
+                    self.peek_at(2),
+                    TokenKind::Ident(u) if u == "business_days" || u == "business_day"
+                ) {
+                let tok = self.bump();
+                let n = match tok.kind {
+                    TokenKind::IntLit(v) => v,
+                    _ => 0,
+                };
+                self.bump(); // '.'
+                let unit_tok = self.bump(); // 'business_days' | 'business_day'
+                let mut dspan = tok.span.merge(&unit_tok.span);
+                let cal = if self.eat(&TokenKind::LParen) {
+                    let (cname, _) = self.expect_ident("calendar name")?;
+                    let rp = self.expect(&TokenKind::RParen, "')'")?;
+                    dspan = dspan.merge(&rp.span);
+                    cname
+                } else {
+                    "USFederal".to_string()
+                };
+                business_days_calendar = Some(cal);
+                Expr {
+                    kind: ExprKind::IntLit(n),
+                    span: dspan,
+                }
+            } else {
+                self.parse_expr_no_struct()?
+            };
             self.expect(&TokenKind::Of, "'of'")?;
-            let (trigger_event, tend) = self.expect_ident("trigger event name")?;
+            let (trigger_event, mut tend) = self.expect_ident("trigger event name")?;
+            if business_days_calendar.is_some()
+                && matches!(self.peek_kind(), TokenKind::Ident(s) if s == "using")
+            {
+                self.bump();
+                let (cname, cspan) = self.expect_ident("calendar name")?;
+                business_days_calendar = Some(cname);
+                tend = cspan;
+            }
+            let rollover = if matches!(self.peek_kind(), TokenKind::Ident(s) if s == "rollover") {
+                let rtok = self.bump();
+                let (dir, cal, rspan) = match self.peek_kind() {
+                    TokenKind::Ident(s) if s == "prev" || s == "previous" => {
+                        self.bump();
+                        let (cname, cspan) = self.expect_ident("rollover calendar name")?;
+                        (DeadlineRollover::PrevBusinessDay, cname, cspan)
+                    }
+                    TokenKind::Ident(s) if s == "next" => {
+                        self.bump();
+                        let (cname, cspan) = self.expect_ident("rollover calendar name")?;
+                        (DeadlineRollover::NextBusinessDay, cname, cspan)
+                    }
+                    TokenKind::Ident(_) => {
+                        let (cname, cspan) = self.expect_ident("rollover calendar name")?;
+                        (DeadlineRollover::NextBusinessDay, cname, cspan)
+                    }
+                    _ => (
+                        DeadlineRollover::NextBusinessDay,
+                        "USFederal".to_string(),
+                        rtok.span,
+                    ),
+                };
+                tend = rspan;
+                Some((dir, cal))
+            } else {
+                None
+            };
             end = tend.clone();
             Some(DeadlineSpec {
                 duration,
                 trigger_event,
+                business_days_calendar,
+                rollover,
                 span: dstart.merge(&tend),
             })
         } else {

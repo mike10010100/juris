@@ -42,6 +42,8 @@
 pub mod audit;
 /// Bitemporal rule resolution, amendment chains, and temporal-gap detection.
 pub mod bitemporal;
+/// Business-day & legal-holiday calendar math (`Weekdays`, `USFederal`, `USBanking`, custom calendars).
+pub mod calendar;
 /// Static type, evidentiary-lattice, effect, and authority supremacy checker.
 pub mod checker;
 /// Production code generation to zero-dependency exact-decimal Python, TypeScript, and Rust.
@@ -78,6 +80,11 @@ pub mod types;
 pub mod xml_ingest;
 
 pub use audit::{AuditReport, audit_program};
+pub use calendar::{
+    BUILTIN_CALENDAR_NAMES, ResolvedCalendar, add_business_days, builtin_calendar,
+    business_days_between, day_of_week, day_of_week_iso, is_business_day, is_holiday, is_weekend,
+    next_business_day, prev_business_day,
+};
 pub use checker::{CheckDiagnostic, ModuleCheckInput, check_program, check_program_units};
 pub use codegen::{
     CodegenArtifact, CodegenTarget, CodegenTestCase, PackageFile, compile_package, compile_program,
@@ -1453,5 +1460,78 @@ interpretation state_reading of fed_license (x: Int) -> Bool { x > 10 }
             ferrs.iter().any(|e| e.code == "E0304"),
             "expected E0304 on lower-authority interpretation in occupied field, got: {ferrs:?}"
         );
+    }
+
+    #[test]
+    fn validates_business_day_calendars_inheritance_cycles_and_builtins() {
+        let valid_src = r"
+calendar OregonAgency extends USFederal {
+    observed: NearestWeekday;
+    holidays: [nth_weekday(11, Thursday, 4) + 1, date(2026-12-24)];
+    exclude: [nth_weekday(10, Monday, 2)];
+}
+
+pure rule filing_deadline(filed: Date) -> Date {
+    next_business_day(filed + 30.days, OregonAgency)
+}
+
+pure rule response_due(received: Date) -> Date {
+    add_business_days(received, 5, OregonAgency)
+}
+
+pure rule elapsed_bdays(a: Date, b: Date) -> Int {
+    business_days_between(a, b, USFederal)
+}
+
+pure rule dow_check(d: Date) -> Bool {
+    day_of_week(d) >= 1 && !is_weekend(d) && is_business_day(d, USBanking)
+}
+";
+        let checked = check_program(&parse_source(valid_src, "cal.law").unwrap()).unwrap();
+        let oregon = checked.resolve_calendar("OregonAgency").unwrap();
+        // Columbus Day (Oct 12, 2026) excluded -> business day in OregonAgency!
+        assert!(calendar::is_business_day(
+            juris_syntax::ast::DateValue {
+                year: 2026,
+                month: 10,
+                day: 12
+            },
+            &oregon
+        ));
+        // Day After Thanksgiving (Nov 27, 2026) added -> non-business day in OregonAgency!
+        assert!(!calendar::is_business_day(
+            juris_syntax::ast::DateValue {
+                year: 2026,
+                month: 11,
+                day: 27
+            },
+            &oregon
+        ));
+
+        // Cycle rejected (E0151)
+        let cycle_src = "calendar A extends B {} calendar B extends A {}";
+        let cerrs = check_program(&parse_source(cycle_src, "cyc.law").unwrap()).unwrap_err();
+        assert!(cerrs.iter().any(|e| e.code == "E0151"));
+
+        // Redefining built-in rejected (E0150)
+        let redef_src = "calendar USFederal {}";
+        let rerrs = check_program(&parse_source(redef_src, "redef.law").unwrap()).unwrap_err();
+        assert!(rerrs.iter().any(|e| e.code == "E0150"));
+
+        // 7-day weekend rejected (E0151)
+        let all_wk_src = "calendar Closed { weekends: [Mon, Tue, Wed, Thu, Fri, Sat, Sun]; }";
+        let werrs = check_program(&parse_source(all_wk_src, "wk.law").unwrap()).unwrap_err();
+        assert!(werrs.iter().any(|e| e.code == "E0151"));
+
+        // Unknown calendar in builtin and deontic rollover rejected (E0152)
+        let unk_src = r"
+pure rule bad(d: Date) -> Date { next_business_day(d, MarsCalendar) }
+party A;
+deontic C(a: Party) {
+    obligation pay: bearer a must Pay within 5.days of Start rollover MarsCalendar;
+}
+";
+        let uerrs = check_program(&parse_source(unk_src, "unk.law").unwrap()).unwrap_err();
+        assert_eq!(uerrs.iter().filter(|e| e.code == "E0152").count(), 2);
     }
 }

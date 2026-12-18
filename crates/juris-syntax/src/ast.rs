@@ -183,6 +183,165 @@ impl fmt::Display for DateValue {
     }
 }
 
+/// ISO-8601 day of week (`Monday = 1` .. `Sunday = 7`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub enum Weekday {
+    /// Monday (`1`).
+    Monday = 1,
+    /// Tuesday (`2`).
+    Tuesday = 2,
+    /// Wednesday (`3`).
+    Wednesday = 3,
+    /// Thursday (`4`).
+    Thursday = 4,
+    /// Friday (`5`).
+    Friday = 5,
+    /// Saturday (`6`).
+    Saturday = 6,
+    /// Sunday (`7`).
+    Sunday = 7,
+}
+
+impl Weekday {
+    /// Parse a weekday name (full or 3-letter abbreviation, case-insensitive).
+    pub fn from_name(name: &str) -> Option<Self> {
+        match name.to_ascii_lowercase().as_str() {
+            "monday" | "mon" => Some(Self::Monday),
+            "tuesday" | "tue" => Some(Self::Tuesday),
+            "wednesday" | "wed" => Some(Self::Wednesday),
+            "thursday" | "thu" => Some(Self::Thursday),
+            "friday" | "fri" => Some(Self::Friday),
+            "saturday" | "sat" => Some(Self::Saturday),
+            "sunday" | "sun" => Some(Self::Sunday),
+            _ => None,
+        }
+    }
+
+    /// Return the ISO-8601 weekday number (`1` = Monday .. `7` = Sunday).
+    pub const fn iso_number(self) -> u8 {
+        self as u8
+    }
+
+    /// Convert an ISO-8601 weekday number (`1..=7`) into a [`Weekday`].
+    pub const fn from_iso_number(n: u8) -> Option<Self> {
+        match n {
+            1 => Some(Self::Monday),
+            2 => Some(Self::Tuesday),
+            3 => Some(Self::Wednesday),
+            4 => Some(Self::Thursday),
+            5 => Some(Self::Friday),
+            6 => Some(Self::Saturday),
+            7 => Some(Self::Sunday),
+            _ => None,
+        }
+    }
+}
+
+impl fmt::Display for Weekday {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{self:?}")
+    }
+}
+
+/// Weekend observance convention for fixed-date statutory holidays.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum ObservedPolicy {
+    /// Saturday observed on preceding Friday; Sunday observed on following Monday (`5 U.S.C. § 6103(b)`, `ORS 187.010(2)`).
+    NearestWeekday,
+    /// Sunday observed on following Monday; Saturday stays Saturday (Federal Reserve banking convention).
+    MondayIfSunday,
+    /// No weekend observance shift; only the exact calendar date is treated as a holiday.
+    None,
+}
+
+impl ObservedPolicy {
+    /// Parse an observed-policy identifier.
+    pub fn from_name(name: &str) -> Option<Self> {
+        match name {
+            "NearestWeekday" | "nearest_weekday" => Some(Self::NearestWeekday),
+            "MondayIfSunday" | "monday_if_sunday" => Some(Self::MondayIfSunday),
+            "None" | "none" => Some(Self::None),
+            _ => None,
+        }
+    }
+}
+
+/// Declarative statutory or contractual holiday specification inside a `calendar` block.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum HolidayRule {
+    /// Fixed annual month/day (`fixed(7, 4)`), optionally starting in `since` year (`fixed(6, 19, since: 2021)`).
+    Fixed {
+        /// Calendar month (`1..=12`).
+        month: u8,
+        /// Calendar day (`1..=31`).
+        day: u8,
+        /// Optional first year in which this statutory holiday applies (inclusive).
+        #[serde(default)]
+        since: Option<i32>,
+    },
+    /// Nth occurrence of a weekday in a month (`nth_weekday(11, Thursday, 4)`), with optional signed day offset
+    /// (e.g., `+ 1` for Day After Thanksgiving) and optional `since` year.
+    NthWeekday {
+        /// Calendar month (`1..=12`).
+        month: u8,
+        /// Target day of week.
+        weekday: Weekday,
+        /// 1-based occurrence (`1..=5`).
+        nth: u8,
+        /// Optional signed day offset applied after locating the nth weekday (e.g., `+1` for Friday after Thanksgiving).
+        #[serde(default)]
+        day_offset: i8,
+        /// Optional first year in which this statutory holiday applies (inclusive).
+        #[serde(default)]
+        since: Option<i32>,
+    },
+    /// Last occurrence of a weekday in a month (`last_weekday(5, Monday)`), with optional signed day offset and `since` year.
+    LastWeekday {
+        /// Calendar month (`1..=12`).
+        month: u8,
+        /// Target day of week.
+        weekday: Weekday,
+        /// Optional signed day offset applied after locating the last weekday.
+        #[serde(default)]
+        day_offset: i8,
+        /// Optional first year in which this statutory holiday applies (inclusive).
+        #[serde(default)]
+        since: Option<i32>,
+    },
+    /// Specific one-off or ad-hoc closure date (`date(2026-11-27)`), never shifted by `observed`.
+    SpecificDate(DateValue),
+}
+
+/// Declarative business-day & legal-holiday calendar (`calendar OregonLegal { ... }`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CalendarDecl {
+    /// Unique calendar identifier (e.g., `OregonLegal`, `CourtClosures2026`).
+    pub name: String,
+    /// Optional parent calendar to extend (`extends USFederal;`).
+    #[serde(default)]
+    pub extends: Option<String>,
+    /// Optional explicit weekend day list (overrides parent's weekends when set).
+    #[serde(default)]
+    pub weekends: Option<Vec<Weekday>>,
+    /// Optional weekend observance policy override for fixed-date holidays.
+    #[serde(default)]
+    pub observed: Option<ObservedPolicy>,
+    /// Holiday rules and ad-hoc closure dates added by this calendar.
+    #[serde(default)]
+    pub holidays: Vec<HolidayRule>,
+    /// Inherited holiday rules explicitly removed from the parent calendar.
+    #[serde(default)]
+    pub exclude: Vec<HolidayRule>,
+    /// Optional statutory or contractual citation.
+    #[serde(default)]
+    pub cite: Option<String>,
+    /// Optional clause-level XML URI & text-hash linkage.
+    #[serde(default)]
+    pub source_binding: SourceBinding,
+    /// Source span.
+    pub span: Span,
+}
+
 /// Calendar duration unit.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum DurationUnit {
@@ -376,6 +535,8 @@ pub enum Item {
     Adjudicator(AdjudicatorDecl),
     /// Named legal party constants.
     Party(PartyDecl),
+    /// Business-day & legal-holiday calendar declaration (`calendar OregonLegal { ... }`).
+    Calendar(CalendarDecl),
     /// Record type declaration.
     Struct(StructDecl),
     /// Tagged union enum declaration.
@@ -735,13 +896,29 @@ pub struct ActionPattern {
     pub span: Span,
 }
 
-/// Deadline specification (`within 5.days of MonthStart`).
+/// Rollover convention when a deontic deadline lands on a weekend or legal holiday.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum DeadlineRollover {
+    /// Advance to the next business day (`FRCP 6(a)(1)(C)`, `ORS 174.120(2)`, `26 U.S.C. § 7503`).
+    NextBusinessDay,
+    /// Move backward to the preceding business day (financial/payment preceding convention).
+    PrevBusinessDay,
+}
+
+/// Deadline specification (`within 5.days of MonthStart [rollover USFederal]`,
+/// or `within 5.business_days[(USFederal)] of NoticeReceived`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DeadlineSpec {
-    /// Duration allowed after the triggering event.
+    /// Duration allowed after the triggering event (or integer count when `business_days_calendar` is `Some`).
     pub duration: Expr,
     /// Name of the timeline event that starts the deadline clock.
     pub trigger_event: String,
+    /// When `Some(cal)`, counts business days directly under calendar `cal` instead of calendar duration.
+    #[serde(default)]
+    pub business_days_calendar: Option<String>,
+    /// Optional weekend/holiday rollover rule applied after computing a calendar-day deadline.
+    #[serde(default)]
+    pub rollover: Option<(DeadlineRollover, String)>,
     /// Source span.
     pub span: Span,
 }

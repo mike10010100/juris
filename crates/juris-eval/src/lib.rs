@@ -884,4 +884,110 @@ rule early_check(exempt: Bool, flagged: Bool) -> Outcome ! Discretionary<Special
             r_unknown.result
         );
     }
+
+    #[test]
+    fn evaluates_business_day_calendars_and_deontic_rollover_timelines() {
+        let src = r#"
+calendar OregonAgency extends USFederal {
+    observed: NearestWeekday;
+    holidays: [nth_weekday(11, Thursday, 4) + 1];
+    exclude: [nth_weekday(10, Monday, 2)];
+}
+
+pure rule federal_filing_due(trigger: Date) -> Date {
+    next_business_day(trigger + 30.days, USFederal)
+}
+
+pure rule oregon_agency_due(trigger: Date) -> Date {
+    add_business_days(trigger, 2, OregonAgency)
+}
+
+party Tenant, Landlord;
+deontic RolloverLease(tenant: Party, rent: Money<USD>) {
+    obligation pay_rent:
+        bearer tenant
+        must Pay(rent) within 2.days of MonthStart rollover USFederal;
+    obligation cure_notice:
+        bearer tenant
+        must Cure within 3.business_days(OregonAgency) of Notice;
+}
+
+test "Business-day rollover & holiday calendars" {
+    assert_eq(day_of_week(2026-07-04), 6);
+    assert(is_weekend(2026-07-04));
+    assert(!is_business_day(2026-07-03, USFederal));
+    assert(is_business_day(2026-07-03, USBanking));
+    // June 3 + 30 days = Fri July 3 (federal Independence Day observed) -> rolls to Mon July 6!
+    assert_eq(federal_filing_due(2026-06-03), 2026-07-06);
+    assert_eq(prev_business_day(2026-07-05, USFederal), 2026-07-02);
+    // Nov 25, 2026 (Wed) + 2 OregonAgency business days skips Thu Nov 26 (Thanksgiving) + Fri Nov 27 (Day After) + weekend -> Tue Dec 1!
+    assert_eq(oregon_agency_due(2026-11-25), 2026-12-01);
+    // Columbus Day Oct 12, 2026 excluded in OregonAgency -> business day!
+    assert(is_business_day(2026-10-12, OregonAgency));
+    assert(!is_business_day(2026-10-12, USFederal));
+    assert_eq(business_days_between(2026-07-02, 2026-07-06, USFederal), 1);
+    assert_eq(business_days_between(2026-07-02, 2026-07-06, Weekdays), 2);
+}
+"#;
+        let checked = check_program(&parse_source(src, "bdays.law").unwrap()).unwrap();
+        let reps = run_tests(&checked);
+        assert_eq!(reps.len(), 1);
+        assert!(reps[0].passed, "expected pass, got: {:?}", reps[0]);
+
+        // Deontic simulation: MonthStart on 2026-07-01 + 2.days = 2026-07-03 (Fri observed July 4) -> rolls to 2026-07-06!
+        // Payment on Monday 2026-07-06 MUST be compliant!
+        let mut params = std::collections::BTreeMap::new();
+        params.insert(
+            "tenant".to_string(),
+            EvalVal::known(Value::Party("Alice".to_string())),
+        );
+        params.insert(
+            "rent".to_string(),
+            EvalVal::known(Value::Money {
+                currency: "USD".to_string(),
+                amount: ExactDecimal::from_int(2000),
+            }),
+        );
+        let events = vec![
+            TimelineEvent {
+                date: DateValue {
+                    year: 2026,
+                    month: 7,
+                    day: 1,
+                },
+                actor: None,
+                action: "MonthStart".to_string(),
+                amount: None,
+            },
+            TimelineEvent {
+                date: DateValue {
+                    year: 2026,
+                    month: 7,
+                    day: 6,
+                },
+                actor: Some("Alice".to_string()),
+                action: "Pay".to_string(),
+                amount: Some(ExactDecimal::from_int(2000)),
+            },
+        ];
+        let sim = simulate_deontic(
+            &checked,
+            "RolloverLease",
+            params,
+            events,
+            DateValue {
+                year: 2026,
+                month: 7,
+                day: 10,
+            },
+            &EvalOptions::default(),
+        )
+        .unwrap();
+        assert!(
+            sim.compliant,
+            "Monday July 6 rollover payment should comply: {:?}",
+            sim.breaches
+        );
+        assert_eq!(sim.fulfilled_obligations, vec!["pay_rent".to_string()]);
+    }
 }

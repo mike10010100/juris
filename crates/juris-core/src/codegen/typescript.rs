@@ -1,11 +1,13 @@
 use crate::codegen::{
-    TypeEnv, duration_to_hours, escape_str, is_int_like_ty, is_scaled_ty, parse_micros,
-    parse_percent_micros, rule_doc_summary,
+    TypeEnv, all_program_calendars, duration_to_hours, escape_str, extract_calendar_literal,
+    is_int_like_ty, is_scaled_ty, parse_micros, parse_percent_micros, program_uses_calendars,
+    rule_doc_summary,
 };
 use crate::ir::{CheckedProgram, CheckedRule, EnumInfo, StructInfo};
 use crate::types::Ty;
 use juris_syntax::ast::{
-    BinaryOp, Block, DiscretionaryExpr, Expr, ExprKind, MatchArm, Pattern, Stmt, UnaryOp,
+    BinaryOp, Block, DiscretionaryExpr, Expr, ExprKind, HolidayRule, MatchArm, ObservedPolicy,
+    Pattern, Stmt, UnaryOp,
 };
 use std::fmt::Write as _;
 
@@ -180,6 +182,9 @@ pub fn emit_typescript(program: &CheckedProgram, active_rules: &[&CheckedRule]) 
     }
     out.push('\n');
     out.push_str(TS_PRELUDE);
+    if program_uses_calendars(program, active_rules) {
+        emit_calendar_runtime_ts(&mut out, program);
+    }
 
     if !program.parties.is_empty() {
         out.push_str("\n// Declared Legal Parties\n");
@@ -673,6 +678,45 @@ impl TsEmitter<'_> {
     }
 
     fn emit_call_ts(&mut self, callee: &Expr, args: &[Expr]) -> String {
+        if let ExprKind::Ident(name) = &callee.kind {
+            match name.as_str() {
+                "day_of_week" if args.len() == 1 => {
+                    return format!("dayOfWeek({})", self.emit_expr(&args[0]));
+                }
+                "is_weekend" if args.len() == 1 => {
+                    return format!("isWeekend({})", self.emit_expr(&args[0]));
+                }
+                "is_business_day" if !args.is_empty() => {
+                    let cal = escape_str(extract_calendar_literal(args.get(1)));
+                    return format!("isBusinessDay({}, \"{cal}\")", self.emit_expr(&args[0]));
+                }
+                "next_business_day" if !args.is_empty() => {
+                    let cal = escape_str(extract_calendar_literal(args.get(1)));
+                    return format!("nextBusinessDay({}, \"{cal}\")", self.emit_expr(&args[0]));
+                }
+                "prev_business_day" if !args.is_empty() => {
+                    let cal = escape_str(extract_calendar_literal(args.get(1)));
+                    return format!("prevBusinessDay({}, \"{cal}\")", self.emit_expr(&args[0]));
+                }
+                "add_business_days" if args.len() >= 2 => {
+                    let cal = escape_str(extract_calendar_literal(args.get(2)));
+                    return format!(
+                        "addBusinessDays({}, {}, \"{cal}\")",
+                        self.emit_expr(&args[0]),
+                        self.emit_expr(&args[1])
+                    );
+                }
+                "business_days_between" if args.len() >= 2 => {
+                    let cal = escape_str(extract_calendar_literal(args.get(2)));
+                    return format!(
+                        "businessDaysBetween({}, {}, \"{cal}\")",
+                        self.emit_expr(&args[0]),
+                        self.emit_expr(&args[1])
+                    );
+                }
+                _ => {}
+            }
+        }
         let rendered_args: Vec<String> = args.iter().map(|a| self.emit_expr(a)).collect();
         match &callee.kind {
             ExprKind::Ident(name) => match name.as_str() {
@@ -792,4 +836,203 @@ fn emit_rule_ts(out: &mut String, rule: &CheckedRule, base_env: &TypeEnv<'_>) {
     };
     emitter.emit_block_stmts(&rule.decl.body, 2, out, true);
     out.push_str("}\n");
+}
+
+fn emit_calendar_runtime_ts(out: &mut String, program: &CheckedProgram) {
+    out.push_str("\n// Business-day & legal-holiday calendar runtime\n");
+    out.push_str("type JurisHolidayRule =\n");
+    out.push_str("  | { kind: \"fixed\"; month: number; day: number; since?: number }\n");
+    out.push_str("  | { kind: \"nth\"; month: number; weekday: number; nth: number; offset: number; since?: number }\n");
+    out.push_str(
+        "  | { kind: \"last\"; month: number; weekday: number; offset: number; since?: number }\n",
+    );
+    out.push_str("  | { kind: \"date\"; year: number; month: number; day: number };\n\n");
+    out.push_str("interface JurisCalendarDef {\n  weekends: readonly number[];\n  observed: \"NearestWeekday\" | \"MondayIfSunday\" | \"None\";\n  holidays: readonly JurisHolidayRule[];\n}\n\n");
+    out.push_str("const JURIS_CALENDARS: Record<string, JurisCalendarDef> = {\n");
+    for cal in all_program_calendars(program) {
+        let weekends: Vec<String> = cal
+            .weekends
+            .iter()
+            .map(|w| w.iso_number().to_string())
+            .collect();
+        let obs = match cal.observed {
+            ObservedPolicy::NearestWeekday => "NearestWeekday",
+            ObservedPolicy::MondayIfSunday => "MondayIfSunday",
+            ObservedPolicy::None => "None",
+        };
+        let mut rules_ts = Vec::new();
+        for rule in &cal.holidays {
+            match rule {
+                HolidayRule::Fixed { month, day, since } => {
+                    let s = since.map_or_else(String::new, |y| format!(", since: {y}"));
+                    rules_ts.push(format!(
+                        "{{ kind: \"fixed\", month: {month}, day: {day}{s} }}"
+                    ));
+                }
+                HolidayRule::NthWeekday {
+                    month,
+                    weekday,
+                    nth,
+                    day_offset,
+                    since,
+                } => {
+                    let s = since.map_or_else(String::new, |y| format!(", since: {y}"));
+                    rules_ts.push(format!(
+                        "{{ kind: \"nth\", month: {month}, weekday: {}, nth: {nth}, offset: {day_offset}{s} }}",
+                        weekday.iso_number()
+                    ));
+                }
+                HolidayRule::LastWeekday {
+                    month,
+                    weekday,
+                    day_offset,
+                    since,
+                } => {
+                    let s = since.map_or_else(String::new, |y| format!(", since: {y}"));
+                    rules_ts.push(format!(
+                        "{{ kind: \"last\", month: {month}, weekday: {}, offset: {day_offset}{s} }}",
+                        weekday.iso_number()
+                    ));
+                }
+                HolidayRule::SpecificDate(d) => {
+                    rules_ts.push(format!(
+                        "{{ kind: \"date\", year: {}, month: {}, day: {} }}",
+                        d.year, d.month, d.day
+                    ));
+                }
+            }
+        }
+        let _ = writeln!(
+            out,
+            "  \"{}\": {{ weekends: [{}], observed: \"{obs}\", holidays: [{}] }},",
+            escape_str(&cal.name),
+            weekends.join(", "),
+            rules_ts.join(", ")
+        );
+    }
+    out.push_str("};\n");
+    out.push_str(
+        r#"
+function isoToDays(iso: string): number {
+  return Math.round(Date.parse(`${iso}T00:00:00Z`) / 86_400_000);
+}
+
+function daysToIso(z: number): string {
+  return new Date(z * 86_400_000).toISOString().slice(0, 10);
+}
+
+function daysInMonthTs(year: number, month: number): number {
+  if (month === 1 || month === 3 || month === 5 || month === 7 || month === 8 || month === 10 || month === 12) return 31;
+  if (month === 2) return (year % 4 === 0 && year % 100 !== 0) || year % 400 === 0 ? 29 : 28;
+  return 30;
+}
+
+function ymdToDays(year: number, month: number, day: number): number {
+  return Math.round(Date.UTC(year, month - 1, day) / 86_400_000);
+}
+
+function dowFromDays(z: number): number {
+  return ((((z + 3) % 7) + 7) % 7) + 1;
+}
+
+export function dayOfWeek(iso: string): bigint {
+  return BigInt(dowFromDays(isoToDays(iso)));
+}
+
+export function isWeekend(iso: string): boolean {
+  return dowFromDays(isoToDays(iso)) >= 6;
+}
+
+function evalHolidayTs(rule: JurisHolidayRule, year: number, obs: string): number | null {
+  if (rule.kind === "fixed") {
+    if (rule.since !== undefined && year < rule.since) return null;
+    if (rule.day > daysInMonthTs(year, rule.month)) return null;
+    const raw = ymdToDays(year, rule.month, rule.day);
+    const wd = dowFromDays(raw);
+    if (obs === "NearestWeekday") {
+      if (wd === 6) return raw - 1;
+      if (wd === 7) return raw + 1;
+    } else if (obs === "MondayIfSunday" && wd === 7) {
+      return raw + 1;
+    }
+    return raw;
+  }
+  if (rule.kind === "nth") {
+    if (rule.since !== undefined && year < rule.since) return null;
+    const firstWd = dowFromDays(ymdToDays(year, rule.month, 1));
+    const delta = (((rule.weekday - firstWd) % 7) + 7) % 7;
+    const dayNum = 1 + delta + (rule.nth - 1) * 7;
+    if (dayNum > daysInMonthTs(year, rule.month)) return null;
+    return ymdToDays(year, rule.month, dayNum) + rule.offset;
+  }
+  if (rule.kind === "last") {
+    if (rule.since !== undefined && year < rule.since) return null;
+    const dim = daysInMonthTs(year, rule.month);
+    const lastWd = dowFromDays(ymdToDays(year, rule.month, dim));
+    const back = (((lastWd - rule.weekday) % 7) + 7) % 7;
+    return ymdToDays(year, rule.month, dim - back) + rule.offset;
+  }
+  return rule.year === year ? ymdToDays(rule.year, rule.month, rule.day) : null;
+}
+
+function isBusinessDayDays(z: number, calName: string): boolean {
+  const cal = JURIS_CALENDARS[calName];
+  if (!cal) throw new Error(`Unknown business-day calendar: ${calName}`);
+  if (cal.weekends.includes(dowFromDays(z))) return false;
+  const year = new Date(z * 86_400_000).getUTCFullYear();
+  for (const probe of [year - 1, year, year + 1]) {
+    for (const rule of cal.holidays) {
+      if (evalHolidayTs(rule, probe, cal.observed) === z) return false;
+    }
+  }
+  return true;
+}
+
+export function isBusinessDay(iso: string, calName = "USFederal"): boolean {
+  return isBusinessDayDays(isoToDays(iso), calName);
+}
+
+export function nextBusinessDay(iso: string, calName = "USFederal"): string {
+  let z = isoToDays(iso);
+  for (let i = 0; i < 3660; i++) {
+    if (isBusinessDayDays(z, calName)) return daysToIso(z);
+    z += 1;
+  }
+  return iso;
+}
+
+export function prevBusinessDay(iso: string, calName = "USFederal"): string {
+  let z = isoToDays(iso);
+  for (let i = 0; i < 3660; i++) {
+    if (isBusinessDayDays(z, calName)) return daysToIso(z);
+    z -= 1;
+  }
+  return iso;
+}
+
+export function addBusinessDays(iso: string, n: bigint, calName = "USFederal"): string {
+  if (n === 0n) return iso;
+  const step = n > 0n ? 1 : -1;
+  let rem = Number(n < 0n ? -n : n);
+  let z = isoToDays(iso);
+  while (rem > 0) {
+    z += step;
+    if (isBusinessDayDays(z, calName)) rem -= 1;
+  }
+  return daysToIso(z);
+}
+
+export function businessDaysBetween(a: string, b: string, calName = "USFederal"): bigint {
+  const za = isoToDays(a);
+  const zb = isoToDays(b);
+  if (za === zb) return 0n;
+  const [lo, hi, sign] = zb > za ? [za, zb, 1n] : [zb, za, -1n];
+  let count = 0n;
+  for (let z = lo + 1; z <= hi; z++) {
+    if (isBusinessDayDays(z, calName)) count += 1n;
+  }
+  return count * sign;
+}
+"#,
+    );
 }

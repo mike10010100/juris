@@ -234,6 +234,7 @@ fn prepare_forall_query(
     body: &Expr,
 ) -> Result<PreparedForall, Box<PropertyResult>> {
     let mut emitter = SmtEmitter::new(program);
+    emitter.infer_calendar_horizon_from_vars(vars);
     if let Some(g) = guard {
         emitter.infer_list_bounds_from_guard(g);
     }
@@ -339,6 +340,7 @@ fn try_build_bilinear_script(
     };
 
     let mut emitter = SmtEmitter::new(program);
+    emitter.infer_calendar_horizon_from_vars(vars);
     if let Some(g) = guard {
         emitter.infer_list_bounds_from_guard(g);
     }
@@ -1271,6 +1273,11 @@ fn parse_bound_numeric(raw: &str, base: &Ty) -> Option<i128> {
     let s = raw.trim().replace('_', "");
     if *base == Ty::Int {
         return s.parse::<i128>().ok();
+    }
+    if *base == Ty::Date {
+        return juris_core::date::parse_iso_date(&s)
+            .ok()
+            .map(|d| i128::from(juris_core::date::days_from_civil(d)));
     }
     if *base == Ty::Percent {
         return juris_core::decimal::ExactDecimal::parse_percent(&s)
