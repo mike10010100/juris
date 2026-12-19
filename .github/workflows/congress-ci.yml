@@ -45,7 +45,7 @@ jobs:
           set -euo pipefail
           mkdir -p /tmp/olrc_usc /tmp/juris_idx
           curl -fsSL https://uscode.house.gov/download.html -o /tmp/olrc_dl.html
-          LATEST_ZIP=$(grep -oE 'releasepoints/us/pl/[0-9]+/[0-9]+/xml_uscAll@[0-9]+-[0-9]+\.zip' /tmp/olrc_dl.html | head -n1 || true)
+          LATEST_ZIP=$(grep -oE 'releasepoints/[A-Za-z0-9_./,-]+/xml_uscAll@[A-Za-z0-9_.,-]+\.zip' /tmp/olrc_dl.html | head -n1 || true)
           if [ -z "$LATEST_ZIP" ]; then
             echo "Could not resolve latest OLRC U.S. Code zip URL from https://uscode.house.gov/download.html" >&2
             exit 1
