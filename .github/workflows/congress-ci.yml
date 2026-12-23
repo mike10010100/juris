@@ -121,7 +121,7 @@ jobs:
           PY
 
       - name: Upload Static Congress CI Dashboard & Feeds
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: juris-congress-ci-report
           path: congress-ci/
