@@ -47,7 +47,7 @@ use juris_syntax::{SyntaxError, format_source, parse_source_recovering};
 use serde_json::{Value as JsonValue, json};
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
 
 /// Cached parse and type-check snapshot for one open document URI.
@@ -767,7 +767,7 @@ impl LspServer {
 pub fn run_stdio_lsp_server() -> std::io::Result<()> {
     let stdin = std::io::stdin();
     let stdout = std::io::stdout();
-    let mut reader = BufReader::new(stdin.lock());
+    let mut reader = stdin.lock();
     let mut writer = stdout.lock();
     let mut server = LspServer::new();
 

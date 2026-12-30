@@ -795,10 +795,12 @@ impl<'a> Evaluator<'a> {
             }
         }
 
-        block.tail.as_ref().map_or_else(
-            || Ok(ControlFlow::Value(last)),
-            |tail| self.eval_expr_cf(tail, &mut local),
-        )
+        block
+            .tail
+            .as_ref()
+            .map_or(Ok(ControlFlow::Value(last)), |tail| {
+                self.eval_expr_cf(tail, &mut local)
+            })
     }
 
     fn eval_expr_cf(

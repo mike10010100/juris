@@ -121,6 +121,8 @@ pub struct EffectSummary {
 
 impl EffectSummary {
     /// Return `true` if this rule invokes zero discretionary adjudicators or deontic effects.
+    // BTreeSet::is_empty became const in Rust 1.101; allow so Rust 1.100 builds stay clean.
+    #[allow(clippy::missing_const_for_fn)]
     pub fn is_pure(&self) -> bool {
         self.discretionary_adjudicators.is_empty() && !self.has_deontic
     }
